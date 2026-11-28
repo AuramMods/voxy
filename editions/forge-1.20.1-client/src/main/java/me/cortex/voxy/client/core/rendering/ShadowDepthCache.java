@@ -55,6 +55,7 @@ public final class ShadowDepthCache implements AutoCloseable {
     private final float[] transform = new float[16];
     private boolean cached;
     private boolean stableLastFrame;
+    private boolean fullReceiverCoverage;
     private long traversalRevision = -1;
     private long traversalEpoch;
     private boolean shadowRequestsSettled;
@@ -91,14 +92,24 @@ public final class ShadowDepthCache implements AutoCloseable {
         int curvature = VoxyConfig.CONFIG.earthCurveRatio;
         boolean streamed = ClientLodStream.hasScope();
         float lodRadius = ClientLodStream.clampRadius(VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
-        boolean sameTransform = target == this.target && viewport.width == this.size
+        boolean sameLight = target == this.target && viewport.width == this.size
                 && this.nearRevision == nearRevision && this.atlasRevision == atlasRevision
                 && viewport.shadowCasterRange == this.casterRange && this.curvature == curvature
                 && this.streamed == streamed && this.lodRadius == lodRadius
                 && viewport.cameraX == this.x && viewport.cameraY == this.y && viewport.cameraZ == this.z
-                && this.lightProjection.equals(viewport.vanillaProjection) && this.lightView.equals(viewport.modelView)
-                && this.cameraProjection.equals(camera.getGbufferProjection())
+                && this.lightProjection.equals(viewport.vanillaProjection) && this.lightView.equals(viewport.modelView);
+        boolean sameReceiver = this.cameraProjection.equals(camera.getGbufferProjection())
                 && this.cameraView.equals(camera.getGbufferModelView());
+        if (!sameLight || Boolean.getBoolean("voxy.debug.disableShadowReceiverReuse")) {
+            if (this.fullReceiverCoverage) this.cached = false;
+            this.fullReceiverCoverage = false;
+        } else if (!sameReceiver && !this.fullReceiverCoverage) {
+            // The shadow projection has not moved. Fill the entire shadow map once
+            // so a subsequent camera turn can reuse the same light-space depths.
+            this.fullReceiverCoverage = true;
+            this.cached = false;
+        }
+        boolean sameTransform = sameLight && (sameReceiver || this.fullReceiverCoverage);
         if (!sameTransform) {
             if (target != this.target || viewport.width != this.size) {
                 this.releaseDepth();
@@ -117,9 +128,11 @@ public final class ShadowDepthCache implements AutoCloseable {
             this.z = viewport.cameraZ;
             this.lightProjection.set(viewport.vanillaProjection);
             this.lightView.set(viewport.modelView);
+            this.cached = false;
+        }
+        if (!sameReceiver) {
             this.cameraProjection.set(camera.getGbufferProjection());
             this.cameraView.set(camera.getGbufferModelView());
-            this.cached = false;
         }
 
         if (!sameTransform || this.traversalRevision != changes.revision()) {
@@ -146,14 +159,14 @@ public final class ShadowDepthCache implements AutoCloseable {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.framebuffer.id);
             glDepthMask(true);
             glClearNamedFramebufferfv(this.framebuffer.id, GL_DEPTH, 0, this.clear);
-            renderer.renderShadowCasters(viewport);
+            this.renderWithCachedCoverage(viewport, renderer);
             this.cached = true;
         } else if (changes.regionCount() != 0) {
             if (curvature != 0) {
                 glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.framebuffer.id);
                 glDepthMask(true);
                 glClearNamedFramebufferfv(this.framebuffer.id, GL_DEPTH, 0, this.clear);
-                renderer.renderShadowCasters(viewport);
+                this.renderWithCachedCoverage(viewport, renderer);
             } else {
                 this.updateTiles(viewport, changes, renderer, shadowSource);
             }
@@ -208,9 +221,18 @@ public final class ShadowDepthCache implements AutoCloseable {
 
         viewport.shadowDirtyTiles = this.mask;
         try {
-            renderer.renderShadowCasters(viewport);
+            this.renderWithCachedCoverage(viewport, renderer);
         } finally {
             viewport.shadowDirtyTiles = null;
+        }
+    }
+
+    private void renderWithCachedCoverage(MDICViewport viewport, MDICSectionRenderer renderer) {
+        viewport.shadowFullReceiverCoverage = this.fullReceiverCoverage;
+        try {
+            renderer.renderShadowCasters(viewport);
+        } finally {
+            viewport.shadowFullReceiverCoverage = false;
         }
     }
 

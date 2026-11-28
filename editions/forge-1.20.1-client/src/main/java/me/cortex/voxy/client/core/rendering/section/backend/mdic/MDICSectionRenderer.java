@@ -236,7 +236,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         MemoryUtil.memPutInt(ptr, !viewport.isShadowPass() && VoxyKeyBindings.isLodTintHeld() ? 1 : 0);
         ptr += 16; // std140 aligns the next vector to 16 bytes.
         if (viewport.isShadowPass()) {
-            me.cortex.voxy.client.core.rendering.ShadowReceiverFrustum.write(viewport, ptr);
+            if (viewport.shadowFullReceiverCoverage) MemoryUtil.memSet(ptr, 0, 64);
+            else me.cortex.voxy.client.core.rendering.ShadowReceiverFrustum.write(viewport, ptr);
             ptr += 64;
             MemoryUtil.memPutInt(ptr, viewport.shadowDirtyTiles == null ? 0 : viewport.width);
         }
