@@ -134,7 +134,7 @@ public class NodeCleaner {
         }
     }
 
-    private boolean shouldCleanGeometry() {
+    boolean shouldCleanGeometry() {
         if (this.nodeManager.isGeometryAllocationStalled()) {
             return true;
         }

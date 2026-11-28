@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering;
 
+import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.RenderProperties;
 import me.cortex.voxy.client.core.gl.GlBuffer;
@@ -8,6 +9,7 @@ import me.cortex.voxy.client.core.gl.GlTexture;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderLoader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
 import me.cortex.voxy.client.core.rendering.hierachical.ShadowCasterChanges;
 import me.cortex.voxy.client.core.rendering.post.FullscreenBlit;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
@@ -53,6 +55,9 @@ public final class ShadowDepthCache implements AutoCloseable {
     private final float[] transform = new float[16];
     private boolean cached;
     private boolean stableLastFrame;
+    private long traversalRevision = -1;
+    private long traversalEpoch;
+    private boolean shadowRequestsSettled;
 
     public ShadowDepthCache(RenderProperties properties) {
         this.properties = properties;
@@ -64,16 +69,18 @@ public final class ShadowDepthCache implements AutoCloseable {
      * vanilla terrain and moving casters. False means the caller draws normally.
      */
     public boolean draw(MDICViewport viewport, int target, GlFramebuffer destination, ShadowCasterChanges changes,
-                        long nearRevision, long atlasRevision, MDICSectionRenderer renderer, String shadowSource) {
+                        long nearRevision, long atlasRevision, MDICSectionRenderer renderer, String shadowSource,
+                        HierarchicalOcclusionTraverser traversal) {
         try {
-            return this.drawAndUpdate(viewport, target, destination, changes, nearRevision, atlasRevision, renderer, shadowSource);
+            return this.drawAndUpdate(viewport, target, destination, changes, nearRevision, atlasRevision, renderer, shadowSource, traversal);
         } finally {
             changes.clear();
         }
     }
 
     private boolean drawAndUpdate(MDICViewport viewport, int target, GlFramebuffer destination, ShadowCasterChanges changes,
-                                  long nearRevision, long atlasRevision, MDICSectionRenderer renderer, String shadowSource) {
+                                  long nearRevision, long atlasRevision, MDICSectionRenderer renderer, String shadowSource,
+                        HierarchicalOcclusionTraverser traversal) {
         if (glIsEnabled(GL_SCISSOR_TEST) || glIsEnabled(GL_POLYGON_OFFSET_FILL)
                 || (this.properties.closerDepthCompare() != GL_LESS && this.properties.closerDepthCompare() != GL_GREATER)) {
             this.cached = false;
@@ -115,12 +122,25 @@ public final class ShadowDepthCache implements AutoCloseable {
             this.cached = false;
         }
 
+        if (!sameTransform || this.traversalRevision != changes.revision()) {
+            // A previous readback cannot prove this view and node state are settled.
+            this.traversalRevision = changes.revision();
+            this.traversalEpoch++;
+            this.shadowRequestsSettled = false;
+        }
         if (this.format != GL_DEPTH_COMPONENT24 && this.format != GL_DEPTH_COMPONENT32F
                 && this.format != GL_DEPTH_COMPONENT32 && this.format != GL_DEPTH_COMPONENT16) return false;
         boolean buildCache = sameTransform || this.stableLastFrame;
         this.stableLastFrame = sameTransform;
         if (!buildCache) return false;
         if (changes.requiresFullRefresh()) this.cached = false;
+        if (!this.cached || changes.regionCount() != 0 || !this.shadowRequestsSettled
+                || RenderStatistics.enabled || traversal.needsShadowVisibilityRefresh()) {
+            long epoch = this.traversalEpoch;
+            traversal.doTraversal(viewport, empty -> {
+                if (epoch == this.traversalEpoch) this.shadowRequestsSettled = empty;
+            });
+        }
         if (!this.cached) {
             this.allocate();
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.framebuffer.id);

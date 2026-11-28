@@ -14,6 +14,7 @@ public final class ShadowCasterChanges {
     private final Int2LongOpenHashMap nodeSelections = new Int2LongOpenHashMap();
     private final LongOpenHashSet regions = new LongOpenHashSet();
     private boolean fullRefresh;
+    private long revision;
 
     public ShadowCasterChanges() {
         this.positions.defaultReturnValue(EMPTY);
@@ -22,6 +23,7 @@ public final class ShadowCasterChanges {
 
     void apply(Int2IntOpenHashMap writes, long data, boolean rootsChanged) {
         this.fullRefresh |= rootsChanged;
+        if (rootsChanged || !writes.isEmpty()) this.revision++;
         var iterator = writes.int2IntEntrySet().fastIterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
@@ -58,6 +60,10 @@ public final class ShadowCasterChanges {
             this.fullRefresh = this.regions.size() > MAX_REGIONS;
             if (this.fullRefresh) this.regions.clear();
         }
+    }
+
+    public long revision() {
+        return this.revision;
     }
 
     public boolean requiresFullRefresh() {

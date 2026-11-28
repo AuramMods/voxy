@@ -323,7 +323,6 @@ public class VoxyRenderSystem {
                 this.shadowDepthTexture = depthTexture;
             }
             this.shadowTerrainCoverage.upload(viewport, true);
-            this.traversal.doTraversal(viewport);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.shadowFramebuffer.id);
             glViewport(0, 0, resolution, resolution);
             if (renderer.getShadowBoundsPatch() != null
@@ -331,8 +330,9 @@ public class VoxyRenderSystem {
                 if (this.shadowDepthCache == null) this.shadowDepthCache = new ShadowDepthCache(this.properties);
                 if (this.shadowDepthCache.draw(viewport, depthTexture, this.shadowFramebuffer,
                         this.nodeManager.trackShadowChanges(), this.shadowTerrainCoverage.getRevision(),
-                        this.modelService.factory.getAtlasRevision(), renderer, renderer.getShadowBoundsPatch())) return;
+                        this.modelService.factory.getAtlasRevision(), renderer, renderer.getShadowBoundsPatch(), this.traversal)) return;
             }
+            this.traversal.doTraversal(viewport);
             renderer.renderShadowCasters(viewport);
         });
     }
