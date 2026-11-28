@@ -128,6 +128,8 @@ public class VoxyRenderSystem {
                 || living.hasEffect(net.minecraft.world.effect.MobEffects.DARKNESS));
     }
 
+    private volatile VoxyLpvVolume lpvVolume;
+
     private static AbstractSectionRenderer.Factory<?,? extends IGeometryData> getRenderBackendFactory() {
         //TODO: need todo a thing where selects optimal section render based on if supports the pipeline and geometry data type
         return MDICSectionRenderer.FACTORY;
@@ -175,7 +177,11 @@ public class VoxyRenderSystem {
                 this.nodeCleaner = new NodeCleaner(this.nodeManager);
                 this.traversal = new HierarchicalOcclusionTraverser(this.nodeManager, this.nodeCleaner, this.renderGen);
 
-                world.setDirtyCallback(this.nodeManager::worldEvent);
+                world.setDirtyCallback((section, flags, neighbors) -> {
+                    this.nodeManager.worldEvent(section, flags, neighbors);
+                    var volume = this.lpvVolume;
+                    if (volume != null && section.lvl == 0) volume.invalidate();
+                });
 
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
 
@@ -641,6 +647,7 @@ public class VoxyRenderSystem {
     private void releaseResources(ExceptionCleanup cleanup, GlBuffer borrowedGeometry) {
         boolean interrupted = Thread.interrupted();
         try {
+            if (this.lpvVolume != null) cleanup.run(this.lpvVolume::close);
             cleanup.run(() -> this.worldIn.setDirtyCallback(null));
             cleanup.run(() -> this.worldIn.getMapper().setBiomeCallback(null));
             cleanup.run(() -> this.worldIn.getMapper().setStateCallback(null));
@@ -669,6 +676,11 @@ public class VoxyRenderSystem {
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    public VoxyLpvVolume getLpvVolume() {
+        if (this.lpvVolume == null) this.lpvVolume = new VoxyLpvVolume(this.worldIn);
+        return this.lpvVolume;
     }
 
     public WorldEngine getEngine() {
