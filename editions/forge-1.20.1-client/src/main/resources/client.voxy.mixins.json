@@ -21,6 +21,7 @@
     "iris.MixinMatrixUniforms",
     "iris.MixinPackRenderTargetDirectives",
     "iris.MixinProgramSet",
+    "iris.MixinRenderTargets",
     "iris.MixinShaderPackSourceNames",
     "iris.MixinShadowRenderer",
     "iris.MixinStandardMacros",

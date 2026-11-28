@@ -185,6 +185,7 @@ public class IrisShaderPatch {
         public String taaOffset;
         public String shadowPatchData;
         public boolean excludeLodsFromVanillaDepth;
+        public boolean skipUnusedPreHandDepth;
         public float[] renderScale;
         public boolean useViewportDims;
         public boolean skipShaderDepthHackFix;
@@ -252,6 +253,8 @@ public class IrisShaderPatch {
     public boolean useViewportDims() {
         return this.patchData.useViewportDims;
     }
+
+    public boolean skipUnusedPreHandDepth() { return this.patchData.skipUnusedPreHandDepth; }
 
     public boolean skipShaderDepthHackFix() { return this.patchData.skipShaderDepthHackFix; }
     public Int2ObjectMap<String> getSSBOs() {

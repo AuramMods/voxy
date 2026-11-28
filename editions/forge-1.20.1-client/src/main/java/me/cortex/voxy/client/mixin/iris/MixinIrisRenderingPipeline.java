@@ -3,6 +3,7 @@ package me.cortex.voxy.client.mixin.iris;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.client.iris.IGetIrisVoxyPipelineData;
+import me.cortex.voxy.client.iris.IrisDepthCopyUsage;
 import me.cortex.voxy.client.iris.IGetVoxyPatchData;
 import me.cortex.voxy.client.iris.IrisShaderPatch;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
@@ -10,6 +11,7 @@ import net.irisshaders.iris.gl.buffer.ShaderStorageBufferHolder;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.shaderpack.programs.ProgramSet;
+import net.irisshaders.iris.targets.RenderTargets;
 import net.irisshaders.iris.uniforms.custom.CustomUniforms;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Final;
@@ -47,6 +49,15 @@ public class MixinIrisRenderingPipeline implements IGetVoxyPatchData, IGetIrisVo
         }
         if (this.patchData != null) {
             this.pipeline = IrisVoxyRenderPipelineData.buildPipeline((IrisRenderingPipeline)(Object)this, this.patchData, this.customUniforms, this.shaderStorageBufferHolder);
+        }
+    }
+
+    @Redirect(method = "beginHand", at = @At(value = "INVOKE",
+            target = "Lnet/irisshaders/iris/targets/RenderTargets;copyPreHandDepth()V"), require = 0)
+    private void voxy$copyPreHandDepthWhenUsed(RenderTargets targets) {
+        if (this.patchData == null || !this.patchData.skipUnusedPreHandDepth()
+                || ((IrisDepthCopyUsage) targets).voxy$needsPreHandDepth()) {
+            targets.copyPreHandDepth();
         }
     }
 

@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.mixin.iris;
 
 import com.google.common.collect.ImmutableSet;
+import me.cortex.voxy.client.iris.IrisDepthCopyUsage;
 import me.cortex.voxy.client.iris.VoxySamplers;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
@@ -21,5 +22,10 @@ public class MixinIrisSamplers {
         if (pipeline instanceof IrisRenderingPipeline ipipe) {
             VoxySamplers.addSamplers(ipipe, samplers);
         }
+    }
+
+    @Inject(method = "addCompositeSamplers", at = @At("HEAD"), require = 0)
+    private static void voxy$trackPreHandDepth(SamplerHolder samplers, RenderTargets targets, CallbackInfo ci) {
+        ((IrisDepthCopyUsage) targets).voxy$recordPreHandUsage(samplers.hasSampler("depthtex2"));
     }
 }
