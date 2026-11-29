@@ -438,6 +438,7 @@ public class VoxyRenderSystem {
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
             do { this.modelService.tick(this.getModelBakeBudgetNanos()); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
+            this.renderGen.releaseReadyModels();
             TimingStatistics.H.stop();
         }
         GPUTiming.INSTANCE.marker();
@@ -593,8 +594,9 @@ public class VoxyRenderSystem {
         UploadStream.INSTANCE.tick();
         //Done here as is allows less gl state resetup
         this.modelService.tick(100_000_000);
+        this.renderGen.releaseReadyModels();
         GL11.glFinish();
-        return this.nodeManager.hasWork() || this.renderGen.getTaskCount()!=0 || !this.modelService.areQueuesEmpty();
+        return this.nodeManager.hasWork() || this.renderGen.getSchedulableTaskCount()!=0 || !this.modelService.areQueuesEmpty();
     }
 
     public void setRenderDistance(float renderDistance) {

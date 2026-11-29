@@ -3,6 +3,7 @@ package me.cortex.voxy.client.core.rendering;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
@@ -10,6 +11,7 @@ import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.Arrays;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -20,6 +22,7 @@ import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BUFFER;
 /** Owns the main viewport's target plan and publishes coverage after the geometry uploads. */
 public final class DirectLodTerrain {
     private static final int BUILD_LIMIT = 64;
+    private static final int RETENTION_LIMIT = 32_768;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
     private static final int MASK_BINDING = 7;
     private static final int[] HIDDEN_MASK = {};
@@ -47,7 +50,8 @@ public final class DirectLodTerrain {
     private final LodDrawCover cover = new LodDrawCover();
     private final LongArrayList changedTiles = new LongArrayList();
     private GlBuffer maskBuffer = new GlBuffer(32, true);
-    private int waiting;
+    private final int[] waiting = new int[WorldEngine.MAX_LOD_LAYER + 1];
+    private int viewId;
     private int stage = -1;
     private boolean masksDirty;
 
@@ -88,6 +92,7 @@ public final class DirectLodTerrain {
         long now = System.nanoTime();
         if (!next.equals(this.signature) && now >= this.nextView) {
             this.signature = next;
+            this.nodes.setAdmittedDetail(0);
             this.nextView = now + VIEW_INTERVAL;
             this.requested = LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision);
             this.pending.set(this.requested);
@@ -100,17 +105,24 @@ public final class DirectLodTerrain {
         Tile previous = this.tiles.get(key);
         if (publication == AsyncNodeManager.Publication.REMOVED) {
             this.tiles.remove(key);
+            LodWorkTrace.section("directRemoved", key, 0, this.viewId);
             this.masksDirty |= previous == Tile.REMOVING;
             return;
         }
         if (previous == null || previous == Tile.REMOVING) return;
-        if (previous == Tile.WAITING) this.waiting--;
+        if (previous == Tile.WAITING) this.waiting[WorldEngine.getLevel(key)]--;
         this.tiles.put(key, switch (publication) {
             case MESH -> Tile.DRAWABLE;
             case EMPTY -> Tile.EMPTY;
             case UNAVAILABLE -> Tile.UNAVAILABLE;
             case REMOVED -> throw new IllegalStateException();
         });
+        LodWorkTrace.section(switch (publication) {
+            case MESH -> "directDrawable";
+            case EMPTY -> "directEmpty";
+            case UNAVAILABLE -> "directUnavailable";
+            case REMOVED -> throw new IllegalStateException();
+        }, key, 0, this.viewId);
         this.changedTiles.add(key);
     }
 
@@ -127,9 +139,21 @@ public final class DirectLodTerrain {
             }
             this.current = selected;
             this.wanted = selected.keys;
-            this.masksDirty |= this.cover.retain(region -> Double.isFinite(selected.view.visibleDistanceSquared(region)));
+            if (LodWorkTrace.ENABLED) {
+                int revision = ++this.viewId;
+                var keys = selected.keys.iterator();
+                while (keys.hasNext()) LodWorkTrace.section("directTarget", keys.nextLong(), 0, revision);
+                LodWorkTrace.section("directPlan", 0, selected.keys.size(), revision);
+            }
+            this.masksDirty |= this.cover.retain(selected.view::inRetentionRange);
         }
         if (this.current == null) return;
+
+        boolean underPressure = this.tiles.size() > RETENTION_LIMIT
+                || this.nodes.getUsedGeometryCapacity() > this.nodes.getGeometryCapacity() * 3 / 4;
+        if (underPressure && (changedView || !this.changedTiles.isEmpty())) {
+            this.masksDirty |= this.cover.retain(region -> Double.isFinite(this.current.view.visibleDistanceSquared(region)));
+        }
 
         if (changedView) {
             for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
@@ -138,18 +162,19 @@ public final class DirectLodTerrain {
         } else {
             for (int i = 0; i < this.changedTiles.size(); i++) this.publish(this.changedTiles.getLong(i));
         }
-        this.changedTiles.clear();
-
-        var entries = this.tiles.long2ObjectEntrySet().fastIterator();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            long key = entry.getLongKey();
-            var tile = entry.getValue();
-            if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
-            if (tile == Tile.WAITING) this.waiting--;
-            if (this.nodes.removeTopLevel(key)) entry.setValue(Tile.REMOVING);
-            else entries.remove();
-            this.masksDirty |= tile == Tile.DRAWABLE;
+        if (changedView || !this.changedTiles.isEmpty()) {
+            var entries = this.tiles.long2ObjectEntrySet().fastIterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                long key = entry.getLongKey();
+                var tile = entry.getValue();
+                if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
+                if (tile == Tile.WAITING) this.waiting[WorldEngine.getLevel(key)]--;
+                if (this.nodes.removeTopLevel(key)) entry.setValue(Tile.REMOVING);
+                else entries.remove();
+                this.masksDirty |= tile == Tile.DRAWABLE;
+            }
+            this.changedTiles.clear();
         }
         if (this.masksDirty) {
             this.uploadMasks();
@@ -159,15 +184,19 @@ public final class DirectLodTerrain {
         if (this.current.view != this.requested) return;
 
         int fetchLimit = this.network == null ? 0 : this.network.capacity();
-        var batch = LodStageScheduler.next(this.current.plan, this::status, fetchLimit, BUILD_LIMIT - this.waiting);
+        var batch = LodStageScheduler.next(this.current.plan, this::status, fetchLimit, BUILD_LIMIT);
         this.stage = batch.detail();
+        this.nodes.setAdmittedDetail(this.stage >= 0 ? this.stage : WorldEngine.MAX_LOD_LAYER);
         if (this.network != null) {
             this.network.preempt(this.current.keys, this.stage);
             if (batch.fetch().length != 0) this.network.fetch(batch.fetch());
         }
-        for (long key : batch.build()) {
+        if (this.stage < 0) return;
+        int buildCount = Math.min(batch.build().length, BUILD_LIMIT - this.waiting[this.stage]);
+        for (int i = 0; i < buildCount; i++) {
+            long key = batch.build()[i];
             this.tiles.put(key, Tile.WAITING);
-            this.waiting++;
+            this.waiting[this.stage]++;
             this.nodes.addTopLevel(key);
         }
     }
@@ -199,8 +228,9 @@ public final class DirectLodTerrain {
             } else if (!this.cover.draws(key)) {
                 this.masksDirty = true;
             }
-        } else if (tile == Tile.EMPTY && this.current.keys.contains(key)) {
-            this.masksDirty |= this.cover.publish(key, false);
+        } else if (tile == Tile.EMPTY) {
+            if (this.current.keys.contains(key)) this.masksDirty |= this.cover.publish(key, false);
+            else this.masksDirty |= this.cover.clearMesh(key);
         }
     }
 
@@ -214,7 +244,7 @@ public final class DirectLodTerrain {
                 masks.put(key, HIDDEN_MASK);
             }
         }
-        int slots = Integer.highestOneBit(Math.max(1, masks.size() * 4 - 1)) << 1;
+        int slots = masks.isEmpty() ? 1 : Integer.highestOneBit(masks.size() * 4 - 1) << 1;
         int maskWords = masks.values().stream().mapToInt(words -> words.length).sum();
         long payloadStart = 16L + slots * 16L;
         long size = payloadStart + maskWords * 4L;
@@ -251,7 +281,7 @@ public final class DirectLodTerrain {
     }
 
     public void addDebug(java.util.List<String> debug) {
-        debug.add("Direct LOD stage " + this.stage + ", waiting " + this.waiting + ", resident " + this.tiles.size());
+        debug.add("Direct LOD stage " + this.stage + ", waiting " + Arrays.stream(this.waiting).sum() + ", resident " + this.tiles.size());
     }
 
     public void close() {

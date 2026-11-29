@@ -108,6 +108,11 @@ public class AsyncNodeManager {
     public void enableDirectTargets(LongPredicate demand, ObjLongConsumer<Publication> publication) {
         this.directDemand = demand;
         this.directPublication = publication;
+        this.renderService.enableDirectTargets();
+    }
+
+    public void setAdmittedDetail(int detail) {
+        this.renderService.setAdmittedDetail(detail);
     }
 
     public boolean usesDirectTargets() {
@@ -311,10 +316,13 @@ public class AsyncNodeManager {
             var job = this.geometryUpdateQueue.peek();
             if (job == null)
                 break;
-            if (this.usesDirectTargets() && !this.directDemand.test(job.position)) {
-                this.geometryUpdateQueue.poll().free();
-                workDone++;
-                continue;
+            if (this.usesDirectTargets()) {
+                boolean installed = this.manager.hasInstalledMesh(job.position);
+                if (installed ? job.unavailable : !this.directDemand.test(job.position)) {
+                    this.geometryUpdateQueue.poll().free();
+                    workDone++;
+                    continue;
+                }
             }
             if (!this.geometryManager.canUpload(job)) {
                 this.geometryAllocationStalled = true;

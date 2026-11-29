@@ -290,8 +290,10 @@ public class HierarchicalOcclusionTraverser {
         //Traverse
         this.traverseInternal();
 
-        if (!this.nodeManager.usesDirectTargets() || requestScanComplete != null) {
+        if (!this.nodeManager.usesDirectTargets()) {
             this.downloadRequestQueue(viewport.isShadowPass(), requestBudget == 0 ? null : requestScanComplete);
+        } else if (requestScanComplete != null) {
+            requestScanComplete.accept(true);
         }
 
         if (RenderStatistics.enabled) {
@@ -362,6 +364,7 @@ public class HierarchicalOcclusionTraverser {
         }
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT|GL_COMMAND_BARRIER_BIT);
 
+        if (this.nodeManager.usesDirectTargets()) return;
         //Dispatch max iterations
         for (int iter = 1; iter < MAX_ITERATIONS; iter++) {
             glUniform1ui(NODE_QUEUE_INDEX_BINDING, iter);

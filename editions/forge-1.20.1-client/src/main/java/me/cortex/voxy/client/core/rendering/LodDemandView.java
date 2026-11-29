@@ -44,6 +44,14 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
                 WorldEngine.getX(key), WorldEngine.getY(key), WorldEngine.getZ(key));
     }
 
+    public boolean inRetentionRange(long key) {
+        int size = sectionSize(WorldEngine.getLevel(key));
+        double dx = WorldEngine.getX(key) * (double) size - this.x;
+        double dz = WorldEngine.getZ(key) * (double) size - this.z;
+        double retentionRadius = this.radius + 64.0;
+        return axisDistanceSquared(dx, size) + axisDistanceSquared(dz, size) <= retentionRadius * retentionRadius;
+    }
+
     private static double axisDistanceSquared(double min, int size) {
         double distance = Math.max(0, Math.max(min, -min - size));
         return distance * distance;

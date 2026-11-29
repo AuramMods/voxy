@@ -37,15 +37,19 @@ public class RenderGenerationService {
         boolean hasDoneModelRequestOuter;
         int attempts;
         int addin;
+        boolean processing;
+        boolean refresh;
+        IdNotYetComputedException waitingForModel;
         long priority = Long.MIN_VALUE;
         private BuildTask(long position) {
             this.position = position;
         }
-        private void updatePriority() {
+        private void updatePriority(boolean direct) {
             int unique = COUNTER.incrementAndGet();
-            int lvl = WorldEngine.MAX_LOD_LAYER-WorldEngine.getLevel(this.position);
-            lvl = Math.min(lvl, 3);//Make the 2 highest quality have equal priority
-            this.priority = (((lvl*3L + Math.min(this.attempts, 3))*2 + this.addin) <<32) + Integer.toUnsignedLong(unique);
+            int level = WorldEngine.getLevel(this.position);
+            int lvl = direct ? level : Math.min(WorldEngine.MAX_LOD_LAYER - level, 3);
+            long priority = (direct ? lvl * 4L : lvl * 3L) + Math.min(this.attempts, 3);
+            this.priority = ((priority * 2 + this.addin) << 32) + Integer.toUnsignedLong(unique);
             this.addin = 0;
         }
     }
@@ -53,6 +57,10 @@ public class RenderGenerationService {
     private final AtomicInteger holdingSectionCount = new AtomicInteger();//Used to limit section holding
 
     private volatile int taskQueueCount;
+    private volatile int schedulableTaskCount;
+    private boolean directTargets;
+    private int admittedDetail;
+    private final Long2ObjectOpenHashMap<BuildTask> waitingForModels = new Long2ObjectOpenHashMap<>();
     // The queue and its position index share a lock so a worker and a prune cannot both take a task.
     private final Object taskLock = new Object();
     private final PriorityQueue<BuildTask> taskQueue = new PriorityQueue<>(5000, (a,b)-> Long.compareUnsigned(a.priority, b.priority));
@@ -83,8 +91,47 @@ public class RenderGenerationService {
                 this.processJob(factory, seenMissed);
             }, factory::free);
         }, 10, "Section mesh generation service");
-        this.scheduler = new MeshJobScheduler(this.service::execute, this::getTaskCount,
+        this.scheduler = new MeshJobScheduler(this.service::execute, this::getSchedulableTaskCount,
                 VoxyConfig.CONFIG.meshJobsPerSecond, VoxyConfig.CONFIG.meshWarmupSeconds, System::nanoTime);
+    }
+
+    public void enableDirectTargets() {
+        this.directTargets = true;
+    }
+
+    public void setAdmittedDetail(int detail) {
+        synchronized (this.taskLock) {
+            if (this.admittedDetail == detail) return;
+            this.admittedDetail = detail;
+            this.updateQueueState();
+            this.scheduler.queueChanged();
+        }
+    }
+
+    public int getSchedulableTaskCount() {
+        return this.schedulableTaskCount;
+    }
+
+    /** Wake only meshes whose missing model data is now published. */
+    public void releaseReadyModels() {
+        if (!this.directTargets) return;
+        synchronized (this.taskLock) {
+            var iterator = this.waitingForModels.long2ObjectEntrySet().fastIterator();
+            while (iterator.hasNext()) {
+                var entry = iterator.next();
+                var task = entry.getValue();
+                var model = task.waitingForModel;
+                if (!this.modelAvailable(model)) continue;
+                iterator.remove();
+                task.waitingForModel = null;
+                this.queueTask(task);
+            }
+        }
+    }
+
+    private boolean modelAvailable(IdNotYetComputedException model) {
+        return model.isIdBlockId ? this.modelBakery.factory.hasModelForBlockId(model.id)
+                : this.modelBakery.factory.hasFluidStateForClientId(model.id);
     }
 
     public void updateMeshJobLimit(int jobsPerSecond, int graceSeconds, boolean idle) {
@@ -155,10 +202,14 @@ public class RenderGenerationService {
     private void processJob(RenderDataFactory factory, IntOpenHashSet seenMissedIds) {
         BuildTask task;
         synchronized (this.taskLock) {
-            task = this.taskQueue.poll();
-            if (task != null) {
-                this.taskMap.remove(task.position);
-                this.taskQueueCount = this.taskQueue.size();
+            task = this.taskQueue.peek();
+            if (task != null && (!this.directTargets || WorldEngine.getLevel(task.position) <= this.admittedDetail)) {
+                this.taskQueue.remove();
+                if (this.directTargets) task.processing = true;
+                else this.taskMap.remove(task.position);
+                this.updateQueueState();
+            } else {
+                task = null;
             }
             this.scheduler.jobStarted(task != null);
         }
@@ -168,7 +219,7 @@ public class RenderGenerationService {
         WorldSection section = task.section == null ? this.acquireSection(task.position) : task.section;
         if (section == null) {
             LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
-            if (this.resultConsumer != null) {
+            if ((!this.directTargets || this.finishDirectTask(task)) && this.resultConsumer != null) {
                 this.resultConsumer.accept(BuiltSection.unavailable(task.position));
             }
             return;
@@ -184,15 +235,18 @@ public class RenderGenerationService {
                     mesh.isEmpty() ? 0 : mesh.geometryBuffer.size, -1);
         } catch (IdNotYetComputedException e) {
             this.requestMissingModels(task, section, seenMissedIds, e);
-            requeued = this.requeueTask(task, section);
+            if (this.directTargets) this.waitForModel(task, e);
+            else requeued = this.requeueTask(task, section);
         } finally {
             if (!requeued) {
                 if (task.section == null) section.release();
                 else this.releaseHeldSection(task);
             }
         }
-        if (mesh != null) {//If the mesh is null it means it didnt finish, so dont submit
-            if (this.resultConsumer != null) {
+        if (mesh != null) {
+            if (this.directTargets && !this.finishDirectTask(task)) {
+                mesh.free();
+            } else if (this.resultConsumer != null) {
                 boolean hasGeometry = !mesh.isEmpty();
                 this.resultConsumer.accept(mesh);
                 if (hasGeometry) COMPLETED_MESHES.increment();
@@ -234,10 +288,45 @@ public class RenderGenerationService {
         task.addin = WorldEngine.getLevel(task.position) > 2 ? 1 : 0;
     }
 
+    private boolean finishDirectTask(BuildTask task) {
+        synchronized (this.taskLock) {
+            this.taskMap.remove(task.position);
+            if (!this.service.isLive() || !this.isWatched(task.position)) return false;
+            if (!task.refresh) return true;
+            this.queueTask(new BuildTask(task.position));
+            return false;
+        }
+    }
+
+    private void waitForModel(BuildTask task, IdNotYetComputedException model) {
+        synchronized (this.taskLock) {
+            if (!this.service.isLive() || !this.isWatched(task.position)) {
+                this.taskMap.remove(task.position);
+                return;
+            }
+            task.processing = false;
+            task.refresh = false;
+            if (this.modelAvailable(model)) {
+                this.queueTask(task);
+            } else {
+                task.waitingForModel = new IdNotYetComputedException(model.id, model.isIdBlockId);
+                this.waitingForModels.put(task.position, task);
+            }
+        }
+    }
+
     public void enqueueTask(long pos) {
         synchronized (this.taskLock) {
-            if (!this.service.isLive() || this.taskMap.containsKey(pos) || !this.isWatched(pos)) return;
-            this.queueTask(new BuildTask(pos));
+            if (!this.service.isLive() || !this.isWatched(pos)) return;
+            var pending = this.taskMap.get(pos);
+            if (pending == null) {
+                this.queueTask(new BuildTask(pos));
+            } else if (pending.processing) {
+                pending.refresh = true;
+            } else if (pending.waitingForModel != null) {
+                this.waitingForModels.remove(pos);
+                this.queueTask(new BuildTask(pos));
+            }
         }
     }
 
@@ -262,11 +351,18 @@ public class RenderGenerationService {
     }
 
     private void queueTask(BuildTask task) {
-        task.updatePriority();
+        task.updatePriority(this.directTargets);
         this.taskMap.put(task.position, task);
         this.taskQueue.add(task);
-        this.taskQueueCount = this.taskQueue.size();
+        this.updateQueueState();
         this.scheduler.queueChanged();
+    }
+
+    private void updateQueueState() {
+        this.taskQueueCount = this.taskQueue.size();
+        var head = this.taskQueue.peek();
+        this.schedulableTaskCount = head != null && (!this.directTargets
+                || WorldEngine.getLevel(head.position) <= this.admittedDetail) ? this.taskQueueCount : 0;
     }
 
     private boolean isWatched(long pos) {
@@ -275,13 +371,20 @@ public class RenderGenerationService {
 
     public void pruneUnwatchedTasks() {
         synchronized (this.taskLock) {
+            var waiting = this.waitingForModels.keySet().iterator();
+            while (waiting.hasNext()) {
+                long key = waiting.nextLong();
+                if (this.isWatched(key)) continue;
+                this.taskMap.remove(key);
+                waiting.remove();
+            }
             if (!this.taskQueue.removeIf(task -> {
                 if (this.isWatched(task.position)) return false;
                 this.taskMap.remove(task.position);
                 this.releaseHeldSection(task);
                 return true;
             })) return;
-            this.taskQueueCount = this.taskQueue.size();
+            this.updateQueueState();
             this.scheduler.queueChanged();
         }
     }
@@ -307,7 +410,9 @@ public class RenderGenerationService {
                     cleanup.run(() -> { throw new IllegalStateException("Mesh task map mismatch"); });
                 }
             }
-            this.taskQueueCount = 0;
+            this.waitingForModels.keySet().forEach((long key) -> this.taskMap.remove(key));
+            this.waitingForModels.clear();
+            this.updateQueueState();
             if (!this.taskMap.isEmpty() || this.holdingSectionCount.get() != 0) {
                 cleanup.run(() -> { throw new IllegalStateException("Mesh task cleanup incomplete"); });
             }

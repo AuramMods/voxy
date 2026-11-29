@@ -1067,6 +1067,10 @@ public class ModelFactory {
         return this.idMappings[blockId] != -1;
     }
 
+    public boolean hasFluidStateForClientId(int clientBlockStateId) {
+        return this.fluidStateLUT[clientBlockStateId] != -1;
+    }
+
     public int getFluidClientStateId(int clientBlockStateId) {
         int map = this.fluidStateLUT[clientBlockStateId];
         if (map == -1) {

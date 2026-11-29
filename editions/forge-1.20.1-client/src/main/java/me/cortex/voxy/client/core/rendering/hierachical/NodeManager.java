@@ -185,6 +185,12 @@ public class NodeManager {
 
     //==================================================================================================================
 
+    boolean hasInstalledMesh(long key) {
+        int node = this.activeSectionMap.get(key);
+        return node != -1 && (node & NODE_TYPE_MSK) != NODE_TYPE_REQUEST
+                && this.nodeData.getNodeGeometry(node & NODE_ID_MSK) >= 0;
+    }
+
     public boolean processGeometryResult(BuiltSection sectionResult) {
         long pos = sectionResult.position;
         int nodeId = this.activeSectionMap.get(pos);

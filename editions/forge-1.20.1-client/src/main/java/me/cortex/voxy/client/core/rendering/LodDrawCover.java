@@ -3,6 +3,9 @@ package me.cortex.voxy.client.core.rendering;
 import it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+
+import java.util.function.LongPredicate;
 import me.cortex.voxy.common.world.WorldEngine;
 
 /** Disjoint spatial coverage for published meshes, including partially replaced parents. */
@@ -52,8 +55,8 @@ public final class LodDrawCover {
         return true;
     }
 
-    public boolean retain(java.util.function.LongPredicate visible) {
-        var discarded = new it.unimi.dsi.fastutil.longs.LongArrayList();
+    public boolean retain(LongPredicate visible) {
+        var discarded = new LongArrayList();
         this.forEachRegion((region, mesh) -> {
             if (!visible.test(region)) discarded.add(region);
         });
@@ -63,6 +66,16 @@ public final class LodDrawCover {
             this.removeRegion(key, this.regions.get(key));
         }
         return !discarded.isEmpty();
+    }
+
+    public boolean clearMesh(long mesh) {
+        if (this.meshRegions.remove(mesh) == 0) return false;
+        var iterator = this.regions.long2LongEntrySet().fastIterator();
+        while (iterator.hasNext()) {
+            var entry = iterator.next();
+            if (entry.getLongValue() == mesh) entry.setValue(NO_MESH);
+        }
+        return true;
     }
 
     public long at(int x, int y, int z) {

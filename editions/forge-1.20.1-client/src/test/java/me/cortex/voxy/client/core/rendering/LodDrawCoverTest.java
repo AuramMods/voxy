@@ -65,4 +65,23 @@ class LodDrawCoverTest {
         assertFalse(cover.draws(coarse));
         assertTrue(cover.draws(WorldEngine.getWorldSectionId(0, 0, 0, 0)));
     }
+
+    @Test
+    void liveEditCanEmptyAReplacedParentWithoutErasingItsFineNeighbor() {
+        var cover = new LodDrawCover();
+        long coarse = WorldEngine.getWorldSectionId(1, 0, 0, 0);
+        long fine = WorldEngine.getWorldSectionId(0, 1, 0, 0);
+        cover.publish(coarse, true);
+        cover.publish(fine, true);
+
+        assertTrue(cover.clearMesh(coarse));
+        assertFalse(cover.draws(coarse));
+        assertEquals(LodDrawCover.NO_MESH, cover.at(0, 0, 0));
+        assertEquals(fine, cover.at(1, 0, 0));
+        assertTrue(cover.partialMeshMasks().isEmpty());
+
+        assertTrue(cover.retain(key -> key == fine));
+        assertEquals(LodDrawCover.NO_COVER, cover.at(0, 0, 0));
+        assertEquals(fine, cover.at(1, 0, 0));
+    }
 }
