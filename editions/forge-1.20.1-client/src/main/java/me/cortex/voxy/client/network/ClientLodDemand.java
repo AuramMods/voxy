@@ -2,11 +2,11 @@ package me.cortex.voxy.client.network;
 
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.client.core.rendering.LodDemandView;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.network.LodChannel;
 import me.cortex.voxy.common.world.WorldEngine;
-import org.joml.FrustumIntersection;
 
 import java.util.Comparator;
 import java.util.PriorityQueue;
@@ -23,39 +23,23 @@ final class ClientLodDemand {
         }
     }
 
-    private final double cameraX;
-    private final double cameraY;
-    private final double cameraZ;
-    private final FrustumIntersection frustum;
-    private final int minY;
-    private final int maxY;
-    private final float radiusBlocks;
-    private final double radiusSquared;
-    private final double lodDistanceScaleSquared;
+    private final LodDemandView view;
     private final PriorityQueue<Tile> visible = new PriorityQueue<>(Comparator.comparingDouble(Tile::distanceSquared)
             .thenComparingLong(Tile::key));
 
     ClientLodDemand(Viewport<?> view, int minY, int maxY, float radiusBlocks) {
-        this.cameraX = view.cameraX;
-        this.cameraY = view.cameraY;
-        this.cameraZ = view.cameraZ;
-        this.frustum = new FrustumIntersection(view.MVP);
-        this.minY = minY;
-        this.maxY = maxY;
-        this.radiusBlocks = radiusBlocks;
-        this.radiusSquared = (double) radiusBlocks * radiusBlocks;
-        this.lodDistanceScaleSquared = view.getLodDistanceScaleSquared(VoxyConfig.CONFIG.subDivisionSize);
+        this.view = LodDemandView.capture(view, minY, maxY, radiusBlocks, VoxyConfig.CONFIG.subDivisionSize);
     }
 
     long[] plan(LodSectionStorage storage) {
         int rootLevel = WorldEngine.MAX_LOD_LAYER;
         int rootSize = 32 << rootLevel;
-        int xCenter = (int) Math.floor(this.cameraX / rootSize);
-        int zCenter = (int) Math.floor(this.cameraZ / rootSize);
-        int radius = Math.min(MAX_ROOT_RADIUS, (int) Math.ceil(this.radiusBlocks / rootSize) + 1);
+        int xCenter = (int) Math.floor(this.view.x() / rootSize);
+        int zCenter = (int) Math.floor(this.view.z() / rootSize);
+        int radius = Math.min(MAX_ROOT_RADIUS, (int) Math.ceil(this.view.radius() / rootSize) + 1);
         for (int z = zCenter - radius; z <= zCenter + radius; z++) {
             for (int x = xCenter - radius; x <= xCenter + radius; x++) {
-                for (int y = Math.floorDiv(this.minY, rootSize); y <= Math.floorDiv(this.maxY - 1, rootSize); y++) {
+                for (int y = Math.floorDiv(this.view.minY(), rootSize); y <= Math.floorDiv(this.view.maxY() - 1, rootSize); y++) {
                     this.enqueue(rootLevel, x, y, z);
                 }
             }
@@ -64,9 +48,8 @@ final class ClientLodDemand {
         var wanted = new LongLinkedOpenHashSet();
         for (int i = 0; i < MAX_VISITS && !this.visible.isEmpty() && wanted.size() < MAX_CANDIDATES; i++) {
             var tile = this.visible.remove();
-            int size = 32 << tile.level;
             var cached = storage.remoteTile(tile.key());
-            if (tile.level > 0 && Math.max(1, tile.distanceSquared) < this.lodDistanceScaleSquared * size * size
+            if (this.view.refines(tile.level, tile.distanceSquared)
                     && cached != null && cached.children() != 0) {
                 for (int child = 0; child < 8; child++) {
                     if ((cached.children() & 1 << child) == 0) continue;
@@ -96,30 +79,14 @@ final class ClientLodDemand {
         // The renderer keeps the parent until its children are ready to replace it as a group.
         for (int child = 0; child < 8 && wanted.size() < MAX_CANDIDATES; child++) {
             int childY = y + (child >> 2);
-            if ((children & 1 << child) != 0 && childY * size < this.maxY && (childY + 1) * size > this.minY) {
+            if ((children & 1 << child) != 0 && childY * size < this.view.maxY() && (childY + 1) * size > this.view.minY()) {
                 wanted.add(WorldEngine.getWorldSectionId(level, x + (child & 1), childY, z + ((child >> 1) & 1)));
             }
         }
     }
 
     private void enqueue(int level, int x, int y, int z) {
-        int size = 32 << level;
-        int bottom = Math.max(this.minY, y * size);
-        int top = Math.min(this.maxY, (y + 1) * size);
-        if (bottom >= top) return;
-        float dx = (float) (x * (double) size - this.cameraX);
-        float dz = (float) (z * (double) size - this.cameraZ);
-        float dy = (float) (bottom - this.cameraY);
-        float ymax = (float) (top - this.cameraY);
-        double range = distanceToAxis(dx, dx + size) + distanceToAxis(dz, dz + size);
-        if (range <= this.radiusSquared && this.frustum.testAab(dx, dy, dz, dx + size, ymax, dz + size)) {
-            float sectionY = (float) (y * (double) size - this.cameraY);
-            this.visible.add(new Tile(level, x, y, z, range + distanceToAxis(sectionY, sectionY + size)));
-        }
-    }
-
-    private static double distanceToAxis(float from, float to) {
-        double distance = Math.max(0, Math.max(from, -to));
-        return distance * distance;
+        double distance = this.view.visibleDistanceSquared(level, x, y, z);
+        if (Double.isFinite(distance)) this.visible.add(new Tile(level, x, y, z, distance));
     }
 }

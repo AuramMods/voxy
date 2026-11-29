@@ -1,0 +1,74 @@
+package me.cortex.voxy.client.core.rendering;
+
+import me.cortex.voxy.common.world.WorldEngine;
+import org.joml.FrustumIntersection;
+import org.joml.Matrix4f;
+import org.junit.jupiter.api.Test;
+
+import java.util.HashSet;
+import java.util.Set;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class LodTargetPlanTest {
+    @Test
+    void selectsOneDetailForEachVisibleAreaWithoutAncestors() {
+        var view = new LodDemandView(-15.25, 20, -37.5, -64, 120, 352, 4, wideFrustum());
+        var plan = LodTargetPlan.select(view, () -> false);
+        var keys = keys(plan);
+        assertFalse(plan.stage(0).isEmpty());
+        assertFalse(plan.stage(1).isEmpty());
+        assertFalse(plan.stage(2).isEmpty());
+
+        for (long key : keys) {
+            int detail = WorldEngine.getLevel(key);
+            int x = WorldEngine.getX(key);
+            int y = WorldEngine.getY(key);
+            int z = WorldEngine.getZ(key);
+            assertFalse(view.refines(detail, view.visibleDistanceSquared(key)));
+            while (detail < WorldEngine.MAX_LOD_LAYER) {
+                long parent = WorldEngine.getWorldSectionId(++detail, x >>= 1, y >>= 1, z >>= 1);
+                assertFalse(keys.contains(parent));
+            }
+        }
+        for (int z = -10; z <= 8; z++) for (int x = -9; x <= 8; x++) for (int y = -2; y < 4; y++) {
+            if (!Double.isFinite(view.visibleDistanceSquared(0, x, y, z))) continue;
+            int cover = 0;
+            for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+                if (keys.contains(WorldEngine.getWorldSectionId(detail, x >> detail, y >> detail, z >> detail))) cover++;
+            }
+            assertEquals(1, cover);
+        }
+    }
+
+    @Test
+    void zoomRefinesDirectlyAndStagesStayNearestFirst() {
+        var wide = new LodDemandView(0, 0, 0, 0, 32, 220, 1, wideFrustum());
+        var zoom = new LodDemandView(0, 0, 0, 0, 32, 220, 25, wideFrustum());
+        var initial = LodTargetPlan.select(wide, () -> false);
+        var closer = LodTargetPlan.select(zoom, () -> false);
+        long detailKey = WorldEngine.getWorldSectionId(0, 3, 0, 0);
+        assertFalse(keys(initial).contains(detailKey));
+        assertTrue(keys(closer).contains(detailKey));
+        for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            double previous = -1;
+            for (var target : closer.stage(detail)) {
+                assertTrue(target.distanceSquared() >= previous);
+                previous = target.distanceSquared();
+            }
+        }
+        assertNull(LodTargetPlan.select(zoom, () -> true));
+    }
+
+    private static Set<Long> keys(LodTargetPlan plan) {
+        var keys = new HashSet<Long>();
+        for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            for (var target : plan.stage(detail)) assertTrue(keys.add(target.key()));
+        }
+        return keys;
+    }
+
+    private static FrustumIntersection wideFrustum() {
+        return new FrustumIntersection(new Matrix4f().ortho(-1024, 1024, -1024, 1024, -1024, 1024));
+    }
+}
