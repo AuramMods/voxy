@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.iris;
 
+import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import net.irisshaders.iris.gl.sampler.SamplerHolder;
 import net.irisshaders.iris.gl.texture.TextureType;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
@@ -22,10 +23,13 @@ public class VoxySamplers {
     }
 
     private static int depthTexture(IrisRenderingPipeline pipeline, boolean translucent) {
-        var data = ((IGetIrisVoxyPipelineData) pipeline).voxy$getPipelineData();
-        if (data == null || data.thePipeline == null) return 0;
+        var iris = (IGetIrisVoxyPipelineData) pipeline;
+        var data = iris.voxy$getPipelineData();
+        if (IGetVoxyRenderSystem.getNullable() == null || data == null || data.thePipeline == null) {
+            return iris.voxy$getEmptyDepthTexture();
+        }
         var framebuffer = translucent ? data.thePipeline.fbTranslucent : data.thePipeline.fb;
         var depth = framebuffer.getDepthTex();
-        return depth == null ? 0 : depth.id;
+        return depth == null ? iris.voxy$getEmptyDepthTexture() : depth.id;
     }
 }

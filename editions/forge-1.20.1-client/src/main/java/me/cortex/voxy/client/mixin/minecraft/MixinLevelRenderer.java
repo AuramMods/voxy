@@ -89,12 +89,12 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
             Logger.info("Not creating renderer due to disabled");
             return;
         }
-        if (!VoxyConfig.CONFIG.isRenderingEnabled()) {
-            Logger.info("Not creating renderer due to disabled rendering");
-            return;
-        }
         if (this.level == null) {
             Logger.error("Not creating renderer due to null world");
+            return;
+        }
+        if (!VoxyConfig.CONFIG.isRenderingEnabled(this.level.dimension().location())) {
+            Logger.info("Not creating renderer because rendering is disabled for " + this.level.dimension().location());
             return;
         }
         var instance = (VoxyClientInstance)VoxyCommon.getInstance();

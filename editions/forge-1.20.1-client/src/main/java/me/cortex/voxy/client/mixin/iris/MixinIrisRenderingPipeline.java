@@ -7,6 +7,7 @@ import me.cortex.voxy.client.iris.IrisDepthCopyUsage;
 import me.cortex.voxy.client.iris.IGetVoxyPatchData;
 import me.cortex.voxy.client.iris.IrisShaderPatch;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
+import net.minecraft.client.renderer.texture.AbstractTexture;
 import net.irisshaders.iris.gl.buffer.ShaderStorageBufferHolder;
 import net.irisshaders.iris.gl.sampler.GlSampler;
 import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
@@ -23,9 +24,10 @@ import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 @Mixin(value = IrisRenderingPipeline.class, remap = false)
-public class MixinIrisRenderingPipeline implements IGetVoxyPatchData, IGetIrisVoxyPipelineData {
+public abstract class MixinIrisRenderingPipeline implements IGetVoxyPatchData, IGetIrisVoxyPipelineData {
     @Shadow @Final private CustomUniforms customUniforms;
     @Shadow private ShaderStorageBufferHolder shaderStorageBufferHolder;
+    @Shadow protected abstract AbstractTexture getWhitePixel();
     @Unique IrisShaderPatch patchData;
     @Unique
     IrisVoxyRenderPipelineData pipeline;
@@ -83,6 +85,11 @@ public class MixinIrisRenderingPipeline implements IGetVoxyPatchData, IGetIrisVo
     @Override
     public IrisVoxyRenderPipelineData voxy$getPipelineData() {
         return this.pipeline;
+    }
+
+    @Override
+    public int voxy$getEmptyDepthTexture() {
+        return this.getWhitePixel().getId();
     }
 
     @Override

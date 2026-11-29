@@ -6,4 +6,6 @@ public interface IGetIrisVoxyPipelineData {
     IrisVoxyRenderPipelineData voxy$getPipelineData();
 
     GlSampler voxy$getDepthSampler();
+
+    int voxy$getEmptyDepthTexture();
 }

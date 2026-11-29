@@ -8,6 +8,7 @@ import me.cortex.voxy.client.core.SSAO;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.cpu.CpuLayout;
 import me.cortex.voxy.commonImpl.VoxyCommon;
+import net.minecraft.resources.ResourceLocation;
 
 import java.io.FileReader;
 import java.io.IOException;
@@ -15,6 +16,7 @@ import java.lang.reflect.Modifier;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.util.List;
 import java.util.Locale;
 //? if 1.20.1
 import me.jellysquid.mods.sodium.client.gui.options.storage.OptionStorage;
@@ -47,6 +49,7 @@ public class VoxyConfig
 
     public boolean enabled = true;
     public boolean enableRendering = true;
+    public List<String> renderingDimensionBlacklist = List.of("nomadictents:*");
     public boolean ingestEnabled = true;
     public float sectionRenderDistance = 8;
     public int shaderShadowDistance = 0;
@@ -229,5 +232,15 @@ public class VoxyConfig
 
     public boolean isRenderingEnabled() {
         return VoxyCommon.isAvailable() && this.enabled && this.enableRendering;
+    }
+
+    public boolean isRenderingEnabled(ResourceLocation dimension) {
+        return isRenderingEnabled() && !isRenderingBlacklisted(dimension);
+    }
+
+    boolean isRenderingBlacklisted(ResourceLocation dimension) {
+        if (this.renderingDimensionBlacklist == null || dimension == null) return false;
+        return this.renderingDimensionBlacklist.contains(dimension.toString())
+                || this.renderingDimensionBlacklist.contains(dimension.getNamespace() + ":*");
     }
 }
