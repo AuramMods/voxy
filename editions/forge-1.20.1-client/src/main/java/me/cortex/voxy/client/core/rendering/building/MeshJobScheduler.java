@@ -9,6 +9,7 @@ import java.util.function.LongSupplier;
 /** Paces starts from the mesh priority queue without occupying a worker while it waits. */
 final class MeshJobScheduler {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
+    private static final long TELEPORT_BOOST = TimeUnit.SECONDS.toNanos(5);
     private static final int QUEUE_SCALE = 512;
     private static final ScheduledThreadPoolExecutor TIMER = createTimer();
 
@@ -20,11 +21,12 @@ final class MeshJobScheduler {
     private int scheduledRate;
     private boolean submitted;
     private boolean waitingForFrame = true;
-    private boolean idle;
+    private boolean clientUncapped;
     private boolean zooming;
     private boolean closed;
     private long firstFrame;
     private long lastStart;
+    private long teleportUntil;
     private long wakeupGeneration;
     private ScheduledFuture<?> wakeup;
 
@@ -35,6 +37,7 @@ final class MeshJobScheduler {
         this.baseRate = baseRate;
         this.gracePeriod = TimeUnit.SECONDS.toNanos(graceSeconds);
         this.lastStart = clock.getAsLong();
+        this.teleportUntil = this.lastStart;
     }
 
     synchronized void queueChanged() {
@@ -50,12 +53,17 @@ final class MeshJobScheduler {
         this.dispatch();
     }
 
-    synchronized void updateLimit(int baseRate, int graceSeconds, boolean idle) {
+    synchronized void updateLimit(int baseRate, int graceSeconds, boolean clientUncapped) {
         long gracePeriod = TimeUnit.SECONDS.toNanos(graceSeconds);
-        if (this.baseRate == baseRate && this.gracePeriod == gracePeriod && this.idle == idle) return;
+        if (this.baseRate == baseRate && this.gracePeriod == gracePeriod && this.clientUncapped == clientUncapped) return;
         this.baseRate = baseRate;
         this.gracePeriod = gracePeriod;
-        this.idle = idle;
+        this.clientUncapped = clientUncapped;
+        this.queueChanged();
+    }
+
+    synchronized void boostAfterTeleport() {
+        this.teleportUntil = this.clock.getAsLong() + TELEPORT_BOOST;
         this.queueChanged();
     }
 
@@ -70,7 +78,7 @@ final class MeshJobScheduler {
     }
 
     private boolean isUncapped(long now) {
-        return this.baseRate == 0 || this.idle || this.zooming
+        return this.baseRate == 0 || this.clientUncapped || this.zooming || now - this.teleportUntil < 0
                 || (this.gracePeriod > 0 && (this.waitingForFrame || now - this.firstFrame < this.gracePeriod));
     }
 

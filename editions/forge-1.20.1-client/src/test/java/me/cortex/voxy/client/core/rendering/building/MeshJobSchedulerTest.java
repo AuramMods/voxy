@@ -176,4 +176,55 @@ class MeshJobSchedulerTest {
             scheduler.close();
         }
     }
+
+    @Test
+    void teleportImmediatelyReleasesQueuedWorkForFiveSecondsAndRepeatedTeleportsRefreshIt() {
+        var clock = new AtomicLong(-TimeUnit.SECONDS.toNanos(10));
+        var starts = new AtomicInteger();
+        var queued = new AtomicInteger(2);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 0, clock::get);
+        try {
+            scheduler.queueChanged();
+            assertFalse(scheduler.isUncapped());
+            assertEquals(0, starts.get());
+
+            scheduler.boostAfterTeleport();
+            assertTrue(scheduler.isUncapped());
+            assertEquals(1, starts.get());
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(5) - 1);
+            assertTrue(scheduler.isUncapped());
+            scheduler.boostAfterTeleport();
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(5) - 1);
+            assertTrue(scheduler.isUncapped());
+            clock.incrementAndGet();
+            assertFalse(scheduler.isUncapped());
+
+            queued.decrementAndGet();
+            scheduler.jobStarted(true);
+            assertEquals(1, starts.get());
+        } finally {
+            scheduler.close();
+        }
+    }
+
+    @Test
+    void leavingTheGuiOrBedRestoresPacingOnlyWhenTheTeleportBoostHasExpired() {
+        var clock = new AtomicLong();
+        var scheduler = new MeshJobScheduler(() -> {}, () -> 0, 50, 0, clock::get);
+        try {
+            scheduler.updateLimit(50, 0, true);
+            assertTrue(scheduler.isUncapped());
+            scheduler.boostAfterTeleport();
+            scheduler.updateLimit(50, 0, false);
+            assertTrue(scheduler.isUncapped());
+
+            scheduler.updateLimit(50, 0, true);
+            clock.set(TimeUnit.SECONDS.toNanos(6));
+            assertTrue(scheduler.isUncapped());
+            scheduler.updateLimit(50, 0, false);
+            assertFalse(scheduler.isUncapped());
+        } finally {
+            scheduler.close();
+        }
+    }
 }

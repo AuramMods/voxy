@@ -156,8 +156,12 @@ public class RenderGenerationService {
                 : this.modelBakery.factory.hasFluidStateForClientId(model.id);
     }
 
-    public void updateMeshJobLimit(int jobsPerSecond, int graceSeconds, boolean idle) {
-        this.scheduler.updateLimit(jobsPerSecond, graceSeconds, idle);
+    public void updateMeshJobLimit(int jobsPerSecond, int graceSeconds, boolean clientUncapped) {
+        this.scheduler.updateLimit(jobsPerSecond, graceSeconds, clientUncapped);
+    }
+
+    public void boostMeshJobsAfterTeleport() {
+        this.scheduler.boostAfterTeleport();
     }
 
     public void setZooming(boolean zooming) {

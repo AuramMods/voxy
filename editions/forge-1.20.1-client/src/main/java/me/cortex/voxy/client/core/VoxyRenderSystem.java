@@ -698,9 +698,15 @@ public class VoxyRenderSystem {
 
     public void updateMeshJobLimit() {
         var client = Minecraft.getInstance();
+        boolean cursorInScreen = client.screen != null && !client.mouseHandler.isMouseGrabbed();
+        boolean sleeping = client.player != null && client.player.isSleeping();
         this.renderGen.setZooming(JustZoomCompat.isZooming());
         this.renderGen.updateMeshJobLimit(VoxyConfig.CONFIG.meshJobsPerSecond, VoxyConfig.CONFIG.meshWarmupSeconds,
-                DynamicFpsCompat.isIdleLimited(client.options.framerateLimit().get()));
+                cursorInScreen || sleeping || DynamicFpsCompat.isIdleLimited(client.options.framerateLimit().get()));
+    }
+
+    public void boostMeshJobsAfterTeleport() {
+        this.renderGen.boostMeshJobsAfterTeleport();
     }
 
     public boolean isMeshPacingBypassed() {
