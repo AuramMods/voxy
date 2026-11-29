@@ -103,7 +103,6 @@ public class HierarchicalOcclusionTraverser {
         var scr = ShaderLoader.parse("voxy:lod/hierarchical/traversal_dev.comp");
         if (taa != null) {
             scr += "\n\n\n" + taa;
-            this.pipeline = pipeline;
         }
         this.traversal = Shader.makeAuto(PRINTF_processor)
             .apply(pipeline.properties::apply)
@@ -142,6 +141,14 @@ public class HierarchicalOcclusionTraverser {
                 .ssbo("NODE_QUEUE_META_BINDING", this.queueMetaBuffer)
                 .ssbo("RENDER_TRACKER_BINDING", this.nodeCleaner.visibilityBuffer)
                 .ssboIf("STATISTICS_BUFFER_BINDING", this.statisticsBuffer);
+        this.pipeline = taa == null ? null : pipeline;
+    }
+
+    public void releasePipelineProgram() {
+        var program = this.traversal;
+        this.traversal = null;
+        this.pipeline = null;
+        if (program != null) program.free();
     }
 
     private void addTLN(int id) {
@@ -413,7 +420,7 @@ public class HierarchicalOcclusionTraverser {
     }
 
     public void free() {
-        if (this.traversal != null) this.traversal.free();
+        this.releasePipelineProgram();
         this.nodeBuffer.free();
         this.uniformBuffer.free();
         this.statisticsBuffer.free();

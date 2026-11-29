@@ -17,13 +17,13 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(value = Iris.class, remap = false)
 public class MixinIris {
     @Inject(method = "reload", at = @At("RETURN"))
-    private static void voxy$recreateRendererAfterReload(CallbackInfo ci) {
+    private static void voxy$bindPipelineAfterReload(CallbackInfo ci) {
         var minecraft = Minecraft.getInstance();
         if (minecraft.level != null) {
             var holder = (IGetVoxyRenderSystem) minecraft.levelRenderer;
             holder.voxy$createRenderer();
             var renderer = holder.voxy$getRenderSystem();
-            if (renderer != null) renderer.restartMeshBuildGracePeriod();
+            if (renderer != null) renderer.refreshPipeline();
         }
     }
 

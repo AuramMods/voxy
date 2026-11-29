@@ -158,10 +158,6 @@ public class RenderGenerationService {
         return this.scheduler.isUncapped();
     }
 
-    public void restartGracePeriod() {
-        this.scheduler.restartGracePeriod();
-    }
-
     public void frameRendered() {
         this.scheduler.frameRendered();
     }

@@ -13,7 +13,6 @@ import net.irisshaders.iris.pipeline.IrisRenderingPipeline;
 import net.irisshaders.iris.shaderpack.programs.ProgramSet;
 import net.irisshaders.iris.targets.RenderTargets;
 import net.irisshaders.iris.uniforms.custom.CustomUniforms;
-import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Final;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -63,21 +62,17 @@ public class MixinIrisRenderingPipeline implements IGetVoxyPatchData, IGetIrisVo
 
     @Inject(method = "beginLevelRendering", at = @At(value = "INVOKE", target = "Lcom/mojang/blaze3d/systems/RenderSystem;activeTexture(I)V", shift = At.Shift.BEFORE), remap = false)
     private void voxy$injectViewportSetup(CallbackInfo ci) {
-        if (IrisUtil.CAPTURED_VIEWPORT_PARAMETERS != null) {
-            var renderer = ((IGetVoxyRenderSystem) Minecraft.getInstance().levelRenderer).voxy$getRenderSystem();
-            if (renderer != null) {
-                IrisUtil.CAPTURED_VIEWPORT_PARAMETERS.apply(renderer);
-            }
-        }
+        var renderer = IGetVoxyRenderSystem.getNullable();
+        if (renderer == null) return;
+        renderer.refreshPipeline();
+        var viewport = IrisUtil.CAPTURED_VIEWPORT_PARAMETERS;
+        if (viewport != null) viewport.apply(renderer);
     }
 
     @Inject(method = "destroy", at = @At("HEAD"), remap = false)
     private void voxy$releaseRendererBeforeTargets(CallbackInfo ci) {
-        IrisUtil.CAPTURED_VIEWPORT_PARAMETERS = null;
-        var levelRenderer = Minecraft.getInstance().levelRenderer;
-        if (levelRenderer != null) {
-            ((IGetVoxyRenderSystem) levelRenderer).voxy$shutdownRenderer();
-        }
+        var renderer = IGetVoxyRenderSystem.getNullable();
+        if (renderer != null) renderer.releaseShaderPipeline(this.pipeline);
     }
 
     @Override

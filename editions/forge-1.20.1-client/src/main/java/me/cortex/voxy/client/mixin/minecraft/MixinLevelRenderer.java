@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.mixin.minecraft;
 
 import me.cortex.voxy.client.VoxyClientInstance;
+import me.cortex.voxy.client.compat.LodPipelineHooks;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
@@ -14,6 +15,7 @@ import me.cortex.voxy.server.ServerLodService;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.client.renderer.LevelRenderer;
+import net.minecraft.server.packs.resources.ResourceManager;
 import org.jetbrains.annotations.Nullable;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Shadow;
@@ -34,12 +36,15 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
     }
 
     @Inject(method = "allChanged()V", at = @At("RETURN"))
-    private void voxy$reloadVoxyRenderer(CallbackInfo ci) {
-        me.cortex.voxy.client.compat.LodPipelineHooks.onResourceReload();
-        this.voxy$shutdownRenderer();
-        if (this.level != null) {
+    private void voxy$ensureRenderer(CallbackInfo ci) {
+        if (this.level != null && this.renderer == null) {
             this.voxy$createRenderer();
         }
+    }
+
+    @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
+    private void voxy$refreshResourceIntegrations(ResourceManager manager, CallbackInfo ci) {
+        LodPipelineHooks.onResourceReload();
     }
 
     @Inject(method = "setLevel", at = @At("HEAD"))
@@ -61,6 +66,7 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
 
     @Override
     public void voxy$shutdownRenderer() {
+        IrisUtil.CAPTURED_VIEWPORT_PARAMETERS = null;
         if (this.voxy$localTerrain != null) this.voxy$localTerrain.stopUpdates();
         try {
             if (this.renderer != null) this.renderer.shutdown();

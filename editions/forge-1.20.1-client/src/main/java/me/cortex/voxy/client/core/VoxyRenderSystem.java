@@ -42,6 +42,7 @@ import me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.core.util.GPUTiming;
 import me.cortex.voxy.client.core.util.IrisUtil;
+import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -88,16 +89,18 @@ public class VoxyRenderSystem {
     private final RenderDistanceTracker renderDistanceTracker;
     private final DirectLodTerrain directTerrain;
     public final NearTerrainCoverage nearTerrainCoverage;
-    private final NearTerrainCoverage shadowTerrainCoverage;
+    private NearTerrainCoverage shadowTerrainCoverage;
     private GlFramebuffer shadowFramebuffer;
     private int shadowDepthTexture;
     private MDICViewport shadowViewport;
     private ShadowDepthCache shadowDepthCache;
 
-    private final ViewportSelector<?> viewportSelector;
+    private ViewportSelector<?> viewportSelector;
 
-    private final AbstractRenderPipeline pipeline;
-    private final RenderProperties properties;
+    private AbstractRenderPipeline pipeline;
+    private RenderProperties properties;
+    private IrisVoxyRenderPipelineData shaderData;
+    private IrisVoxyRenderPipelineData failedShaderData;
 
     public NearTerrainCoverage getTerrainTransitionCoverage() {
         return this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainTransition()
@@ -166,7 +169,6 @@ public class VoxyRenderSystem {
             glFinish();
             glFinish();
 
-            this.properties = RenderProperties.getRenderProperties();
             this.nearTerrainCoverage = new NearTerrainCoverage();
             var backendFactory = getRenderBackendFactory();
             {
@@ -200,20 +202,6 @@ public class VoxyRenderSystem {
                 this.nodeManager.start();
             }
 
-            this.pipeline = RenderPipelineFactory.createPipeline(this.properties, this.nodeManager, this.nodeCleaner, this.traversal, this::frexStillHasWork);
-            this.pipeline.setDirectTerrain(this.directTerrain);
-            this.pipeline.setupExtraModelBakeryData(this.modelService);//Configure the model service
-
-            //Late stage traversal compile for shaders with taa
-            this.traversal.lateStageCompile(this.pipeline);
-
-            var sectionRenderer = backendFactory.create(this.pipeline, this.modelService.getStore(), this.geometryData);
-            this.pipeline.setSectionRenderer(sectionRenderer);
-            if (sectionRenderer instanceof MDICSectionRenderer renderer && renderer.getShadowBoundsPatch() != null) {
-                this.nodeManager.trackShadowChanges();
-            }
-            this.viewportSelector = new ViewportSelector<>(sectionRenderer::createViewport);
-
             {
                 int minSec = Minecraft.getInstance().level.getMinSection() >> 5;
                 int maxSec = (Minecraft.getInstance().level.getMaxSection() - 1) >> 5;
@@ -233,10 +221,7 @@ public class VoxyRenderSystem {
                 this.setRenderDistance(VoxyConfig.CONFIG.sectionRenderDistance);
             }
 
-            this.shadowTerrainCoverage = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.shadowPositionPatch() != null
-                    ? new NearTerrainCoverage() : null;
-
-            Logger.info("Voxy render system created with " + this.geometryData.getMaxCapacity() + " geometry capacity, using pipeline '" + this.pipeline.getClass().getSimpleName() + "' with renderer '" + sectionRenderer.getClass().getSimpleName() + "'");
+            Logger.info("Voxy render system created with " + this.geometryData.getMaxCapacity() + " geometry capacity");
 
             this.restoreConstructorBindings(oldBufferBindings);
         } catch (RuntimeException | Error failure) {
@@ -245,6 +230,68 @@ public class VoxyRenderSystem {
             cleanup.run(() -> this.restoreConstructorBindings(oldBufferBindings));
             throw failure;
         }
+    }
+
+    public void refreshPipeline() {
+        var data = RenderPipelineFactory.currentShaderData();
+        if ((this.pipeline != null && this.shaderData == data) || (data != null && this.failedShaderData == data)) return;
+        this.releasePipeline();
+        this.failedShaderData = null;
+        this.properties = RenderProperties.getRenderProperties();
+        try {
+            this.pipeline = RenderPipelineFactory.createPipeline(this.properties, data, this.nodeManager,
+                    this.nodeCleaner, this.traversal, this::frexStillHasWork);
+            this.pipeline.setDirectTerrain(this.directTerrain);
+            this.traversal.lateStageCompile(this.pipeline);
+            var sectionRenderer = getRenderBackendFactory().create(this.pipeline, this.modelService.getStore(), this.geometryData);
+            this.pipeline.setSectionRenderer(sectionRenderer);
+            this.viewportSelector = new ViewportSelector<>(sectionRenderer::createViewport);
+            if (this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.shadowPositionPatch() != null) {
+                this.shadowTerrainCoverage = new NearTerrainCoverage();
+                if (sectionRenderer instanceof MDICSectionRenderer renderer && renderer.getShadowBoundsPatch() != null) {
+                    this.nodeManager.trackShadowChanges();
+                }
+            }
+            this.pipeline.setupExtraModelBakeryData(this.modelService);
+            this.shaderData = data;
+            Logger.info("Voxy bound " + this.pipeline.getClass().getSimpleName() + " to the terrain renderer");
+        } catch (RuntimeException failure) {
+            var cleanup = new ExceptionCleanup(failure);
+            cleanup.run(this::releasePipeline);
+            if (data == null) throw failure;
+            this.failedShaderData = data;
+            Logger.error("Failed to bind the Voxy shader pipeline", failure);
+            // Applying the fallback can reload Iris again. Defer it until Iris has
+            // returned from its current reload or render callback.
+            RenderSystem.recordRenderCall(() -> {
+                if (RenderPipelineFactory.currentShaderData() == data) IrisUtil.disableIrisShaders();
+            });
+        }
+    }
+
+    public void releaseShaderPipeline(IrisVoxyRenderPipelineData data) {
+        if (data != null && this.shaderData == data) this.releasePipeline();
+        if (data != null && this.failedShaderData == data) this.failedShaderData = null;
+    }
+
+    private void releasePipeline() {
+        var cleanup = new ExceptionCleanup(null);
+        if (this.traversal != null) cleanup.run(this.traversal::releasePipelineProgram);
+        if (this.shadowFramebuffer != null) cleanup.run(this.shadowFramebuffer::free);
+        if (this.shadowViewport != null) cleanup.run(this.shadowViewport::delete);
+        if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
+        if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
+        if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
+        if (this.pipeline != null) cleanup.run(this.pipeline::free);
+        this.shadowFramebuffer = null;
+        this.shadowDepthTexture = 0;
+        this.shadowViewport = null;
+        this.shadowDepthCache = null;
+        this.shadowTerrainCoverage = null;
+        this.viewportSelector = null;
+        this.pipeline = null;
+        this.shaderData = null;
+        cleanup.rethrow();
     }
 
     private void restoreConstructorBindings(int[] bindings) {
@@ -260,6 +307,7 @@ public class VoxyRenderSystem {
     }
 
     public Viewport<?> setupViewport(Matrix4fc vanillaProjection, Matrix4fc modelView, double cameraX, double cameraY, double cameraZ) {
+        this.refreshPipeline();
         var viewport = this.getViewport();
         if (viewport == null) {
             return null;
@@ -607,7 +655,7 @@ public class VoxyRenderSystem {
     }
 
     public Viewport<?> getViewport() {
-        if (IrisUtil.irisShadowActive()) {
+        if (this.viewportSelector == null || IrisUtil.irisShadowActive()) {
             return null;
         }
         return this.viewportSelector.getViewport();
@@ -628,12 +676,8 @@ public class VoxyRenderSystem {
         return this.renderGen.isMeshPacingBypassed();
     }
 
-    public void restartMeshBuildGracePeriod() {
-        this.renderGen.restartGracePeriod();
-    }
-
     public void frameRendered() {
-        this.pipeline.finishFrame();
+        if (this.pipeline != null) this.pipeline.finishFrame();
         this.renderGen.frameRendered();
     }
 
@@ -643,8 +687,8 @@ public class VoxyRenderSystem {
             this.modelService.addDebugData(debug);
             this.renderGen.addDebugData(debug);
             this.nodeManager.addDebug(debug);
-        if (this.directTerrain != null) this.directTerrain.addDebug(debug);
-            this.pipeline.addDebug(debug);
+            if (this.directTerrain != null) this.directTerrain.addDebug(debug);
+            if (this.pipeline != null) this.pipeline.addDebug(debug);
         }
         {
             TimingStatistics.update();
@@ -686,14 +730,9 @@ public class VoxyRenderSystem {
             if (this.modelService != null) cleanup.run(this.modelService::shutdown);
             interrupted |= Thread.interrupted();
             cleanup.run(() -> DownloadStream.INSTANCE.flushWaitClear());
-            if (this.shadowFramebuffer != null) cleanup.run(this.shadowFramebuffer::free);
-            if (this.shadowViewport != null) cleanup.run(this.shadowViewport::delete);
-            if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
-            if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
+            cleanup.run(this::releasePipeline);
             if (this.nearTerrainCoverage != null) cleanup.run(this.nearTerrainCoverage::free);
             if (this.directTerrain != null) cleanup.run(this.directTerrain::close);
-            if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
-            if (this.pipeline != null) cleanup.run(this.pipeline::free);
             if (this.traversal != null) cleanup.run(this.traversal::free);
             if (this.nodeCleaner != null) cleanup.run(this.nodeCleaner::free);
             if (this.geometryData != null) cleanup.run(this.geometryData::free);

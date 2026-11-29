@@ -111,7 +111,9 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     }
 
     //Allows pipelines to configure model baking system
-    public void setupExtraModelBakeryData(ModelBakerySubsystem modelService) {}
+    public void setupExtraModelBakeryData(ModelBakerySubsystem modelService) {
+        modelService.factory.setCustomBlockStateMapping(null);
+    }
 
     public final void setSectionRenderer(AbstractSectionRenderer<?,?> sectionRenderer) {//Stupid java ordering not allowing something pre super
         if (this.sectionRenderer != null) throw new IllegalStateException();

@@ -130,6 +130,9 @@ public class ModelFactory {
 
     private final ConcurrentLinkedDeque<ResultUploader> uploadResults = new ConcurrentLinkedDeque<>();
 
+    private static final int SHADER_MATERIAL_OFFSET = 32;
+    private final List<BlockState> uploadedModelStates = new ArrayList<>();
+    private final int[] uploadedShaderMaterials = new int[1 << 16];
     private Object2IntMap<BlockState> customBlockStateIdMapping;
 
     //TODO: NOTE!!! is it worth even uploading as a 16x16 texture, since automatic lod selection... doing 8x8 textures might be perfectly ok!!!
@@ -153,6 +156,23 @@ public class ModelFactory {
 
     public void setCustomBlockStateMapping(Object2IntMap<BlockState> mapping) {
         this.customBlockStateIdMapping = mapping;
+        boolean changed = false;
+        for (int modelId = 0; modelId < this.uploadedModelStates.size(); modelId++) {
+            var state = this.uploadedModelStates.get(modelId);
+            int material = shaderMaterial(mapping, state);
+            if (material != this.uploadedShaderMaterials[modelId]) {
+                long offset = (long) modelId * MODEL_SIZE + SHADER_MATERIAL_OFFSET;
+                MemoryUtil.memPutInt(UploadStream.INSTANCE.upload(this.storage.modelBuffer, offset, Integer.BYTES),
+                        material);
+                this.uploadedShaderMaterials[modelId] = material;
+                changed = true;
+            }
+        }
+        if (changed) UploadStream.INSTANCE.commit();
+    }
+
+    private static int shaderMaterial(Object2IntMap<BlockState> mapping, BlockState state) {
+        return mapping == null ? 0 : mapping.getOrDefault(state, 0);
     }
 
     private record BlockBake(int blockId, BlockState state, int containedFluidBlockId) {
@@ -345,6 +365,12 @@ public class ModelFactory {
         try {
             do {
                 try {
+                    if (upload instanceof ModelBakeResultUpload model) {
+                        int material = shaderMaterial(this.customBlockStateIdMapping, model.state);
+                        MemoryUtil.memPutInt(model.model.address + SHADER_MATERIAL_OFFSET, material);
+                        this.uploadedShaderMaterials[model.modelId] = material;
+                        this.uploadedModelStates.add(model.modelId, model.state);
+                    }
                     upload.upload(this.storage);
                     if (upload instanceof ModelBakeResultUpload) this.atlasRevision++;
                 } finally {
@@ -368,6 +394,7 @@ public class ModelFactory {
         private final MemoryBuffer texture = new MemoryBuffer((2L*3*computeSizeWithMips(MODEL_TEXTURE_SIZE))*4);
 
         public int modelId = -1;
+        private BlockState state;
 
         public int biomeUploadIndex = -1;
         public @Nullable MemoryBuffer biomeUpload;
@@ -515,6 +542,7 @@ public class ModelFactory {
 
         ModelBakeResultUpload uploadResult = new ModelBakeResultUpload();
         uploadResult.modelId = modelId;
+        uploadResult.state = blockState;
         long uploadPtr = uploadResult.model.address;
 
         //TODO: implement;
@@ -738,12 +766,8 @@ public class ModelFactory {
 
         //have 32 bytes of free space after here
 
-        //install the custom mapping id if it exists
-        if (this.customBlockStateIdMapping != null && this.customBlockStateIdMapping.containsKey(blockState)) {
-            MemoryUtil.memPutInt(uploadPtr, this.customBlockStateIdMapping.getInt(blockState));
-        } else {
-            MemoryUtil.memPutInt(uploadPtr, 0);
-        } uploadPtr += 4;
+        // The render thread writes the active shader's material ID at upload time.
+        uploadPtr += 4;
 
 
         //Note: if the layer isSolid then need to fill all the points in the texture where alpha == 0 with the average colour
