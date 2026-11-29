@@ -70,4 +70,14 @@ The rebuilt client measured 62 FPS after launch and 80 FPS after eight confirmed
 
 The macOS smoke client used three chunks of near render distance. It crossed multiple chunk coordinates over the shoreline at Y 102, then toggled shaders off and on and reloaded AuramBliss. The shoreline and distant water were visible after the renderer settled. A temporary magenta material identified pixels where Voxy and Embeddium drew matching opaque surfaces inside the overlap. The regular shader has no diagnostic color.
 
-The screenshots are in `evidence/three-chunk-handoff/` in the Prism smoke profile. A shader reload still rebuilds the Voxy draw data, which can briefly leave the scene incomplete.
+The original screenshots are in `evidence/three-chunk-handoff/` in the Prism smoke profile.
+
+## Retaining terrain during refresh
+
+With the same settled fixture at a three-chunk view distance, Neo-Voxy 0.4.29-beta.1 built and uploaded 111 meshes across three AuramBliss reloads. The terrain-retention build used the same renderer throughout and performed zero mesh builds or uploads. Its tracked OpenGL allocation stayed at 4.94 GB across the three samples. Settled p95 frame times were 16.92 ms before the first reload, 11.94 ms after one, and 11.40 ms after three. These are measurements from one muted macOS run with JFR tracing enabled.
+
+F3+A preserves existing LODs while real chunks become drawable again. Serene Seasons updates grass and foliage palette rows in the active terrain renderer. A resource pack that recolored grass updated the atlas with zero remeshes. Changing grass to a half-height model replaced 36 dependent meshes. Reloading that same resource stack produced zero mesh builds.
+
+The lifecycle replay exercised F3+A during camera movement, shader toggling, a deliberately invalid shader, an Overworld–Nether round trip, and disconnect/rejoin. Voxy retained the same renderer across the shader failure and recovery. The renderer was released after disconnect and re-created on rejoin. Three distinct post-reload portal animation frames matched their source pixels across all five mip levels. A separate Forge server sent 156 initial LOD payloads. A settled F3+A and shader reload on that connection issued zero additional LOD requests and zero mesh builds.
+
+The Windows shader audit linked 821 graphics programs and 24 compute stages across 11 NVIDIA, AMD, and Intel configurations. The local Windows virtual machine could not start, so in-game verification used macOS.
