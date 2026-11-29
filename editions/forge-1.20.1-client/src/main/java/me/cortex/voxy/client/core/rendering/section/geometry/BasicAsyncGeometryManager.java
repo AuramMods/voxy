@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.section.geometry;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import it.unimi.dsi.fastutil.ints.Int2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
@@ -109,6 +110,7 @@ public class BasicAsyncGeometryManager implements IGeometryManager {
         }
         var oldMetadata = this.sectionMetadata.set(id, null);
         int ptr = oldMetadata.geometryPtr;
+        LodWorkTrace.section("meshRetired", oldMetadata.position, 0, ptr + oldMetadata.offsets[0]);
         //Free from the heap
         this.usedCapacity -= this.allocationHeap.free(Integer.toUnsignedLong(ptr));
         //Free the upload if it was uploading

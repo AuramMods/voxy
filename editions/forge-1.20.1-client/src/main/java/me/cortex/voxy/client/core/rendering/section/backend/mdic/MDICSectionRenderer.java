@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.section.backend.mdic;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 
 
@@ -62,6 +63,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private static final int TRANSLUCENT_DISTANCE_BUCKETS = 1024;
     private static final int STATISTICS_BUFFER_BINDING = 8;
     private static final int OPAQUE_COVERAGE_BIT = 4;
+    private static final int DRAW_TRACE_BINDING = 10;
+    private static final int DRAW_TRACE_CAPACITY = 8192;
     private static final int[] CLEAR_STENCIL = {0};
     private final Shader terrainShader;
     private final Shader shadowShader;
@@ -82,6 +85,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     // 调试统计只在开关开启时读取，但缓冲大小固定以保持 shader ABI。
     private final GlBuffer statisticsBuffer;
+    private final GlBuffer drawTraceBuffer;
 
     private final AbstractRenderPipeline pipeline;
     private final float fluidDatumY;
@@ -103,6 +107,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     .defineIf("HAS_STATISTICS", RenderStatistics.enabled)
                     .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
 
+                    .defineIf("VOXY_DRAW_TRACE", LodWorkTrace.ENABLED)
+                    .defineIf("VOXY_DRAW_TRACE_BINDING", LodWorkTrace.ENABLED, DRAW_TRACE_BINDING)
+                    .defineIf("VOXY_DRAW_TRACE_CAPACITY", LodWorkTrace.ENABLED, DRAW_TRACE_CAPACITY)
                     .defineIf("VOXY_SHADOW_BOUNDS", this.shadowBoundsPatch != null);
             var commandSource = ShaderLoader.parse("voxy:lod/gl46/cmdgen.comp");
             this.commandGenShader = commandBuilder.addSource(ShaderType.COMPUTE,
@@ -126,6 +133,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             this.uniform = new GlBuffer(1024).zero();
             this.distanceCountBuffer = new GlBuffer(4L * (TRANSLUCENT_DISTANCE_BUCKETS + TRANSLUCENT_DRAW_COUNT)).zero();
             this.statisticsBuffer = new GlBuffer(1024).zero();
+            this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(4L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
             this.pipeline = pipeline;
             var level = Minecraft.getInstance().level;
             this.fluidDatumY = level == null ? -1.0e9f : level.getSeaLevel() - (7.0f / 64.0f);
@@ -422,8 +430,22 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, viewport.drawCountCallBuffer.id);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+        if (this.drawTraceBuffer != null) {
+            this.drawTraceBuffer.zero();
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, DRAW_TRACE_BINDING, this.drawTraceBuffer.id);
+        }
         glDispatchComputeIndirect(0);
         glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
+
+        if (this.drawTraceBuffer != null && !viewport.isShadowPass()) {
+            int renderer = LodWorkTrace.renderer();
+            long submitted = System.nanoTime();
+            DownloadStream.INSTANCE.download(this.drawTraceBuffer, data -> {
+                int count = MemoryUtil.memGetInt(data.address);
+                int rows = Math.min(count, DRAW_TRACE_CAPACITY);
+                LodWorkTrace.drawFrame(renderer, submitted, count, rows, data.address + 4);
+            });
+        }
 
         if (RenderStatistics.enabled && !viewport.isShadowPass()) {
             DownloadStream.INSTANCE.download(this.statisticsBuffer, down->{
@@ -535,6 +557,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         if (this.cullShader != null) cleanup.run(this.cullShader::free);
         if (this.translucentTerrainShader != null) cleanup.run(this.translucentTerrainShader::free);
         if (this.terrainShader != null) cleanup.run(this.terrainShader::free);
+        if (this.drawTraceBuffer != null) cleanup.run(this.drawTraceBuffer::free);
         if (this.statisticsBuffer != null) cleanup.run(this.statisticsBuffer::free);
         if (this.distanceCountBuffer != null) cleanup.run(this.distanceCountBuffer::free);
         if (this.uniform != null) cleanup.run(this.uniform::free);

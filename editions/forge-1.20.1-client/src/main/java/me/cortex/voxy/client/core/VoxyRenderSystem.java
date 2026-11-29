@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 
 import com.mojang.blaze3d.platform.GlConst;
@@ -139,6 +140,7 @@ public class VoxyRenderSystem {
         // 引用在进入资源创建前取得，失败时统一归还。
         this.worldIn = world;
         Logger.info("Creating Voxy render system");
+        LodWorkTrace.rendererStarted();
 
         System.gc();
 

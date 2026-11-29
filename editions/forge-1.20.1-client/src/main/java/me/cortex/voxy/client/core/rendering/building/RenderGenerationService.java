@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.building;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
@@ -162,9 +163,11 @@ public class RenderGenerationService {
             this.scheduler.jobStarted(task != null);
         }
         if (task == null) return;
+        LodWorkTrace.section("meshStart", task.position, 0, -1);
 
         WorldSection section = task.section == null ? this.acquireSection(task.position) : task.section;
         if (section == null) {
+            LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
             if (this.resultConsumer != null) {
                 this.resultConsumer.accept(BuiltSection.empty(task.position));
             }
@@ -177,6 +180,8 @@ public class RenderGenerationService {
         boolean requeued = false;
         try {
             mesh = factory.generateMesh(section);
+            LodWorkTrace.section(mesh.isEmpty() ? "meshEmpty" : "meshBuilt", task.position,
+                    mesh.isEmpty() ? 0 : mesh.geometryBuffer.size, -1);
         } catch (IdNotYetComputedException e) {
             this.requestMissingModels(task, section, seenMissedIds, e);
             requeued = this.requeueTask(task, section);

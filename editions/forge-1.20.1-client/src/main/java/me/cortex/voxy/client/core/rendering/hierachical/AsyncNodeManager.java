@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.hierachical;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
@@ -638,6 +639,35 @@ public class AsyncNodeManager {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, nodeBuffer.id);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, ((BasicSectionGeometryData) this.geometryData).getMetadataBuffer().id);
             glUniform1ui(0, count);
+            if (LodWorkTrace.ENABLED) {
+                var locations = results.scatterWriteLocationMap.int2IntEntrySet().fastIterator();
+                while (locations.hasNext()) {
+                    var location = locations.next();
+                    // The first half of a geometry metadata entry is key, bounds, and quad offset.
+                    if (location.getIntKey() >= 0 || (location.getIntKey() & 1) != 0) continue;
+                    long address = results.scatterAddress(location.getIntValue());
+                    int bounds = MemoryUtil.memGetInt(address + 8);
+                    int quadOffset = MemoryUtil.memGetInt(address + 12);
+                    long key = ((long) MemoryUtil.memGetInt(address) << 32)
+                            | Integer.toUnsignedLong(MemoryUtil.memGetInt(address + 4));
+                    if ((key | bounds | quadOffset) == 0) {
+                        int other = results.scatterWriteLocationMap.get(location.getIntKey() + 1);
+                        if (other == -1) continue;
+                        long offsets = results.scatterAddress(other);
+                        if (MemoryUtil.memGetLong(offsets) == 0 && MemoryUtil.memGetLong(offsets + 8) == 0) continue;
+                    }
+                    int second = results.scatterWriteLocationMap.get(location.getIntKey() + 1);
+                    long bytes = 0;
+                    if (second != -1) {
+                        long offsets = results.scatterAddress(second);
+                        for (int i = 0; i < 4; i++) {
+                            int counts = MemoryUtil.memGetInt(offsets + i * 4L);
+                            bytes += 8L * ((counts & 0xffff) + (counts >>> 16));
+                        }
+                    }
+                    if (bytes != 0) LodWorkTrace.upload(key, bytes, quadOffset);
+                }
+            }
             glMemoryBarrier(GL_UNIFORM_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
             glDispatchCompute((count+127)/128, 1, 1);
             glMemoryBarrier(GL_UNIFORM_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);
@@ -926,6 +956,10 @@ public class AsyncNodeManager {
         }
 
         //Get or create a scatter write address for the given location
+        long scatterAddress(int index) {
+            return this.scatterWriteBuffer.address + index * 16L;
+        }
+
         public long getScatterWritePtr(int location) {
             return this.getScatterWritePtr(location, 0);
         }

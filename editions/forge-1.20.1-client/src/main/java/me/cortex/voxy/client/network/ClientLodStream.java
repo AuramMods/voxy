@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.network;
 
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
@@ -170,6 +171,7 @@ public final class ClientLodStream {
             if (ready != null && ready.scope.scope() == section.scope()) {
                 receivedBytes += section.data().length;
                 receivedTiles++;
+                LodWorkTrace.section("payloadReceived", section.key(), section.data().length, -1);
                 submit(ready, () -> accept(ready, section));
             }
         }
@@ -240,7 +242,10 @@ public final class ClientLodStream {
         if (!available) return;
         var request = new LodChannel.Request(offer.scope(), offer.batch(), Arrays.copyOf(keys, count));
         Minecraft.getInstance().execute(() -> {
-            if (context == ready) LodChannel.request(request);
+            if (context == ready) {
+                if (LodWorkTrace.ENABLED) for (long key : request.keys()) LodWorkTrace.section("payloadRequested", key, 0, -1);
+                LodChannel.request(request);
+            }
         });
     }
 

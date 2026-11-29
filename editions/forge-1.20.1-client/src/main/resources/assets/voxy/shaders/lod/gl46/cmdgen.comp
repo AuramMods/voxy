@@ -18,6 +18,13 @@ layout(local_size_x = 128) in;
 // adds support for uint8_t which can use for compact visibility buffer
 
 
+#ifdef VOXY_DRAW_TRACE
+layout(binding = VOXY_DRAW_TRACE_BINDING, std430) restrict buffer LodDrawTrace {
+    uint traceCount;
+    uint traceWords[];
+};
+#endif
+
 #ifdef HAS_STATISTICS
 layout(binding = STATISTICS_BUFFER_BINDING, std430) restrict buffer statisticsBuffer {
     uint visibleSectionCounts[5];
@@ -163,6 +170,17 @@ void main() {
 
 
         uint cmdCnt = bitCount(msk);
+        #ifdef VOXY_DRAW_TRACE
+        if (!shadowPass && (cmdCnt != 0u || (counts.x & 0xffffu) != 0u)) {
+            uint row = atomicAdd(traceCount, 1u);
+            if (row < VOXY_DRAW_TRACE_CAPACITY) {
+                uvec2 raw = extractRawPos(meta);
+                traceWords[row * 3u] = raw.x;
+                traceWords[row * 3u + 1u] = raw.y;
+                traceWords[row * 3u + 2u] = ptr;
+            }
+        }
+        #endif
         uint cmdPtr = atomicAdd(opaqueDrawCount, cmdCnt);
 
         uint tCmdPtr = 0;
