@@ -114,6 +114,11 @@ public class ModelBakerySubsystem {
         LockSupport.unpark(this.processingThread);
     }
 
+    public void refreshSeasonalTints() {
+        this.factory.requestSeasonalTintRefresh();
+        LockSupport.unpark(this.processingThread);
+    }
+
     public void addDebugData(List<String> debug) {
         debug.add(String.format("IF/MC: %03d, %04d", this.factory.getInflightCount(),  this.factory.getBakedCount()));//Model bake queue/in flight/model baked count
     }

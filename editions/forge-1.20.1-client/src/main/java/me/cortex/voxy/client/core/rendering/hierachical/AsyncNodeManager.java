@@ -16,6 +16,7 @@ import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
+import me.cortex.voxy.client.core.model.BiomeBlendPalette;
 import me.cortex.voxy.client.core.rendering.GeometryCache;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.core.rendering.building.BuiltSection;
@@ -37,6 +38,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
 import java.util.List;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -82,6 +84,9 @@ public class AsyncNodeManager {
     private final IGeometryData geometryData;
     private final SectionUpdateRouter router;
     private final RenderGenerationService renderService;
+    private final BiomeBlendPalette biomeTints;
+    private final AtomicBoolean pendingTintChange = new AtomicBoolean();
+    private final Long2ObjectOpenHashMap<BuiltSection.TintDependencies> meshTints = new Long2ObjectOpenHashMap<>();
 
     private final GeometryCache geometryCache = new GeometryCache(1L<<32);
 
@@ -124,7 +129,7 @@ public class AsyncNodeManager {
     }
 
     public AsyncNodeManager(int maxNodeCount, IGeometryData geometryData, RenderGenerationService renderService,
-                            SectionUpdateRouter router) {
+                            SectionUpdateRouter router, BiomeBlendPalette biomeTints) {
         //Note the current implmentation of ISectionWatcher is threadsafe
         //Note: geometry data is the data store/source, not the management, it is just a raw store of data
         // it MUST ONLY be accessed on the render thread
@@ -157,6 +162,7 @@ public class AsyncNodeManager {
 
         this.renderService = renderService;
         this.router = router;
+        this.biomeTints = biomeTints;
         this.router.setCallbacks(pos->{//On initial render gen, try get from geometry cache
             var cachedGeometry = this.geometryCache.remove(pos);
             if (cachedGeometry != null) {//Use the cached geometry
@@ -168,6 +174,7 @@ public class AsyncNodeManager {
         renderService.setResultConsumer(this::submitGeometryResult);
 
         this.manager = new NodeManager(maxNodeCount, this.geometryManager, this.router);
+        this.manager.setMeshRemovedCallback(this.meshTints::remove);
 
         //Dont do the move... is just to much effort
         this.manager.setClear(new NodeManager.ICleaner() {
@@ -310,6 +317,15 @@ public class AsyncNodeManager {
             this.geometryAllocationStalled = false;
         }
 
+        if (this.pendingTintChange.getAndSet(false)) {
+            workDone++;
+            var entries = this.meshTints.long2ObjectEntrySet().fastIterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                if (this.hasStaleTints(entry.getValue())) this.router.triggerRemesh(entry.getLongKey());
+            }
+        }
+
         //Limit uploading as well as by geometry capacity being available
         // must have 50 mb of free geometry space to upload
 
@@ -320,6 +336,12 @@ public class AsyncNodeManager {
             var job = this.geometryUpdateQueue.peek();
             if (job == null)
                 break;
+            if (this.hasStaleTints(job.tints)) {
+                this.geometryUpdateQueue.poll().free();
+                this.router.triggerRemesh(job.position);
+                workDone++;
+                continue;
+            }
             if (this.usesDirectTargets()) {
                 boolean installed = this.manager.hasInstalledMesh(job.position);
                 if (installed ? job.unavailable : !this.directDemand.test(job.position)) {
@@ -335,10 +357,14 @@ public class AsyncNodeManager {
             }
             job = this.geometryUpdateQueue.poll();
             try {
-                if (this.manager.processGeometryResult(job) && this.usesDirectTargets()) {
-                    Publication publication = job.unavailable ? Publication.UNAVAILABLE
-                            : job.isEmpty() ? Publication.EMPTY : Publication.MESH;
-                    this.publications.put(job.position, publication);
+                if (this.manager.processGeometryResult(job)) {
+                    if (job.tints == null) this.meshTints.remove(job.position);
+                    else this.meshTints.put(job.position, job.tints);
+                    if (this.usesDirectTargets()) {
+                        Publication publication = job.unavailable ? Publication.UNAVAILABLE
+                                : job.isEmpty() ? Publication.EMPTY : Publication.MESH;
+                        this.publications.put(job.position, publication);
+                    }
                 }
             } catch (BasicAsyncGeometryManager.GeometryCapacityException e) {
                 this.geometryUpdateQueue.addFirst(job);
@@ -821,6 +847,14 @@ public class AsyncNodeManager {
         }
         this.geometryUpdateQueue.add(geometry);
         this.addWork();
+    }
+
+    public void tintsChanged() {
+        if (this.pendingTintChange.compareAndSet(false, true)) this.addWork();
+    }
+
+    private boolean hasStaleTints(BuiltSection.TintDependencies tints) {
+        return tints != null && this.biomeTints.hasNewerTint(tints.revision(), tints.modelIds());
     }
 
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread

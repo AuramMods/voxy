@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.building;
 
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import me.cortex.voxy.client.core.model.IdNotYetComputedException;
 import me.cortex.voxy.client.core.model.ModelFactory;
 import me.cortex.voxy.client.core.model.ModelQueries;
@@ -242,7 +243,10 @@ public class RenderDataFactory {
     private final int[] blendHeads = new int[65536];
     private final int[] blendNext = new int[1024];
     private final int[] blendModels = new int[1024];
-    private final int[][] blendPrefix = new int[5][47 * 47];
+    private static final boolean TRACK_SEASONAL_TINTS = VoxyCommon.getPlatformUtil().isModLoaded("sereneseasons");
+    private final int[][] blendPrefix = new int[TRACK_SEASONAL_TINTS ? 7 : 5][47 * 47];
+    private final IntOpenHashSet blendedTintModels = new IntOpenHashSet();
+    private int tintRevision;
 
     private static int haloIndex(int x, int y, int z) {
         return (x + HALO_RADIUS) + (z + HALO_RADIUS) * HALO_STRIDE + y * HALO_LAYER;
@@ -298,12 +302,15 @@ public class RenderDataFactory {
             for (int x = 0; x < width; x++) {
                 long sample = sampleHorizontal(raw, x - radius, y, z - radius);
                 boolean missing = Mapper.isAir(sample);
-                int colour = missing ? 0 : colours.colourOf(model, Mapper.getBiomeId(sample));
+                int biomeId = missing ? 0 : Mapper.getBiomeId(sample);
+                int colour = missing ? 0 : colours.colourOf(model, biomeId);
                 int at = (z + 1) * stride + x + 1;
-                for (int c = 0; c < 5; c++) {
+                for (int c = 0; c < this.blendPrefix.length; c++) {
                     int value = c < 3 ? (colour >>> (c * 8)) & 255 : c == 3 ? (missing ? 1 : 0) : (!missing && colour == -1 ? 1 : 0);
                     // 缺失点按中心群系回退；不可用颜色则使整个窗口暂缓。
                     if (c < 3 && (missing || colour == -1)) value = 0;
+                    if (c == 5) value = biomeId;
+                    if (c == 6) value = biomeId * biomeId;
                     int[] prefix = this.blendPrefix[c];
                     prefix[at] = value + prefix[at - 1] + prefix[at - stride] - prefix[at - stride - 1];
                 }
@@ -323,6 +330,7 @@ public class RenderDataFactory {
         if (radius == 0) return;
         var palette = this.modelMan.blendPalette();
         var colours = palette.snapshot();
+        this.tintRevision = colours.tintRevision();
         if (colours.rowBaseByModelId().length == 0) return;
         boolean waterOnly = !"water_grass".equals(me.cortex.voxy.client.config.VoxyConfig.CONFIG.biomeBlendScope);
         int window = radius * 2 + 1, samples = window * window, width = 32 + 2 * radius;
@@ -344,27 +352,37 @@ public class RenderDataFactory {
                     if (prefix) buildBlendPrefix(raw, colours, model, y, radius);
                     for (int n = this.blendHeads[model]; n != 0; n = this.blendNext[n - 1]) {
                         int local = n - 1, index = (y << 10) | local, x = local & 31, z = local >>> 5;
-                        int center = colours.colourOf(model, Mapper.getBiomeId(raw[index]));
+                        int centerBiome = Mapper.getBiomeId(raw[index]);
+                        int center = colours.colourOf(model, centerBiome);
                         if (center == -1) continue;
                         int red = 0, green = 0, blue = 0;
+                        boolean mixedBiomes = false;
                         if (prefix) {
                             if (blendSum(4, x, z, window, width + 1) != 0) continue;
                             int missing = blendSum(3, x, z, window, width + 1);
                             red = blendSum(0, x, z, window, width + 1) + missing * (center & 255);
                             green = blendSum(1, x, z, window, width + 1) + missing * ((center >>> 8) & 255);
                             blue = blendSum(2, x, z, window, width + 1) + missing * ((center >>> 16) & 255);
+                            // Sum (biomeId - centerBiome)² over actual samples.
+                            mixedBiomes = TRACK_SEASONAL_TINTS && blendSum(6, x, z, window, width + 1)
+                                    - 2 * centerBiome * blendSum(5, x, z, window, width + 1)
+                                    + (samples - missing) * centerBiome * centerBiome != 0;
                         } else {
                             boolean unavailable = false;
                             for (int dz = -radius; dz <= radius && !unavailable; dz++) {
                                 for (int dx = -radius; dx <= radius; dx++) {
                                     long sample = sampleHorizontal(raw, x + dx, y, z + dz);
-                                    int colour = Mapper.isAir(sample) ? center : colours.colourOf(model, Mapper.getBiomeId(sample));
+                                    int biomeId = Mapper.isAir(sample) ? centerBiome : Mapper.getBiomeId(sample);
+                                    int colour = colours.colourOf(model, biomeId);
                                     if (colour == -1) { unavailable = true; break; }
+                                    mixedBiomes |= TRACK_SEASONAL_TINTS && biomeId != centerBiome;
                                     red += colour & 255; green += (colour >>> 8) & 255; blue += (colour >>> 16) & 255;
                                 }
                             }
                             if (unavailable) continue;
                         }
+                        // Identical colours can diverge in the next season.
+                        if (mixedBiomes) this.blendedTintModels.add(model);
                         int blended = (red / samples) | ((green / samples) << 8) | ((blue / samples) << 16);
                         if (blended == (center & 0xFFFFFF)) continue;
                         boolean fluid = hasFluid(index);
@@ -2278,6 +2296,7 @@ public class RenderDataFactory {
         // throwing system works
         this.quadCount = 0;
         this.droppedQuads = 0;
+        this.blendedTintModels.clear();
 
         {//Reset all the block meshes
             this.blockMesher.reset();
@@ -2401,7 +2420,9 @@ public class RenderDataFactory {
             this.occupancy.write(occupancy.address, false);
         }
 
-        return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy);
+        var tints = this.blendedTintModels.isEmpty() ? null
+                : new BuiltSection.TintDependencies(this.tintRevision, this.blendedTintModels.toIntArray());
+        return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy, tints);
     }
 
     /** 释放四边形缓冲，实例生命周期结束时调用。 */

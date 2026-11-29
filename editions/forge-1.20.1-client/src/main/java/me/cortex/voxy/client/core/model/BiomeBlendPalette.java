@@ -8,6 +8,7 @@ import java.util.Arrays;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntUnaryOperator;
 
 public final class BiomeBlendPalette {
     public static final int PALETTE_BASE = 0;
@@ -36,21 +37,37 @@ public final class BiomeBlendPalette {
         });
     }
 
-    public record Snapshot(int[] colours, int[] rowBaseByModelId, int stride) {
-        static final Snapshot EMPTY = new Snapshot(new int[0], new int[0], 0);
+    public record Snapshot(int[] colours, int[] rowBaseByModelId, int stride, int tintRevision) {
+        static final Snapshot EMPTY = new Snapshot(new int[0], new int[0], 0, 0);
         // 返回 RGB，使有效的纯白色与缺失值 -1 分开。
         public int colourOf(int modelId, int biomeId) {
             if (modelId < 0 || modelId >= rowBaseByModelId.length || biomeId < 0 || biomeId >= stride) return -1;
             int base = rowBaseByModelId[modelId], idx = base + biomeId;
-            return base < 0 || idx >= colours.length ? -1 : colours[idx] & 0xFFFFFF;
+            return base < 0 || idx >= colours.length || colours[idx] == 0 ? -1 : colours[idx] & 0xFFFFFF;
         }
     }
     private volatile Snapshot snapshot = Snapshot.EMPTY;
+    private final int[] lastTintChange = new int[1 << 16];
     private final ConcurrentHashMap<Integer, Integer> indices = new ConcurrentHashMap<>();
     private final AtomicInteger nextIndex = new AtomicInteger();
     private final ConcurrentLinkedQueue<int[]> pending = new ConcurrentLinkedQueue<>();
     private volatile boolean disabled;
     public Snapshot snapshot() { return snapshot; }
+    public boolean hasNewerTint(int revision, int[] modelIds) {
+        // Reading the publication first makes the revision table visible.
+        if (revision == this.snapshot.tintRevision()) return false;
+        for (int modelId : modelIds) {
+            if (this.lastTintChange[modelId] > revision) return true;
+        }
+        return false;
+    }
+
+    void publishTintColours(int[] colours, int[] changedModels) {
+        var previous = this.snapshot;
+        int revision = previous.tintRevision() + 1;
+        for (int modelId : changedModels) this.lastTintChange[modelId] = revision;
+        this.snapshot = new Snapshot(colours, previous.rowBaseByModelId(), previous.stride(), revision);
+    }
     public void disable() { disabled = true; }
     public int indexFor(int abgr) {
         if (disabled) return -1;
@@ -69,13 +86,13 @@ public final class BiomeBlendPalette {
         }
         return wrote;
     }
-    public void mirrorRow(int modelId, int base, long address, int count) {
+    void mirrorRow(int modelId, int base, IntUnaryOperator colourAt, int count) {
         Snapshot old = snapshot;
         int[] rows = grow(old.rowBaseByModelId(), modelId + 1);
         int[] colours = Arrays.copyOf(old.colours(), Math.max(old.colours().length, base + count));
         rows[modelId] = base;
-        for (int i = 0; i < count; i++) colours[base + i] = MemoryUtil.memGetInt(address + i * 4L);
-        snapshot = new Snapshot(colours, rows, count);
+        for (int i = 0; i < count; i++) colours[base + i] = colourAt.applyAsInt(i);
+        snapshot = new Snapshot(colours, rows, count, old.tintRevision());
     }
     public void mirrorRebuild(long pairs, int modelCount, long address, int colourCount, int stride) {
         int max = 0;
@@ -84,7 +101,7 @@ public final class BiomeBlendPalette {
         for (int i = 0; i < modelCount; i++) { long pair = MemoryUtil.memGetLong(pairs + i * 8L); rows[(int) pair] = (int)(pair >>> 32); }
         int[] colours = new int[colourCount];
         for (int i = 0; i < colourCount; i++) colours[i] = MemoryUtil.memGetInt(address + i * 4L);
-        snapshot = new Snapshot(colours, rows, stride);
+        snapshot = new Snapshot(colours, rows, stride, snapshot.tintRevision());
     }
     private static int[] grow(int[] old, int length) {
         int[] result = Arrays.copyOf(old, Math.max(old.length, length));

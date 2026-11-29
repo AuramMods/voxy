@@ -119,6 +119,10 @@ public class VoxyRenderSystem {
         LodWorkTrace.section("vanillaRendererRefreshed", 0, 0, 0);
     }
 
+    public void refreshSeasonalTints() {
+        this.modelService.refreshSeasonalTints();
+    }
+
     public void ingestNewNearChunk(LevelChunk chunk) {
         // Embeddium replays onChunkAdded for the same loaded objects after a refresh.
         if (!this.ingestedNearChunks.contains(chunk) && VoxelIngestService.tryAutoIngestChunk(chunk)) {
@@ -199,7 +203,9 @@ public class VoxyRenderSystem {
                 borrowedGeometry = RenderResourceReuse.getOrCreateGeometryBuffer();
                 this.geometryData = new BasicSectionGeometryData(1<<20, borrowedGeometry);
 
-                this.nodeManager = new AsyncNodeManager(1 << 21, this.geometryData, this.renderGen, sectionUpdates);
+                this.nodeManager = new AsyncNodeManager(1 << 21, this.geometryData, this.renderGen, sectionUpdates,
+                        this.modelService.factory.blendPalette());
+                this.modelService.factory.setTintRefreshListener(this.nodeManager::tintsChanged);
                 this.nodeCleaner = new NodeCleaner(this.nodeManager);
                 this.traversal = new HierarchicalOcclusionTraverser(this.nodeManager, this.nodeCleaner, this.renderGen);
 

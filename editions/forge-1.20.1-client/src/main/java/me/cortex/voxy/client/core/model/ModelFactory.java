@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.model;
 
 import me.cortex.voxy.client.config.VoxyConfig;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
@@ -48,6 +49,7 @@ import java.lang.invoke.VarHandle;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static me.cortex.voxy.client.core.model.ModelStore.MODEL_SIZE;
@@ -129,6 +131,8 @@ public class ModelFactory {
     private final ConcurrentLinkedDeque<BlockBake> bakeQueue = new ConcurrentLinkedDeque<>();
 
     private final ConcurrentLinkedDeque<ResultUploader> uploadResults = new ConcurrentLinkedDeque<>();
+    private final AtomicBoolean seasonalTintRefresh = new AtomicBoolean();
+    private Runnable onTintRowsUploaded;
 
     private static final int SHADER_MATERIAL_OFFSET = 32;
     private final List<BlockState> uploadedModelStates = new ArrayList<>();
@@ -322,6 +326,14 @@ public class ModelFactory {
         this.biomeQueue.add(biome);
     }
 
+    void requestSeasonalTintRefresh() {
+        this.seasonalTintRefresh.set(true);
+    }
+
+    public void setTintRefreshListener(Runnable listener) {
+        this.onTintRowsUploaded = listener;
+    }
+
     /** 在服务线程上推进模型和生物群系队列，返回是否仍有待处理工作。 */
     public boolean processAllThings() {
         var biomeEntry = this.biomeQueue.poll();
@@ -338,8 +350,38 @@ public class ModelFactory {
             biomeEntry = this.biomeQueue.poll();
         }
 
+        if (this.seasonalTintRefresh.getAndSet(false)) this.refreshBiomeTints();
         while (this.processModelResult());
-        return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty();
+        return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty()
+                || this.seasonalTintRefresh.get();
+    }
+
+    private void refreshBiomeTints() {
+        var previous = this.blendPalette.snapshot();
+        int stride = previous.stride();
+        if (stride == 0) return;
+        int[] colours = previous.colours().clone();
+        var changedModels = new IntArrayList();
+        for (var entry : this.modelsRequiringBiomeColours) {
+            int model = entry.left();
+            int row = previous.rowBaseByModelId()[model];
+            var provider = this.getColourProvider(entry.right().getBlock());
+            if (row < 0 || provider == null) continue;
+            boolean changed = false;
+            for (int biomeId = 0; biomeId < stride; biomeId++) {
+                var biome = this.biomes.get(biomeId);
+                if (biome == null) continue;
+                int tint = captureColourConstant(provider, entry.right(), biome) | 0xFF000000;
+                changed |= tint != colours[row + biomeId];
+                colours[row + biomeId] = tint;
+            }
+            if (changed) changedModels.add(model);
+        }
+        if (!changedModels.isEmpty()) {
+            int[] models = changedModels.toIntArray();
+            this.blendPalette.publishTintColours(colours, models);
+            this.uploadResults.add(new TintUpload(this.blendPalette.snapshot(), models));
+        }
     }
 
     public void drainBlendPalette() {
@@ -373,6 +415,9 @@ public class ModelFactory {
                     }
                     upload.upload(this.storage);
                     if (upload instanceof ModelBakeResultUpload) this.atlasRevision++;
+                    if (upload instanceof TintUpload && this.onTintRowsUploaded != null) {
+                        this.onTintRowsUploaded.run();
+                    }
                 } finally {
                     upload.free();
                 }
@@ -387,6 +432,24 @@ public class ModelFactory {
     private interface ResultUploader {
         void upload(ModelStore store);
         void free();
+    }
+
+    private record TintUpload(BiomeBlendPalette.Snapshot colours, int[] changedModels) implements ResultUploader {
+        @Override
+        public void upload(ModelStore store) {
+            for (int model : this.changedModels) {
+                int row = this.colours.rowBaseByModelId()[model];
+                int count = this.colours.stride();
+                long offset = (BiomeBlendPalette.NORMAL_COLOUR_BASE + row) * 4L;
+                long dst = UploadStream.INSTANCE.upload(store.modelColourBuffer, offset, count * 4L);
+                MemoryUtil.memIntBuffer(dst, count).put(this.colours.colours(), row, count);
+            }
+            me.cortex.voxy.client.LodWorkTrace.section("seasonTintRowsUploaded", 0, this.changedModels.length,
+                    this.colours.tintRevision());
+        }
+
+        @Override
+        public void free() {}
     }
 
     private static final class ModelBakeResultUpload implements ResultUploader {
@@ -757,9 +820,13 @@ public class ModelFactory {
                 uploadResult.biomeUploadIndex = biomeIndex;
                 long clrUploadPtr = (uploadResult.biomeUpload = new MemoryBuffer(4L * this.biomes.size())).address;
                 for (var biome : this.biomes) {
-                    MemoryUtil.memPutInt(clrUploadPtr, captureColourConstant(colourProvider, blockState, biome) | 0xFF000000); clrUploadPtr += 4;
+                    MemoryUtil.memPutInt(clrUploadPtr, biome == null ? 0
+                            : captureColourConstant(colourProvider, blockState, biome) | 0xFF000000);
+                    clrUploadPtr += 4;
                 }
-                this.blendPalette.mirrorRow(modelId, biomeIndex, uploadResult.biomeUpload.address, this.biomes.size());
+                long rowAddress = uploadResult.biomeUpload.address;
+                this.blendPalette.mirrorRow(modelId, biomeIndex,
+                        index -> MemoryUtil.memGetInt(rowAddress + index * 4L), this.biomes.size());
             }
         }
         uploadPtr += 4;
@@ -894,10 +961,9 @@ public class ModelFactory {
             MemoryUtil.memPutLong(modelUpPtr, Integer.toUnsignedLong(entry.left())|(Integer.toUnsignedLong(biomeIndex)<<32));modelUpPtr+=8;
             long clrUploadPtr = result.biomeColourBuffer.address + biomeIndex * 4L;
             for (var biomeE : this.biomes) {
-                if (biomeE == null) {
-                    continue;//If null, ignore
-                }
-                MemoryUtil.memPutInt(clrUploadPtr, captureColourConstant(colourProvider, entry.right(), biomeE)|0xFF000000); clrUploadPtr += 4;
+                MemoryUtil.memPutInt(clrUploadPtr, biomeE == null ? 0
+                        : captureColourConstant(colourProvider, entry.right(), biomeE) | 0xFF000000);
+                clrUploadPtr += 4;
             }
         }
 

@@ -18,6 +18,7 @@ import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.List;
+import java.util.function.LongConsumer;
 
 import static me.cortex.voxy.common.world.WorldEngine.MAX_LOD_LAYER;
 import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
@@ -30,6 +31,11 @@ import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
 
 
 public class NodeManager {
+    private LongConsumer meshRemoved = position -> {};
+
+    void setMeshRemovedCallback(LongConsumer callback) {
+        this.meshRemoved = callback;
+    }
     private int alreadyInFlightWarnCount;
     private static final boolean VERIFY_NODE_MANAGER_OPERATIONS = true;//VoxyCommon.isVerificationFlagOn("nodeManager");
     //Assumptions:
@@ -260,6 +266,7 @@ public class NodeManager {
     private void removeGeometryCached(long pos, int id) {
         //Removes geometry possible with downloading to cache
         this.geometryManager.removeSection(id);
+        this.meshRemoved.accept(pos);
     }
 
     private int uploadReplaceSection(int meshId, BuiltSection section) {
