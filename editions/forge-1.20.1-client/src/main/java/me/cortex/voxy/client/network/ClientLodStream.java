@@ -1,11 +1,15 @@
 package me.cortex.voxy.client.network;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.common.config.section.LodSectionStorage;
+import me.cortex.voxy.common.network.DirectLodChannel;
 import me.cortex.voxy.common.network.LodChannel;
 import me.cortex.voxy.common.network.LodSectionCodec;
 import me.cortex.voxy.common.network.RegistryLodPalette;
@@ -42,7 +46,64 @@ public final class ClientLodStream {
     private static long[] previousView;
 
     private record Context(LodChannel.Scope scope, WorldIdentifier vanilla, WorldIdentifier remote,
-                           RegistryAccess registries, WorldEngine world, LodSectionStorage storage) {}
+                           RegistryAccess registries, WorldEngine world, LodSectionStorage storage, DirectSession direct) {}
+
+    /** Render-thread state for one negotiated world scope. Payloads are verified on the cache worker. */
+    public static final class DirectSession {
+        private static final int MAX_TRACKED = 32_768;
+        private final long scope;
+        private final LongOpenHashSet waiting = new LongOpenHashSet();
+        private final Long2ObjectLinkedOpenHashMap<Data> data = new Long2ObjectLinkedOpenHashMap<>();
+        private volatile long epoch = 1;
+        private long retryAfter;
+
+        public enum Data { NEEDS_REQUEST, WAITING, PRESENT, UNAVAILABLE }
+
+        private DirectSession(long scope) {
+            this.scope = scope;
+        }
+
+        public Data state(long key) {
+            if (this.waiting.contains(key)) return Data.WAITING;
+            return this.data.getOrDefault(key, Data.NEEDS_REQUEST);
+        }
+
+        private void result(long key, Data result) {
+            this.waiting.remove(key);
+            this.data.putAndMoveToLast(key, result);
+            if (this.data.size() > MAX_TRACKED) this.data.removeFirst();
+        }
+
+        public void preempt(LongOpenHashSet desired, int detail) {
+            if (this.waiting.isEmpty()) return;
+            var iterator = this.waiting.iterator();
+            while (iterator.hasNext()) {
+                long key = iterator.nextLong();
+                if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)
+                        || System.nanoTime() >= this.retryAfter) {
+                    this.waiting.clear();
+                    this.epoch++;
+                    this.fetch(new long[0]);
+                    return;
+                }
+            }
+        }
+
+        public void revisit(long key) {
+            if (this.data.get(key) == Data.UNAVAILABLE) this.data.remove(key);
+        }
+
+        public int capacity() {
+            return LodChannel.MAX_OFFER - this.waiting.size();
+        }
+
+        public void fetch(long[] keys) {
+            if (this.waiting.isEmpty()) this.retryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
+            for (long key : keys) this.waiting.add(key);
+            DirectLodChannel.send(new DirectLodChannel.Demand(this.epoch,
+                    new LodChannel.Request(this.scope, DirectLodChannel.DEMAND, keys)));
+        }
+    }
 
     private record ViewSignature(int x, int y, int z, int yaw, int pitch, int width, int height,
                                  int projectionScale, float radius, float precision) {}
@@ -56,6 +117,7 @@ public final class ClientLodStream {
             return thread;
         });
         LodChannel.setClientHandler(ClientLodStream::receive);
+        DirectLodChannel.setClientHandler(ClientLodStream::receiveDirect);
     }
 
     public static void close() {
@@ -64,6 +126,7 @@ public final class ClientLodStream {
         previousPlan = null;
         previousView = null;
         LodChannel.setClientHandler(message -> {});
+        DirectLodChannel.setClientHandler(message -> {});
         if (worker != null) {
             worker.shutdown();
             try {
@@ -113,12 +176,17 @@ public final class ClientLodStream {
                 ? blocks : Math.min(blocks, ready.radiusChunks() * 16f);
     }
 
+    public static DirectSession directSession(WorldEngine world) {
+        var current = context;
+        return current != null && current.world == world ? current.direct : null;
+    }
+
     public static void prioritize(Viewport<?> viewport) {
         var ready = context;
         var minecraft = Minecraft.getInstance();
         var level = minecraft.level;
         long now = System.nanoTime();
-        if (ready == null || level == null || previousPlan != null && now < nextViewScan) return;
+        if (ready == null || ready.direct != null || level == null || previousPlan != null && now < nextViewScan) return;
         nextViewScan = now + TimeUnit.MILLISECONDS.toNanos(500);
         var camera = minecraft.gameRenderer.getMainCamera();
         float radius = clampRadius(VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
@@ -163,16 +231,16 @@ public final class ClientLodStream {
             begin(scope);
         } else if (message instanceof LodChannel.Offer offer) {
             var ready = context;
-            if (ready != null && ready.scope.scope() == offer.scope()) {
+            if (ready != null && ready.direct == null && ready.scope.scope() == offer.scope()) {
                 submit(ready, () -> requestMissing(ready, offer));
             }
         } else if (message instanceof LodChannel.Section section) {
             var ready = context;
-            if (ready != null && ready.scope.scope() == section.scope()) {
+            if (ready != null && ready.direct == null && ready.scope.scope() == section.scope()) {
                 receivedBytes += section.data().length;
                 receivedTiles++;
                 LodWorkTrace.section("payloadReceived", section.key(), section.data().length, -1);
-                submit(ready, () -> accept(ready, section));
+                submit(ready, () -> accept(ready, section, true));
             }
         }
     }
@@ -192,11 +260,16 @@ public final class ClientLodStream {
         var world = remote.getOrCreateEngine();
         if (world == null || !(world.storage instanceof LodSectionStorage storage)) return;
         var previous = context;
-        context = new Context(scope, vanilla, remote, level.registryAccess(), world, storage);
+        if (previous != null && previous.scope.equals(scope)) return;
+        var connection = minecraft.getConnection();
+        var direct = Boolean.getBoolean("voxy.experimental.directLod") && !VoxyCommon.IS_MINE_IN_ABYSS && connection != null
+                && DirectLodChannel.available(connection.getConnection()) ? new DirectSession(scope.scope()) : null;
+        context = new Context(scope, vanilla, remote, level.registryAccess(), world, storage, direct);
         previousPlan = null;
         previousView = null;
         nextViewScan = 0;
-        if (previous == null || previous.world != world || previous.scope.radiusChunks() != scope.radiusChunks()) {
+        if (previous == null || previous.world != world || previous.scope.radiusChunks() != scope.radiusChunks()
+                || previous.direct != direct) {
             var renderer = (IGetVoxyRenderSystem) minecraft.levelRenderer;
             renderer.voxy$shutdownRenderer();
             renderer.voxy$createRenderer();
@@ -221,6 +294,60 @@ public final class ClientLodStream {
         } catch (RejectedExecutionException ex) {
             ready.world.releaseRef();
         }
+    }
+
+    private static boolean isCurrent(Context ready, long epoch) {
+        return context == ready && ready.direct != null && ready.direct.epoch == epoch;
+    }
+
+    private static void receiveDirect(DirectLodChannel.Reply message) {
+        var ready = context;
+        if (ready == null || ready.direct == null) return;
+        if (message instanceof DirectLodChannel.Offer wrapped) {
+            var offer = wrapped.offer();
+            if (ready.scope.scope() != offer.scope() || !isCurrent(ready, wrapped.epoch())) return;
+            submit(ready, () -> reconcileDirect(ready, wrapped.epoch(), offer));
+        } else if (message instanceof DirectLodChannel.Tile wrapped) {
+            var tile = wrapped.tile();
+            if (ready.scope.scope() != tile.scope() || !isCurrent(ready, wrapped.epoch())) return;
+            receivedBytes += tile.data().length;
+            receivedTiles++;
+            LodWorkTrace.section("payloadReceived", tile.key(), tile.data().length, -1);
+            submit(ready, () -> {
+                if (!isCurrent(ready, wrapped.epoch()) || !accept(ready, tile, false)) return;
+                Minecraft.getInstance().execute(() -> {
+                    if (isCurrent(ready, wrapped.epoch())) ready.direct.result(tile.key(), DirectSession.Data.PRESENT);
+                });
+            });
+        }
+    }
+
+    private static void reconcileDirect(Context ready, long epoch, LodChannel.Offer offer) {
+        var keys = offer.keys();
+        var missing = new long[keys.length];
+        var results = new DirectSession.Data[keys.length];
+        int count = 0;
+        for (int i = 0; i < keys.length; i++) {
+            if (!isCurrent(ready, epoch)) return;
+            long key = keys[i];
+            var version = offer.versions()[i];
+            if (version == null) {
+                results[i] = DirectSession.Data.UNAVAILABLE;
+            } else if (ready.storage.needsRemote(key, ready.scope.session(), version)) {
+                missing[count++] = key;
+            } else {
+                results[i] = DirectSession.Data.PRESENT;
+            }
+        }
+        var request = new LodChannel.Request(offer.scope(), offer.batch(), Arrays.copyOf(missing, count));
+        Minecraft.getInstance().execute(() -> {
+            if (!isCurrent(ready, epoch)) return;
+            for (int i = 0; i < keys.length; i++) {
+                if (results[i] != null) ready.direct.result(keys[i], results[i]);
+            }
+            if (LodWorkTrace.ENABLED) for (long key : request.keys()) LodWorkTrace.section("payloadRequested", key, 0, -1);
+            DirectLodChannel.send(new DirectLodChannel.Demand(epoch, request));
+        });
     }
 
     private static void requestMissing(Context ready, LodChannel.Offer offer) {
@@ -249,25 +376,25 @@ public final class ClientLodStream {
         });
     }
 
-    private static void accept(Context ready, LodChannel.Section message) {
-        if (message.version() == null || message.version().revision() < 1) return;
-        if (!ready.storage.needsRemote(message.key(), ready.scope.session(), message.version())) return;
+    private static boolean accept(Context ready, LodChannel.Section message, boolean hierarchy) {
+        if (message.version() == null || message.version().revision() < 1) return false;
+        if (!ready.storage.needsRemote(message.key(), ready.scope.session(), message.version())) return true;
         var palette = new RegistryLodPalette(ready.world.getMapper(), ready.registries);
         LodSectionSnapshot snapshot;
         try {
             snapshot = LodSectionCodec.decode(message.key(), message.data(), palette);
         } catch (IOException failure) {
             Logger.warn("Discarded invalid Voxy section: " + failure.getMessage());
-            return;
+            return false;
         }
-        if (context != ready) return;
+        if (context != ready) return false;
         int level = WorldEngine.getLevel(snapshot.key());
         byte children = snapshot.children();
         var target = ready.world.acquire(snapshot.key());
         try {
             synchronized (target) {
                 byte previous = target.getNonEmptyChildren();
-                byte drawable = drawableChildren(ready, snapshot.key(), children, previous);
+                byte drawable = hierarchy ? drawableChildren(ready, snapshot.key(), children, previous) : children;
                 if (drawable != children) {
                     snapshot = new LodSectionSnapshot(snapshot.key(), drawable, snapshot.coverage(), snapshot.voxels());
                 }
@@ -279,9 +406,10 @@ public final class ClientLodStream {
         } finally {
             target.release();
         }
-        if (level < WorldEngine.MAX_LOD_LAYER) {
+        if (hierarchy && level < WorldEngine.MAX_LOD_LAYER) {
             refreshParent(ready, parent(snapshot.key()));
         }
+        return true;
     }
 
     private static void forget(Context ready, long key) {

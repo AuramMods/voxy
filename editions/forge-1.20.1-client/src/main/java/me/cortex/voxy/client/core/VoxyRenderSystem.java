@@ -190,9 +190,10 @@ public class VoxyRenderSystem {
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
 
                 var level = Minecraft.getInstance().level;
+                var network = me.cortex.voxy.client.network.ClientLodStream.directSession(world);
                 this.directTerrain = Boolean.getBoolean("voxy.experimental.directLod") && !VoxyCommon.IS_MINE_IN_ABYSS
-                        && Minecraft.getInstance().hasSingleplayerServer()
-                        ? new DirectLodTerrain(this.nodeManager, level.getMinBuildHeight(), level.getMaxBuildHeight())
+                        && (network != null || Minecraft.getInstance().hasSingleplayerServer())
+                        ? new DirectLodTerrain(this.nodeManager, network, level.getMinBuildHeight(), level.getMaxBuildHeight())
                         : null;
                 this.nodeManager.start();
             }

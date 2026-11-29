@@ -46,45 +46,60 @@ public final class LodChannel {
             out.writeLong(message.scope());
             out.writeVarInt(message.radiusChunks());
         }, in -> new Scope(in.readUUID(), in.readUUID(), in.readResourceLocation(), in.readLong(), in.readVarInt()));
-        registerClient(1, Offer.class, (message, out) -> {
-            out.writeLong(message.scope());
-            out.writeVarLong(message.batch());
-            out.writeVarInt(message.keys().length);
-            for (int i = 0; i < message.keys().length; i++) {
-                out.writeLong(message.keys()[i]);
-                writeVersion(out, message.versions()[i]);
-            }
-        }, in -> {
-            long scope = in.readLong();
-            long batch = in.readVarLong();
-            int count = readCount(in);
-            var keys = new long[count];
-            var versions = new TileVersion[count];
-            for (int i = 0; i < count; i++) {
-                keys[i] = in.readLong();
-                versions[i] = readVersion(in);
-            }
-            return new Offer(scope, batch, keys, versions);
-        });
-        CHANNEL.registerMessage(2, Request.class, (message, out) -> {
-            out.writeLong(message.scope());
-            out.writeVarLong(message.batch());
-            out.writeVarInt(message.keys().length);
-            for (long key : message.keys()) out.writeLong(key);
-        }, in -> {
-            long scope = in.readLong();
-            long batch = in.readVarLong();
-            var keys = new long[readCount(in)];
-            for (int i = 0; i < keys.length; i++) keys[i] = in.readLong();
-            return new Request(scope, batch, keys);
-        }, LodChannel::handleRequest, Optional.of(NetworkDirection.PLAY_TO_SERVER));
-        registerClient(3, Section.class, (message, out) -> {
-            out.writeLong(message.scope());
-            out.writeLong(message.key());
-            writeVersion(out, message.version());
-            out.writeByteArray(message.data());
-        }, in -> new Section(in.readLong(), in.readLong(), readVersion(in),
-                in.readByteArray(LodSectionCodec.MAX_COMPRESSED_BYTES)));
+        registerClient(1, Offer.class, LodChannel::writeOffer, LodChannel::readOffer);
+        CHANNEL.registerMessage(2, Request.class, LodChannel::writeRequest, LodChannel::readRequest,
+                LodChannel::handleRequest, Optional.of(NetworkDirection.PLAY_TO_SERVER));
+        registerClient(3, Section.class, LodChannel::writeSection, LodChannel::readSection);
+    }
+
+    static void writeOffer(Offer message, FriendlyByteBuf out) {
+        out.writeLong(message.scope());
+        out.writeVarLong(message.batch());
+        out.writeVarInt(message.keys().length);
+        for (int i = 0; i < message.keys().length; i++) {
+            out.writeLong(message.keys()[i]);
+            writeVersion(out, message.versions()[i]);
+        }
+    }
+
+    static Offer readOffer(FriendlyByteBuf in) {
+        long scope = in.readLong();
+        long batch = in.readVarLong();
+        int count = readCount(in);
+        var keys = new long[count];
+        var versions = new TileVersion[count];
+        for (int i = 0; i < count; i++) {
+            keys[i] = in.readLong();
+            versions[i] = readVersion(in);
+        }
+        return new Offer(scope, batch, keys, versions);
+    }
+
+    static void writeRequest(Request message, FriendlyByteBuf out) {
+        out.writeLong(message.scope());
+        out.writeVarLong(message.batch());
+        out.writeVarInt(message.keys().length);
+        for (long key : message.keys()) out.writeLong(key);
+    }
+
+    static Request readRequest(FriendlyByteBuf in) {
+        long scope = in.readLong();
+        long batch = in.readVarLong();
+        var keys = new long[readCount(in)];
+        for (int i = 0; i < keys.length; i++) keys[i] = in.readLong();
+        return new Request(scope, batch, keys);
+    }
+
+    static void writeSection(Section message, FriendlyByteBuf out) {
+        out.writeLong(message.scope());
+        out.writeLong(message.key());
+        writeVersion(out, message.version());
+        out.writeByteArray(message.data());
+    }
+
+    static Section readSection(FriendlyByteBuf in) {
+        return new Section(in.readLong(), in.readLong(), readVersion(in),
+                in.readByteArray(LodSectionCodec.MAX_COMPRESSED_BYTES));
     }
 
     private static void writeVersion(FriendlyByteBuf out, TileVersion version) {

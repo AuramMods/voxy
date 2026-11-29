@@ -4,6 +4,7 @@ import com.electronwill.nightconfig.core.CommentedConfig;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.common.network.DirectLodChannel;
 import me.cortex.voxy.common.network.LodChannel;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -235,6 +236,7 @@ public final class ServerLodService implements AutoCloseable {
         }
         current = service;
         LodChannel.setServerHandler(service.streams::request);
+        DirectLodChannel.setServerHandler(service.streams::directRequest);
         Logger.info("Opened Voxy server LOD storage for " + service.worldId);
     }
 
@@ -321,6 +323,7 @@ public final class ServerLodService implements AutoCloseable {
             current = null;
         }
         LodChannel.setServerHandler((player, request) -> {});
+        DirectLodChannel.setServerHandler((player, request) -> {});
         service.close();
     }
 

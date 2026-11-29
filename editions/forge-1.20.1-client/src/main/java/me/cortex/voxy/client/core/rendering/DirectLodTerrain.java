@@ -6,6 +6,7 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
@@ -23,12 +24,13 @@ public final class DirectLodTerrain {
     private static final int MASK_BINDING = 7;
     private static final int[] HIDDEN_MASK = {};
 
-    private record ViewSignature(int x, int y, int z, int yaw, int pitch,
+    private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
     private record Selection(LodDemandView view, LodTargetPlan plan, LongOpenHashSet keys) {}
     private enum Tile { WAITING, DRAWABLE, EMPTY, UNAVAILABLE, REMOVING }
 
     private final AsyncNodeManager nodes;
+    private final ClientLodStream.DirectSession network;
     private final int minY;
     private final int maxY;
     private final Thread planner;
@@ -49,8 +51,9 @@ public final class DirectLodTerrain {
     private int stage = -1;
     private boolean masksDirty;
 
-    public DirectLodTerrain(AsyncNodeManager nodes, int minY, int maxY) {
+    public DirectLodTerrain(AsyncNodeManager nodes, ClientLodStream.DirectSession network, int minY, int maxY) {
         this.nodes = nodes;
+        this.network = network;
         this.minY = minY;
         this.maxY = maxY;
         this.nodes.enableDirectTargets(key -> this.wanted.contains(key), this::publication);
@@ -79,7 +82,8 @@ public final class DirectLodTerrain {
     public void capture(Viewport<?> viewport, float radius, float subdivision) {
         var next = new ViewSignature((int) Math.floor(viewport.cameraX), (int) Math.floor(viewport.cameraY),
                 (int) Math.floor(viewport.cameraZ), Math.round(viewport.modelView.m02() * 128),
-                Math.round(viewport.modelView.m12() * 128), viewport.width, viewport.height,
+                Math.round(viewport.modelView.m12() * 128), Math.round(viewport.modelView.m22() * 128),
+                viewport.width, viewport.height,
                 viewport.projection.m11(), radius, subdivision);
         long now = System.nanoTime();
         if (!next.equals(this.signature) && now >= this.nextView) {
@@ -114,6 +118,13 @@ public final class DirectLodTerrain {
         var selected = this.completed;
         boolean changedView = selected != null && selected != this.current && selected.view == this.requested;
         if (changedView) {
+            if (this.network != null && this.current != null) {
+                var keys = selected.keys.iterator();
+                while (keys.hasNext()) {
+                    long key = keys.nextLong();
+                    if (!this.current.keys.contains(key)) this.network.revisit(key);
+                }
+            }
             this.current = selected;
             this.wanted = selected.keys;
             this.masksDirty |= this.cover.retain(region -> Double.isFinite(selected.view.visibleDistanceSquared(region)));
@@ -147,8 +158,13 @@ public final class DirectLodTerrain {
         }
         if (this.current.view != this.requested) return;
 
-        var batch = LodStageScheduler.next(this.current.plan, this::status, 0, BUILD_LIMIT - this.waiting);
+        int fetchLimit = this.network == null ? 0 : this.network.capacity();
+        var batch = LodStageScheduler.next(this.current.plan, this::status, fetchLimit, BUILD_LIMIT - this.waiting);
         this.stage = batch.detail();
+        if (this.network != null) {
+            this.network.preempt(this.current.keys, this.stage);
+            if (batch.fetch().length != 0) this.network.fetch(batch.fetch());
+        }
         for (long key : batch.build()) {
             this.tiles.put(key, Tile.WAITING);
             this.waiting++;
@@ -157,13 +173,21 @@ public final class DirectLodTerrain {
     }
 
     private LodStageScheduler.State status(long key) {
-        return switch (this.tiles.getOrDefault(key, Tile.REMOVING)) {
-            case DRAWABLE -> LodStageScheduler.State.DRAWABLE;
-            case EMPTY -> LodStageScheduler.State.EMPTY;
-            case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
+        var tile = this.tiles.get(key);
+        if (tile != null) {
+            return switch (tile) {
+                case DRAWABLE -> LodStageScheduler.State.DRAWABLE;
+                case EMPTY -> LodStageScheduler.State.EMPTY;
+                case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
+                case WAITING, REMOVING -> LodStageScheduler.State.WAITING;
+            };
+        }
+        if (this.network == null) return LodStageScheduler.State.NEEDS_MESH;
+        return switch (this.network.state(key)) {
+            case NEEDS_REQUEST -> LodStageScheduler.State.NEEDS_DATA;
             case WAITING -> LodStageScheduler.State.WAITING;
-            case REMOVING -> this.tiles.containsKey(key)
-                    ? LodStageScheduler.State.WAITING : LodStageScheduler.State.NEEDS_MESH;
+            case PRESENT -> LodStageScheduler.State.NEEDS_MESH;
+            case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
         };
     }
 
