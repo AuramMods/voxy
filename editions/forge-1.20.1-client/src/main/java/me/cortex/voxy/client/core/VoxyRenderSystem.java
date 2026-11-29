@@ -319,6 +319,7 @@ public class VoxyRenderSystem {
         if (!(this.pipeline.sectionRenderer instanceof MDICSectionRenderer renderer)) return;
 
         ShadowRenderState.run(() -> {
+            this.pipeline.prepareDirectTerrainForShadow();
             if (this.shadowViewport == null) this.shadowViewport = renderer.createShadowViewport();
             var viewport = this.shadowViewport;
             // Bliss's nonlinear warp admits casters beyond the undistorted XY frustum.
@@ -632,6 +633,7 @@ public class VoxyRenderSystem {
     }
 
     public void frameRendered() {
+        this.pipeline.finishFrame();
         this.renderGen.frameRendered();
     }
 

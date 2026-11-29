@@ -56,6 +56,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
     private final AsyncNodeManager nodeManager;
     private DirectLodTerrain directTerrain;
+    private boolean preparedForShadow;
 
     public final void setDirectTerrain(DirectLodTerrain terrain) {
         this.directTerrain = terrain;
@@ -64,6 +65,17 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     public final DirectLodTerrain getDirectTerrain() {
         return this.directTerrain;
     }
+    void prepareDirectTerrainForShadow() {
+        if (this.directTerrain == null || this.preparedForShadow || VoxyClient.getOcclusionDebugState() != 0) return;
+        this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
+        this.directTerrain.update();
+        this.preparedForShadow = true;
+    }
+
+    void finishFrame() {
+        this.preparedForShadow = false;
+    }
+
     private final NodeCleaner nodeCleaner;
     private final HierarchicalOcclusionTraverser traversal;
 
@@ -240,8 +252,11 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             DownloadStream.INSTANCE.tick();
             TimingStatistics.D.stop();
 
-            this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
-            if (this.directTerrain != null) this.directTerrain.update();
+            // Keep the same geometry and coverage for sunlight, opaque terrain, and water.
+            if (!this.preparedForShadow) {
+                this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
+                if (this.directTerrain != null) this.directTerrain.update();
+            }
             //glFlush();
 
             if (this.directTerrain == null) this.nodeCleaner.tick(this.traversal.getNodeBuffer());
@@ -254,7 +269,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             TimingStatistics.F.start();
             this.traversal.doTraversal(viewport);
             TimingStatistics.F.stop();
-        } while (this.frexStillHasWork.getAsBoolean());
+        } while (!this.preparedForShadow && this.frexStillHasWork.getAsBoolean());
     }
 
     @Override
