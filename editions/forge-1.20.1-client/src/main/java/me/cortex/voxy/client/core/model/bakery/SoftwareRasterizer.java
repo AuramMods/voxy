@@ -69,6 +69,11 @@ public class SoftwareRasterizer {
         this.samplerHeight = height;
     }
 
+    int[] samplerBuffer(int size) {
+        return this.samplerTexture != null && this.samplerTexture.length == size
+                ? this.samplerTexture : new int[size];
+    }
+
     void clearSamplerTexture() {
         this.samplerTexture = null;
         this.samplerWidth = 0;

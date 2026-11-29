@@ -47,6 +47,7 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
     @Inject(method = "onResourceManagerReload", at = @At("RETURN"))
     private void voxy$refreshResourceIntegrations(ResourceManager manager, CallbackInfo ci) {
         LodPipelineHooks.onResourceReload();
+        if (this.renderer != null) this.renderer.reloadResources();
     }
 
     @Inject(method = "setLevel", at = @At("HEAD"))

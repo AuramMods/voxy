@@ -1,9 +1,11 @@
 package me.cortex.voxy.client.core.rendering;
 
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.LongConsumer;
 
@@ -14,10 +16,13 @@ public class SectionUpdateRouter implements ISectionWatcher {
     public interface IChildUpdate {void accept(WorldSection section);}
 
     private final Long2ByteOpenHashMap[] slices = new Long2ByteOpenHashMap[SLICES];
+    private final Long2LongOpenHashMap[] meshRevisions = new Long2LongOpenHashMap[SLICES];
+    private final AtomicLong revisionCounter = new AtomicLong();
     private final StampedLock[] locks = new StampedLock[SLICES];
     {
         for (int i = 0; i < this.slices.length; i++) {
             this.slices[i] = new Long2ByteOpenHashMap();
+            this.meshRevisions[i] = new Long2LongOpenHashMap();
             this.locks[i] = new StampedLock();
         }
     }
@@ -25,6 +30,11 @@ public class SectionUpdateRouter implements ISectionWatcher {
     private LongConsumer initialRenderMeshGen;
     private LongConsumer renderMeshGen;
     private IChildUpdate childUpdateCallback;
+    private LongConsumer meshUnwatched = ignored -> {};
+
+    public void setMeshUnwatchedCallback(LongConsumer callback) {
+        this.meshUnwatched = callback;
+    }
 
     public void setCallbacks(LongConsumer initialRenderMeshGen, LongConsumer renderMeshGen, IChildUpdate childUpdateCallback) {
         if (this.renderMeshGen != null) {
@@ -43,31 +53,17 @@ public class SectionUpdateRouter implements ISectionWatcher {
         int idx = getSliceIndex(position);
         var set = this.slices[idx];
         var lock = this.locks[idx];
-        byte delta = 0;
-        {
-            long stamp = lock.readLock();
-            byte current = set.getOrDefault(position, (byte) 0);
-            delta = (byte) (current&types);
-            current |= (byte) types;
-            delta ^= (byte) (current&types);
-            if (delta != 0) {//Was change
-                long ws = lock.tryConvertToWriteLock(stamp);
-                if (ws == 0) {
-                    lock.unlockRead(stamp);
-                    stamp = lock.writeLock();
-                    //We need to recompute as we failed to acquire an immediate write lock
-                    current = set.getOrDefault(position, (byte) 0);
-                    delta = (byte) (current&types);
-                    current |= (byte) types;
-                    delta ^= (byte) (current&types);
-                    if (delta != 0)
-                        set.put(position, current);
-                } else {
-                    stamp = ws;
-                    set.put(position, current);
-                }
+        int delta;
+        long stamp = lock.writeLock();
+        try {
+            int current = set.get(position);
+            delta = types & ~current;
+            if (delta != 0) set.put(position, (byte) (current | types));
+            if ((delta & UPDATE_TYPE_BLOCK_BIT) != 0) {
+                this.meshRevisions[idx].put(position, this.revisionCounter.incrementAndGet());
             }
-            lock.unlock(stamp);
+        } finally {
+            lock.unlockWrite(stamp);
         }
         if (((delta&types)&UPDATE_TYPE_BLOCK_BIT)!=0) {
             //If we added it, immediately invoke for an update
@@ -85,39 +81,24 @@ public class SectionUpdateRouter implements ISectionWatcher {
         var set = this.slices[idx];
         var lock = this.locks[idx];
 
-        long stamp = lock.readLock();
-
-        byte current = set.getOrDefault(position, (byte)0);
-        if (current == 0) {
-            throw new IllegalStateException("Section pos not in map " + WorldEngine.pprintPos(position));
-        }
-        boolean removed = false;
-        if ((current&types) != 0) {//Was change
-            long ws = lock.tryConvertToWriteLock(stamp);
-            if (ws == 0) {//failed to get write lock, need to unlock, get write, then redo
-                lock.unlockRead(stamp);
-                stamp = lock.writeLock();
-
-                current = set.getOrDefault(position, (byte)0);
-                if (current == 0) {
-                    throw new IllegalStateException("Section pos not in map " + WorldEngine.pprintPos(position));
-                }
-            } else {
-                stamp = ws;
+        boolean meshRemoved;
+        int remaining;
+        long stamp = lock.writeLock();
+        try {
+            int current = set.get(position);
+            if (current == 0) {
+                throw new IllegalStateException("Section pos not in map " + WorldEngine.pprintPos(position));
             }
-
-            if ((current&types) != 0) {
-                current &= (byte) ~types;
-                if (current == 0) {
-                    set.remove(position);
-                    removed = true;
-                } else {
-                    set.put(position, current);
-                }
-            }
+            remaining = current & ~types;
+            meshRemoved = (current & types & UPDATE_TYPE_BLOCK_BIT) != 0;
+            if (meshRemoved) this.meshRevisions[idx].remove(position);
+            if (remaining == 0) set.remove(position);
+            else if (remaining != current) set.put(position, (byte) remaining);
+        } finally {
+            lock.unlockWrite(stamp);
         }
-        lock.unlock(stamp);
-        return removed;
+        if (meshRemoved) this.meshUnwatched.accept(position);
+        return remaining == 0;
     }
 
     public int get(long position) {
@@ -131,37 +112,35 @@ public class SectionUpdateRouter implements ISectionWatcher {
     }
 
     public void forwardEvent(WorldSection section, int type) {
-        final long position = section.key;
+        int types = this.get(section.key) & type;
+        if ((types & WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT) != 0) {
+            this.childUpdateCallback.accept(section);
+        }
+        if ((types & UPDATE_TYPE_BLOCK_BIT) != 0) this.triggerRemesh(section.key);
+    }
 
+    public long meshRevision(long position) {
         int idx = getSliceIndex(position);
-        var set = this.slices[idx];
         var lock = this.locks[idx];
-
         long stamp = lock.readLock();
-        byte types = (byte) (set.getOrDefault(position, (byte) 0)&type);
-        lock.unlockRead(stamp);
-
-        if (types!=0) {
-            if ((types&WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT)!=0) {
-                this.childUpdateCallback.accept(section);
-            }
-            if ((types&UPDATE_TYPE_BLOCK_BIT)!=0) {
-                this.renderMeshGen.accept(section.key);
-            }
+        try {
+            return this.meshRevisions[idx].get(position);
+        } finally {
+            lock.unlockRead(stamp);
         }
     }
 
     public void triggerRemesh(long position) {
         int idx = getSliceIndex(position);
-        var set = this.slices[idx];
         var lock = this.locks[idx];
-
-        long stamp = lock.readLock();
-        byte types = set.getOrDefault(position, (byte) 0);
-        lock.unlockRead(stamp);
-        if ((types&UPDATE_TYPE_BLOCK_BIT)!=0) {
-            this.renderMeshGen.accept(position);
+        long stamp = lock.writeLock();
+        try {
+            if (!this.meshRevisions[idx].containsKey(position)) return;
+            this.meshRevisions[idx].put(position, this.revisionCounter.incrementAndGet());
+        } finally {
+            lock.unlockWrite(stamp);
         }
+        this.renderMeshGen.accept(position);
     }
 
     private static int getSliceIndex(long value) {

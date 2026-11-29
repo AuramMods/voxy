@@ -92,7 +92,7 @@ public class SoftwareModelTextureBakery {
     }
 
     /** 在读取图集前清空像素缓冲绑定，完成后恢复 OpenGL 状态。 */
-    private void doSetupTexture(int glId) {
+    private synchronized void doSetupTexture(int glId) {
         int texture = glGetInteger(GL_TEXTURE_BINDING_2D);
         int pbo = glGetInteger(GL_PIXEL_PACK_BUFFER_BINDING);
         int[] packNames = {GL_PACK_ROW_LENGTH, GL_PACK_IMAGE_HEIGHT, GL_PACK_SKIP_ROWS,
@@ -105,7 +105,7 @@ public class SoftwareModelTextureBakery {
             glBindTexture(GL_TEXTURE_2D, glId);
             int width = glGetTexLevelParameteri(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH);
             int height = glGetTexLevelParameteri(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT);
-            int[] pixels = new int[Math.multiplyExact(width, height)];
+            int[] pixels = this.rasterizer.samplerBuffer(Math.multiplyExact(width, height));
             glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
             this.rasterizer.setSamplerTexture(pixels, width, height);
         } finally {
@@ -324,7 +324,7 @@ public class SoftwareModelTextureBakery {
     // in this version the values are simply appended
     // (0,0),(1,0),(2,0),(0,1),(1,1),(2,1)
 
-    public int renderToOutput(BlockState state, long outputBuffer) {
+    public synchronized int renderToOutput(BlockState state, long outputBuffer) {
         MemoryUtil.memSet(outputBuffer, 0, 16 * 16 * 8 * 6);
 
         boolean isBlock = true;

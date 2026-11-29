@@ -123,6 +123,10 @@ public class VoxyRenderSystem {
         this.modelService.refreshSeasonalTints();
     }
 
+    public void reloadResources() {
+        this.modelService.reloadResources();
+    }
+
     public void ingestNewNearChunk(LevelChunk chunk) {
         // Embeddium replays onChunkAdded for the same loaded objects after a refresh.
         if (!this.ingestedNearChunks.contains(chunk) && VoxelIngestService.tryAutoIngestChunk(chunk)) {
@@ -204,8 +208,9 @@ public class VoxyRenderSystem {
                 this.geometryData = new BasicSectionGeometryData(1<<20, borrowedGeometry);
 
                 this.nodeManager = new AsyncNodeManager(1 << 21, this.geometryData, this.renderGen, sectionUpdates,
-                        this.modelService.factory.blendPalette());
-                this.modelService.factory.setTintRefreshListener(this.nodeManager::tintsChanged);
+                        this.modelService.factory);
+                this.modelService.factory.setTintRefreshListener(this.nodeManager::meshInputsChanged);
+                this.modelService.factory.setModelRefreshListener(this.nodeManager::meshInputsChanged);
                 this.nodeCleaner = new NodeCleaner(this.nodeManager);
                 this.traversal = new HierarchicalOcclusionTraverser(this.nodeManager, this.nodeCleaner, this.renderGen);
 
@@ -513,6 +518,7 @@ public class VoxyRenderSystem {
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
             do { this.modelService.tick(this.getModelBakeBudgetNanos()); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
+            this.nodeManager.allowMeshRefreshes(viewport.cameraX, viewport.cameraY, viewport.cameraZ);
             this.renderGen.releaseReadyModels();
             TimingStatistics.H.stop();
         }

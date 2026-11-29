@@ -16,8 +16,11 @@ public final class BuiltSection {
     public final MemoryBuffer occupancy;
     public final boolean unavailable;
     public final TintDependencies tints;
+    private long inputRevision;
+    private ModelDependencies modelInputs;
 
     public record TintDependencies(int revision, int[] modelIds) {}
+    public record ModelDependencies(int revision, int[] blockIds) {}
 
     private BuiltSection(long position, byte children) {
         this(position, children, -1, null, null, null);
@@ -64,7 +67,29 @@ public final class BuiltSection {
     }
 
     public BuiltSection clone() {
-        return new BuiltSection(this.position, this.childExistence, this.aabb, this.geometryBuffer!=null?this.geometryBuffer.copy():null, this.offsets!=null?Arrays.copyOf(this.offsets, this.offsets.length):null, this.occupancy!=null?this.occupancy.copy():null, this.unavailable, this.tints);
+        return new BuiltSection(this.position, this.childExistence, this.aabb,
+                this.geometryBuffer == null ? null : this.geometryBuffer.copy(),
+                this.offsets == null ? null : Arrays.copyOf(this.offsets, this.offsets.length),
+                this.occupancy == null ? null : this.occupancy.copy(), this.unavailable, this.tints)
+                .withInputRevision(this.inputRevision).withModelInputs(this.modelInputs);
+    }
+
+    BuiltSection withInputRevision(long revision) {
+        this.inputRevision = revision;
+        return this;
+    }
+
+    public long inputRevision() {
+        return this.inputRevision;
+    }
+
+    BuiltSection withModelInputs(ModelDependencies inputs) {
+        this.modelInputs = inputs;
+        return this;
+    }
+
+    public ModelDependencies modelInputs() {
+        return this.modelInputs;
     }
 
     public void free() {

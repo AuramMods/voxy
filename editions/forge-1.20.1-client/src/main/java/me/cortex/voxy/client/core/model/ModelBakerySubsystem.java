@@ -30,7 +30,9 @@ public class ModelBakerySubsystem {
             this.factory = new ModelFactory(mapper, this.storage);
             this.processingThread = new Thread(()->{//TODO replace this with something good/integrate it into the async processor so that we just have less threads overall
                 while (this.isRunning) {
-                    while (this.factory.processAllThings());
+                    while (this.isRunning && this.factory.processAllThings()) {
+                        // Drain ready model work before waiting for new input.
+                    }
                     LockSupport.park();
                 }
             }, "Model factory processor");
@@ -54,6 +56,7 @@ public class ModelBakerySubsystem {
             throw new RuntimeException(this.processingThreadException);
         }
         this.factory.processUploads(totalBudget);
+        if (this.factory.hasResourceWork()) LockSupport.unpark(this.processingThread);
     }
 
     public void drainBlendPalette() {
@@ -116,6 +119,11 @@ public class ModelBakerySubsystem {
 
     public void refreshSeasonalTints() {
         this.factory.requestSeasonalTintRefresh();
+        LockSupport.unpark(this.processingThread);
+    }
+
+    public void reloadResources() {
+        this.factory.reloadResourceAtlas();
         LockSupport.unpark(this.processingThread);
     }
 

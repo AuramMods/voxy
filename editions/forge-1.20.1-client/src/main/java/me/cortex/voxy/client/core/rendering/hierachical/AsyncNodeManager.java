@@ -7,6 +7,7 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntConsumer;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.function.LongConsumer;
@@ -16,7 +17,7 @@ import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.Shader;
 import me.cortex.voxy.client.core.gl.shader.ShaderType;
-import me.cortex.voxy.client.core.model.BiomeBlendPalette;
+import me.cortex.voxy.client.core.model.ModelFactory;
 import me.cortex.voxy.client.core.rendering.GeometryCache;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.core.rendering.building.BuiltSection;
@@ -84,9 +85,24 @@ public class AsyncNodeManager {
     private final IGeometryData geometryData;
     private final SectionUpdateRouter router;
     private final RenderGenerationService renderService;
-    private final BiomeBlendPalette biomeTints;
-    private final AtomicBoolean pendingTintChange = new AtomicBoolean();
-    private final Long2ObjectOpenHashMap<BuiltSection.TintDependencies> meshTints = new Long2ObjectOpenHashMap<>();
+    private final ModelFactory models;
+    private record MeshInputs(BuiltSection.ModelDependencies models, BuiltSection.TintDependencies tints) {}
+    private record RefreshCenter(int x, int y, int z) {
+        double distance(long key) {
+            long width = 32L << WorldEngine.getLevel(key);
+            double dx = WorldEngine.getX(key) * width + width / 2 - this.x;
+            double dy = WorldEngine.getY(key) * width + width / 2 - this.y;
+            double dz = WorldEngine.getZ(key) * width + width / 2 - this.z;
+            return dx * dx + dy * dy + dz * dz;
+        }
+    }
+    private final AtomicBoolean pendingInputChange = new AtomicBoolean();
+    private final Long2ObjectOpenHashMap<MeshInputs> meshInputs = new Long2ObjectOpenHashMap<>();
+    private final LongArrayList refreshBacklog = new LongArrayList();
+    private final AtomicReference<RefreshCenter> refreshPermit = new AtomicReference<>();
+    private RefreshCenter refreshOrder;
+    private volatile boolean refreshWaiting;
+    private static final int REFRESH_BUILD_LIMIT = 48;
 
     private final GeometryCache geometryCache = new GeometryCache(1L<<32);
 
@@ -129,7 +145,7 @@ public class AsyncNodeManager {
     }
 
     public AsyncNodeManager(int maxNodeCount, IGeometryData geometryData, RenderGenerationService renderService,
-                            SectionUpdateRouter router, BiomeBlendPalette biomeTints) {
+                            SectionUpdateRouter router, ModelFactory models) {
         //Note the current implmentation of ISectionWatcher is threadsafe
         //Note: geometry data is the data store/source, not the management, it is just a raw store of data
         // it MUST ONLY be accessed on the render thread
@@ -162,19 +178,20 @@ public class AsyncNodeManager {
 
         this.renderService = renderService;
         this.router = router;
-        this.biomeTints = biomeTints;
+        this.models = models;
+        this.router.setMeshUnwatchedCallback(this.meshInputs::remove);
         this.router.setCallbacks(pos->{//On initial render gen, try get from geometry cache
             var cachedGeometry = this.geometryCache.remove(pos);
-            if (cachedGeometry != null) {//Use the cached geometry
+            if (cachedGeometry != null && cachedGeometry.inputRevision() == this.router.meshRevision(pos)) {
                 this.submitGeometryResult(cachedGeometry);
             } else {//Else we need to request it
+                if (cachedGeometry != null) cachedGeometry.free();
                 renderService.enqueueTask(pos);
             }
         }, renderService::enqueueTask, this::submitChildChange);
         renderService.setResultConsumer(this::submitGeometryResult);
 
         this.manager = new NodeManager(maxNodeCount, this.geometryManager, this.router);
-        this.manager.setMeshRemovedCallback(this.meshTints::remove);
 
         //Dont do the move... is just to much effort
         this.manager.setClear(new NodeManager.ICleaner() {
@@ -238,9 +255,11 @@ public class AsyncNodeManager {
             .compile();
 
     private void run() {
-        if (this.workCounter.get() <= 0 && this.pendingRefinementView.get() == null) {
+        if (this.workCounter.get() <= 0 && this.pendingRefinementView.get() == null
+                && this.refreshPermit.get() == null && !this.pendingInputChange.get()) {
             LockSupport.park();
-            if (!this.running || (this.workCounter.get() <= 0 && this.pendingRefinementView.get() == null)) {
+            if (!this.running || (this.workCounter.get() <= 0 && this.pendingRefinementView.get() == null
+                    && this.refreshPermit.get() == null && !this.pendingInputChange.get())) {
                 return;
             }
             //This is a funny thing, wait a bit, this allows for better batching, but this thread is independent of everything else so waiting a bit should be mostly ok
@@ -317,14 +336,21 @@ public class AsyncNodeManager {
             this.geometryAllocationStalled = false;
         }
 
-        if (this.pendingTintChange.getAndSet(false)) {
-            workDone++;
-            var entries = this.meshTints.long2ObjectEntrySet().fastIterator();
+        if (this.pendingInputChange.getAndSet(false)) {
+            this.refreshBacklog.clear();
+            this.refreshOrder = null;
+            var entries = this.meshInputs.long2ObjectEntrySet().fastIterator();
             while (entries.hasNext()) {
                 var entry = entries.next();
-                if (this.hasStaleTints(entry.getValue())) this.router.triggerRemesh(entry.getLongKey());
+                var inputs = entry.getValue();
+                if (this.hasStaleModels(inputs.models) || this.hasStaleTints(inputs.tints)) {
+                    this.refreshBacklog.add(entry.getLongKey());
+                }
             }
+            this.refreshWaiting = !this.refreshBacklog.isEmpty();
         }
+        var refreshCenter = this.refreshPermit.getAndSet(null);
+        if (refreshCenter != null) this.enqueueRefreshes(refreshCenter);
 
         //Limit uploading as well as by geometry capacity being available
         // must have 50 mb of free geometry space to upload
@@ -336,7 +362,12 @@ public class AsyncNodeManager {
             var job = this.geometryUpdateQueue.peek();
             if (job == null)
                 break;
-            if (this.hasStaleTints(job.tints)) {
+            if (job.inputRevision() != this.router.meshRevision(job.position)) {
+                this.geometryUpdateQueue.poll().free();
+                workDone++;
+                continue;
+            }
+            if (this.hasStaleModels(job.modelInputs()) || this.hasStaleTints(job.tints)) {
                 this.geometryUpdateQueue.poll().free();
                 this.router.triggerRemesh(job.position);
                 workDone++;
@@ -358,8 +389,8 @@ public class AsyncNodeManager {
             job = this.geometryUpdateQueue.poll();
             try {
                 if (this.manager.processGeometryResult(job)) {
-                    if (job.tints == null) this.meshTints.remove(job.position);
-                    else this.meshTints.put(job.position, job.tints);
+                    if (job.tints == null && job.modelInputs() == null) this.meshInputs.remove(job.position);
+                    else this.meshInputs.put(job.position, new MeshInputs(job.modelInputs(), job.tints));
                     if (this.usesDirectTargets()) {
                         Publication publication = job.unavailable ? Publication.UNAVAILABLE
                                 : job.isEmpty() ? Publication.EMPTY : Publication.MESH;
@@ -849,12 +880,43 @@ public class AsyncNodeManager {
         this.addWork();
     }
 
-    public void tintsChanged() {
-        if (this.pendingTintChange.compareAndSet(false, true)) this.addWork();
+    public void meshInputsChanged() {
+        this.pendingInputChange.set(true);
+        LockSupport.unpark(this.thread);
+    }
+
+    public void allowMeshRefreshes(double x, double y, double z) {
+        if (!this.refreshWaiting) return;
+        this.refreshPermit.set(new RefreshCenter((int) x & -32, (int) y & -32, (int) z & -32));
+        LockSupport.unpark(this.thread);
+    }
+
+    private void enqueueRefreshes(RefreshCenter center) {
+        if (this.refreshBacklog.isEmpty()) return;
+        if (!center.equals(this.refreshOrder)) {
+            this.refreshBacklog.unstableSort((first, second) -> {
+                int detail = Integer.compare(WorldEngine.getLevel(second), WorldEngine.getLevel(first));
+                return detail != 0 ? detail : Double.compare(center.distance(second), center.distance(first));
+            });
+            this.refreshOrder = center;
+        }
+        int allowance = REFRESH_BUILD_LIMIT - this.renderService.getTaskCount() - this.geometryUpdateQueue.size();
+        while (allowance > 0 && !this.refreshBacklog.isEmpty()) {
+            long key = this.refreshBacklog.removeLong(this.refreshBacklog.size() - 1);
+            var inputs = this.meshInputs.get(key);
+            if (inputs == null || (!this.hasStaleModels(inputs.models) && !this.hasStaleTints(inputs.tints))) continue;
+            this.router.triggerRemesh(key);
+            allowance--;
+        }
+        this.refreshWaiting = !this.refreshBacklog.isEmpty();
+    }
+
+    private boolean hasStaleModels(BuiltSection.ModelDependencies inputs) {
+        return inputs != null && this.models.hasNewerModel(inputs.revision(), inputs.blockIds());
     }
 
     private boolean hasStaleTints(BuiltSection.TintDependencies tints) {
-        return tints != null && this.biomeTints.hasNewerTint(tints.revision(), tints.modelIds());
+        return tints != null && this.models.blendPalette().hasNewerTint(tints.revision(), tints.modelIds());
     }
 
     public void submitRemoveBatch(MemoryBuffer batch) {//Only called from render thread

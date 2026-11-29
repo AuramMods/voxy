@@ -246,7 +246,21 @@ public class RenderDataFactory {
     private static final boolean TRACK_SEASONAL_TINTS = VoxyCommon.getPlatformUtil().isModLoaded("sereneseasons");
     private final int[][] blendPrefix = new int[TRACK_SEASONAL_TINTS ? 7 : 5][47 * 47];
     private final IntOpenHashSet blendedTintModels = new IntOpenHashSet();
+    private final IntOpenHashSet modelInputs = new IntOpenHashSet();
+    private int lastModelInput;
     private int tintRevision;
+
+    private int trackModelInput(int blockId) {
+        if (blockId != this.lastModelInput) {
+            this.modelInputs.add(blockId);
+            this.lastModelInput = blockId;
+        }
+        return blockId;
+    }
+
+    private int getInputModelId(int blockId) {
+        return this.modelMan.getModelId(this.trackModelInput(blockId));
+    }
 
     private static int haloIndex(int x, int y, int z) {
         return (x + HALO_RADIUS) + (z + HALO_RADIUS) * HALO_STRIDE + y * HALO_LAYER;
@@ -424,7 +438,7 @@ public class RenderDataFactory {
                             ? UNKNOWN_AIR : (block & (0xFFL << 56)) >>> 1;
                     sectionData[i * 2 + 1] = 0;
                 } else {
-                    int modelId = rawModelIds[Mapper.getBlockId(block)];
+                    int modelId = rawModelIds[this.trackModelInput(Mapper.getBlockId(block))];
                     if (modelId == -1) {//Failed, so just return error
                         return Mapper.getBlockId(block) | (1 << 31);
                     }
@@ -530,7 +544,7 @@ public class RenderDataFactory {
 
     private int rawFluidModelId(long raw) {
         if (Mapper.isAir(raw)) return 0;
-        int modelId = this.modelMan.getModelId(Mapper.getBlockId(raw));
+        int modelId = this.getInputModelId(Mapper.getBlockId(raw));
         long metadata = this.modelMan.getModelMetadataFromClientId(modelId);
         return ModelQueries.containsFluid(metadata)
                 ? this.modelMan.getFluidClientStateId(modelId)
@@ -544,7 +558,7 @@ public class RenderDataFactory {
 
     private long rawModelMetadata(long raw) {
         if (Mapper.isAir(raw)) return 0;
-        int modelId = this.modelMan.getModelId(Mapper.getBlockId(raw));
+        int modelId = this.getInputModelId(Mapper.getBlockId(raw));
         return this.modelMan.getModelMetadataFromClientId(modelId);
     }
 
@@ -801,7 +815,7 @@ public class RenderDataFactory {
                         if (nib != 0) {//Not air
                             //FIXME need to use selfMeta to check for if it can be culled against this block
 
-                            int cid = this.modelMan.getModelId(nib);
+                            int cid = this.getInputModelId(nib);
                             long meta = this.modelMan.getModelMetadataFromClientId(cid);
                             if (ModelQueries.isFullyOpaque(meta)) {//Dont mesh this face
                                 this.blockMesher.skip(1);
@@ -983,7 +997,7 @@ public class RenderDataFactory {
 
                         //Check and test if can cull W.R.T neighbor
                         if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                            int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                            int modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
                             long meta = this.modelMan.getModelMetadataFromClientId(modelId);
                             if (ModelQueries.containsFluid(meta)) {
                                 modelId = this.modelMan.getFluidClientStateId(modelId);
@@ -1117,7 +1131,7 @@ public class RenderDataFactory {
                         boolean fail = false;
                         //Check and test if can cull W.R.T neighbor
                         if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                            int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                            int modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
 
                             if (ModelQueries.cullsSame(Am) && modelId == ((A>>26)&0xFFFF)) {//TODO: FIXME, this technically isnt correct as need to check self occulsion, thinks?
                                 //TODO: check self occlsuion in the if statment
@@ -1368,7 +1382,7 @@ public class RenderDataFactory {
                     long neighborId = this.neighboringFaces[i];
                     boolean oki = true;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                        long meta = this.modelMan.getModelMetadataFromClientId(this.modelMan.getModelId(Mapper.getBlockId(neighborId)));
+                        long meta = this.modelMan.getModelMetadataFromClientId(this.getInputModelId(Mapper.getBlockId(neighborId)));
                         if (ModelQueries.isFullyOpaque(meta)) {
                             oki = false;
                         } else if (CHECK_NEIGHBOR_FACE_OCCLUSION && ModelQueries.faceOccludes(meta, (2 << 1) | (1 - 0))) {
@@ -1394,7 +1408,7 @@ public class RenderDataFactory {
                     long neighborId = this.neighboringFaces[i+32*32];
                     boolean oki = true;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                        long meta = this.modelMan.getModelMetadataFromClientId(this.modelMan.getModelId(Mapper.getBlockId(neighborId)));
+                        long meta = this.modelMan.getModelMetadataFromClientId(this.getInputModelId(Mapper.getBlockId(neighborId)));
                         if (ModelQueries.isFullyOpaque(meta)) {
                             oki = false;
                         } else if (CHECK_NEIGHBOR_FACE_OCCLUSION && ModelQueries.faceOccludes(meta, (2 << 1) | (1 - 1))) {
@@ -1610,7 +1624,7 @@ public class RenderDataFactory {
 
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
 
-                        int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                        int modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
                         long meta = this.modelMan.getModelMetadataFromClientId(modelId);
                         if (ModelQueries.isFullyOpaque(meta)) {
                             oki = false;
@@ -1674,7 +1688,7 @@ public class RenderDataFactory {
                     }
 
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                        int modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                        int modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
                         long meta = this.modelMan.getModelMetadataFromClientId(modelId);
                         if (ModelQueries.isFullyOpaque(meta)) {
                             oki = false;
@@ -2151,7 +2165,7 @@ public class RenderDataFactory {
                     int modelId = 0;
                     long nM = 0;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                        modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                        modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
                         nM = this.modelMan.getModelMetadataFromClientId(modelId);
                     }
 
@@ -2172,7 +2186,7 @@ public class RenderDataFactory {
                     int modelId = 0;
                     long nM = 0;
                     if (Mapper.getBlockId(neighborId) != 0) {//Not air
-                        modelId = this.modelMan.getModelId(Mapper.getBlockId(neighborId));
+                        modelId = this.getInputModelId(Mapper.getBlockId(neighborId));
                         nM = this.modelMan.getModelMetadataFromClientId(modelId);
                     }
 
@@ -2285,6 +2299,9 @@ public class RenderDataFactory {
     }
 
     private BuiltSection generateMeshWithView(WorldSection section) {
+        int modelRevision = this.modelMan.modelRevision();
+        this.modelInputs.clear();
+        this.lastModelInput = 0;
         //TODO: FIXME: because of the exceptions that are thrown when aquiring modelId
         // this can result in the state of all block meshes and well _everything_ from being incorrect
         //THE EXCEPTION THAT THIS THROWS CAUSES MAJOR ISSUES
@@ -2378,8 +2395,10 @@ public class RenderDataFactory {
                     + ": dropped " + this.droppedQuads + " quads");
         }
 
+        var dependencies = this.modelInputs.isEmpty() ? null
+                : new BuiltSection.ModelDependencies(modelRevision, this.modelInputs.toIntArray());
         if (this.quadCount == 0) {
-            return BuiltSection.emptyWithChildren(section.key, section.getNonEmptyChildren());
+            return BuiltSection.emptyWithChildren(section.key, section.getNonEmptyChildren()).withModelInputs(dependencies);
         }
 
         if (this.quadCount >= 1<<16) {
@@ -2422,7 +2441,8 @@ public class RenderDataFactory {
 
         var tints = this.blendedTintModels.isEmpty() ? null
                 : new BuiltSection.TintDependencies(this.tintRevision, this.blendedTintModels.toIntArray());
-        return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy, tints);
+        return new BuiltSection(section.key, section.getNonEmptyChildren(), aabb, buff, offsets, occupancy, tints)
+                .withModelInputs(dependencies);
     }
 
     /** 释放四边形缓冲，实例生命周期结束时调用。 */

@@ -3,6 +3,7 @@ package me.cortex.voxy.client.core.model;
 import me.cortex.voxy.client.config.VoxyConfig;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
+import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Object2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
@@ -50,6 +51,7 @@ import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
 
 import static me.cortex.voxy.client.core.model.ModelStore.MODEL_SIZE;
@@ -62,11 +64,24 @@ public class ModelFactory {
     public static final int LAYERS = Integer.numberOfTrailingZeros(MODEL_TEXTURE_SIZE);
     public static final int MODEL_MIP_LEVELS = LAYERS + 1;
 
-    // 模型去重键的字段顺序与 GPU 元数据写入顺序保持一致。
-    private record ModelEntry(ColourDepthTextureData down, ColourDepthTextureData up, ColourDepthTextureData north, ColourDepthTextureData south, ColourDepthTextureData west, ColourDepthTextureData east, int fluidBlockStateId, int tintingColour, boolean leafModel, boolean trackModel, boolean cullBackfaces) {
-        public ModelEntry(ColourDepthTextureData[] textures, int fluidBlockStateId, int tintingColour, boolean leafModel, boolean trackModel, boolean cullBackfaces) {
+    private record ModelEntry(ColourDepthTextureData down, ColourDepthTextureData up,
+                              ColourDepthTextureData north, ColourDepthTextureData south,
+                              ColourDepthTextureData west, ColourDepthTextureData east,
+                              Block block, @Nullable BlockState biomeTintState, RenderType layer,
+                              int fluidBlockStateId, int tintingColour, int flags) {
+        ModelEntry(ColourDepthTextureData[] textures, Block block, BlockState biomeTintState,
+                   RenderType layer, int fluidBlockStateId, int tintingColour, int flags) {
             this(textures[0], textures[1], textures[2], textures[3], textures[4], textures[5],
-                    fluidBlockStateId, tintingColour, leafModel, trackModel, cullBackfaces);
+                    block, biomeTintState, layer, fluidBlockStateId, tintingColour, flags);
+        }
+
+        boolean sameMeshInputs(ModelEntry other) {
+            return this.block == other.block && this.biomeTintState == other.biomeTintState
+                    && this.layer == other.layer && this.fluidBlockStateId == other.fluidBlockStateId
+                    && this.tintingColour == other.tintingColour && this.flags == other.flags
+                    && this.down.sameCoverageAndDepth(other.down) && this.up.sameCoverageAndDepth(other.up)
+                    && this.north.sameCoverageAndDepth(other.north) && this.south.sameCoverageAndDepth(other.south)
+                    && this.west.sameCoverageAndDepth(other.west) && this.east.sameCoverageAndDepth(other.east);
         }
     }
 
@@ -110,6 +125,24 @@ public class ModelFactory {
     //Provides a map from id -> model id as multiple ids might have the same internal model id
     private final int[] idMappings;
     private final Object2IntOpenHashMap<ModelEntry> modelTexture2id = new Object2IntOpenHashMap<>();
+    private final List<ModelEntry> modelEntries = new ArrayList<>();
+    private final int[] modelReferences = new int[1 << 16];
+    private final int[] pendingModelReferences = new int[1 << 16];
+    private final BitSet sharedModelSlots = new BitSet(1 << 16);
+    private final List<BlockBake> bakedStates = new ArrayList<>();
+    private final int[] lastModelChange = new int[1 << 20];
+    private volatile int modelRevision;
+    private Runnable onModelBindingsChanged;
+
+    private static final int MAX_RESOURCE_RESULTS = 24;
+    private final AtomicInteger pendingResourceResults = new AtomicInteger();
+    private final AtomicInteger requestedResourceGeneration = new AtomicInteger();
+    private final ConcurrentLinkedDeque<BlockBake> retryResourceBakes = new ConcurrentLinkedDeque<>();
+    private final Int2IntOpenHashMap pendingResourceBindings = new Int2IntOpenHashMap();
+    private int resourceGeneration;
+    private int resourceCursor;
+    private int exhaustedResourceGeneration;
+    private volatile boolean resourcePending;
 
     //Contains the set of all block ids that are currently inflight/being baked
     // this is required due to "async" nature of gpu feedback
@@ -182,6 +215,33 @@ public class ModelFactory {
     private record BlockBake(int blockId, BlockState state, int containedFluidBlockId) {
     }
 
+    void reloadResourceAtlas() {
+        this.bakery2.setupTexture();
+        this.requestedResourceGeneration.incrementAndGet();
+        this.resourcePending = true;
+        this.requestSeasonalTintRefresh();
+    }
+
+    boolean hasResourceWork() {
+        return this.resourcePending;
+    }
+
+    public void setModelRefreshListener(Runnable listener) {
+        this.onModelBindingsChanged = listener;
+    }
+
+    public int modelRevision() {
+        return this.modelRevision;
+    }
+
+    public boolean hasNewerModel(int revision, int[] ids) {
+        if (revision == this.modelRevision) return false;
+        for (int id : ids) {
+            if (this.lastModelChange[id] > revision) return true;
+        }
+        return false;
+    }
+
     // ---- 模型登记与异步上传 -------------------------------------------
 
     public boolean addEntry(int blockId) {
@@ -209,7 +269,7 @@ public class ModelFactory {
         // else add it to the flight as it is going to be baked
         this.blockStatesInFlightLock.lock();
         try {
-            if (!this.blockStatesInFlight.add(blockId)) {
+            if (this.idMappings[blockId] != -1 || !this.blockStatesInFlight.add(blockId)) {
                 //Block baking is already in-flight
                 return false;
             }
@@ -219,10 +279,6 @@ public class ModelFactory {
             //We must do this in here as otherwise there is a race condition, the order in which blocks are added to the
             // blockStatesInFlight must be the the oder they are added to the bake queue
 
-            //We need to get it twice cause of threading
-            if (this.idMappings[blockId] != -1) {
-                return false;
-            }
             this.bakeQueue.add(new BlockBake(blockId, blockState, containedFluidBlockId));
             return true;
 
@@ -243,6 +299,12 @@ public class ModelFactory {
     private boolean processModelResult() {
         var bake = this.bakeQueue.poll();
         if (bake == null) return false;
+        this.bakeModel(bake, 0);
+        this.bakedStates.add(bake);
+        return !this.bakeQueue.isEmpty();
+    }
+
+    private void bakeModel(BlockBake bake, int generation) {
         ColourDepthTextureData[] textureData = new ColourDepthTextureData[6];
 
         int flags = this.bakery2.renderToOutput(bake.state, this.bakeScratchBuffer);
@@ -313,12 +375,12 @@ public class ModelFactory {
 
 
         boolean centeredGroundCross = (flags & SoftwareModelTextureBakery.FLAG_CENTERED_GROUND_CROSS) != 0;
-        var bakeResult = this.processTextureBakeResult(bake, textureData,
-                isShaded, hasDarkenedTextures, layer, centeredGroundCross);
-        if (bakeResult!=null) {
-            this.uploadResults.add(bakeResult);
+        synchronized (this.modelTexture2id) {
+            if (generation != 0 && generation != this.requestedResourceGeneration.get()) return;
+            var bakeResult = this.processTextureBakeResult(bake, generation, textureData,
+                    isShaded, hasDarkenedTextures, layer, centeredGroundCross);
+            if (bakeResult != null) this.uploadResults.add(bakeResult);
         }
-        return !this.bakeQueue.isEmpty();
     }
 
     private final ConcurrentLinkedDeque<Mapper.BiomeEntry> biomeQueue = new ConcurrentLinkedDeque<>();
@@ -352,8 +414,71 @@ public class ModelFactory {
 
         if (this.seasonalTintRefresh.getAndSet(false)) this.refreshBiomeTints();
         while (this.processModelResult());
+        if (this.processResourceBake()) return true;
         return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty()
                 || this.seasonalTintRefresh.get();
+    }
+
+    private boolean processResourceBake() {
+        int requested = this.requestedResourceGeneration.get();
+        if (requested == 0 || this.pendingResourceResults.get() >= MAX_RESOURCE_RESULTS) return false;
+        if (requested != this.resourceGeneration) {
+            this.resourceGeneration = requested;
+            this.resourceCursor = 0;
+            this.pendingResourceBindings.clear();
+            this.retryResourceBakes.clear();
+        }
+        var retry = this.retryResourceBakes.poll();
+        if (retry == null && this.resourceCursor >= this.bakedStates.size()) {
+            this.resourcePending = false;
+            return false;
+        }
+        this.bakeModel(retry != null ? retry : this.bakedStates.get(this.resourceCursor++), requested);
+        return true;
+    }
+
+    private void finishInitialBake(BlockBake bake, int modelId) {
+        if (++this.modelReferences[modelId] > 1) this.sharedModelSlots.set(modelId);
+        this.idMappings[bake.blockId] = modelId;
+        this.blockStatesInFlightLock.lock();
+        try {
+            if (!this.blockStatesInFlight.remove(bake.blockId)) {
+                throw new IllegalStateException("Model bake was not in flight for " + bake.state);
+            }
+        } finally {
+            this.blockStatesInFlightLock.unlock();
+        }
+    }
+
+    private ResourceBinding reserveResourceBinding(int blockId, int modelId, int generation) {
+        this.pendingResourceBindings.put(blockId, modelId);
+        this.pendingModelReferences[modelId]++;
+        this.pendingResourceResults.incrementAndGet();
+        return new ResourceBinding(blockId, modelId, generation);
+    }
+
+    private void publishResourceBindings(List<ResourceBinding> bindings) {
+        int changed = 0;
+        int revision = this.modelRevision + 1;
+        synchronized (this.modelTexture2id) {
+            for (var binding : bindings) {
+                this.pendingModelReferences[binding.modelId]--;
+                this.pendingResourceResults.decrementAndGet();
+                if (binding.generation != this.requestedResourceGeneration.get()) continue;
+                int previous = this.idMappings[binding.blockId];
+                if (previous == binding.modelId) continue;
+                this.modelReferences[previous]--;
+                if (++this.modelReferences[binding.modelId] > 1) this.sharedModelSlots.set(binding.modelId);
+                this.idMappings[binding.blockId] = binding.modelId;
+                this.lastModelChange[binding.blockId] = revision;
+                changed++;
+            }
+            if (changed != 0) this.modelRevision = revision;
+        }
+        if (changed != 0) {
+            me.cortex.voxy.client.LodWorkTrace.section("resourceModelBindings", 0, changed, revision);
+            if (this.onModelBindingsChanged != null) this.onModelBindingsChanged.run();
+        }
     }
 
     private void refreshBiomeTints() {
@@ -399,6 +524,7 @@ public class ModelFactory {
         if (upload==null) return;
         long started = System.nanoTime();
         long budget = Math.max(0L, totalBudgetNanos);
+        List<ResourceBinding> bindings = null;
 
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -415,6 +541,12 @@ public class ModelFactory {
                     }
                     upload.upload(this.storage);
                     if (upload instanceof ModelBakeResultUpload) this.atlasRevision++;
+                    var binding = upload instanceof ModelBakeResultUpload model ? model.binding
+                            : upload instanceof ResourceBinding result ? result : null;
+                    if (binding != null) {
+                        if (bindings == null) bindings = new ArrayList<>();
+                        bindings.add(binding);
+                    }
                     if (upload instanceof TintUpload && this.onTintRowsUploaded != null) {
                         this.onTintRowsUploaded.run();
                     }
@@ -426,12 +558,77 @@ public class ModelFactory {
                     && (upload = this.uploadResults.poll()) != null);
         } finally {
             UploadStream.INSTANCE.commit();
+            if (bindings != null) this.publishResourceBindings(bindings);
         }
     }
 
     private interface ResultUploader {
         void upload(ModelStore store);
         void free();
+    }
+
+    private record ResourceBinding(int blockId, int modelId, int generation) implements ResultUploader {
+        @Override public void upload(ModelStore store) {}
+        @Override public void free() {}
+    }
+
+    private final class TextureUpdate implements ResultUploader {
+        private final MemoryBuffer pixels = new MemoryBuffer((6L * computeSizeWithMips(MODEL_TEXTURE_SIZE)) * 4);
+        private final BlockBake bake;
+        private final int generation;
+        private final int slot;
+        private final ModelEntry previous;
+        private final ModelEntry next;
+
+        TextureUpdate(BlockBake bake, int generation, int slot, ModelEntry previous, ModelEntry next) {
+            this.bake = bake;
+            this.generation = generation;
+            this.slot = slot;
+            this.previous = previous;
+            this.next = next;
+        }
+
+        @Override
+        public void upload(ModelStore store) {
+            try {
+                synchronized (ModelFactory.this.modelTexture2id) {
+                    if (this.generation != ModelFactory.this.requestedResourceGeneration.get()) return;
+                    if (ModelFactory.this.modelReferences[this.slot] != 1 || ModelFactory.this.sharedModelSlots.get(this.slot)
+                            || ModelFactory.this.pendingModelReferences[this.slot] != 0
+                            || ModelFactory.this.modelEntries.get(this.slot) != this.previous
+                            || ModelFactory.this.idMappings[this.bake.blockId] != this.slot
+                            || ModelFactory.this.modelTexture2id.containsKey(this.next)) {
+                        ModelFactory.this.retryResourceBakes.add(this.bake);
+                        ModelFactory.this.resourcePending = true;
+                        return;
+                    }
+                    uploadTexture(store.textures, this.slot, this.pixels);
+                    ModelFactory.this.modelTexture2id.removeInt(this.previous);
+                    ModelFactory.this.modelTexture2id.put(this.next, this.slot);
+                    ModelFactory.this.modelEntries.set(this.slot, this.next);
+                    ModelFactory.this.atlasRevision++;
+                    me.cortex.voxy.client.LodWorkTrace.section("resourceTextureUpdated", 0, 1, this.slot);
+                }
+            } finally {
+                ModelFactory.this.pendingResourceResults.decrementAndGet();
+            }
+        }
+
+        @Override
+        public void free() {
+            this.pixels.free();
+        }
+    }
+
+    private static void uploadTexture(GlTexture atlas, int modelId, MemoryBuffer texture) {
+        int x = (modelId & 0xFF) * MODEL_TEXTURE_SIZE * 3;
+        int y = ((modelId >> 8) & 0xFF) * MODEL_TEXTURE_SIZE * 2;
+        long address = texture.address;
+        for (int lvl = 0; lvl < MODEL_MIP_LEVELS; lvl++) {
+            nglTextureSubImage2D(atlas.id, lvl, x >> lvl, y >> lvl, (MODEL_TEXTURE_SIZE * 3) >> lvl,
+                    (MODEL_TEXTURE_SIZE * 2) >> lvl, GL_RGBA, GL_UNSIGNED_BYTE, address);
+            address += (MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE * 3 * 2 * 4) >> (lvl << 1);
+        }
     }
 
     private record TintUpload(BiomeBlendPalette.Snapshot colours, int[] changedModels) implements ResultUploader {
@@ -458,6 +655,7 @@ public class ModelFactory {
 
         public int modelId = -1;
         private BlockState state;
+        private ResourceBinding binding;
 
         public int biomeUploadIndex = -1;
         public @Nullable MemoryBuffer biomeUpload;
@@ -478,14 +676,7 @@ public class ModelFactory {
                 this.biomeUpload = null;
             }
 
-            int X = (this.modelId&0xFF) * MODEL_TEXTURE_SIZE*3;
-            int Y = ((this.modelId>>8)&0xFF) * MODEL_TEXTURE_SIZE*2;
-
-            long cAddr = this.texture.address;
-            for (int lvl = 0; lvl < MODEL_MIP_LEVELS; lvl++) {
-                nglTextureSubImage2D(atlas.id, lvl, X >> lvl, Y >> lvl, (MODEL_TEXTURE_SIZE*3) >> lvl, (MODEL_TEXTURE_SIZE*2) >> lvl, GL_RGBA, GL_UNSIGNED_BYTE, cAddr);
-                cAddr += (MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*3*2*4)>>(lvl<<1);
-            }
+            uploadTexture(atlas, this.modelId, this.texture);
 
             this.modelId = -1;
         }
@@ -501,23 +692,13 @@ public class ModelFactory {
 
     // ---- 纹理元数据与染色 ---------------------------------------------
 
-    private ModelBakeResultUpload processTextureBakeResult(BlockBake bake,
+    private ResultUploader processTextureBakeResult(BlockBake bake, int generation,
                                                             ColourDepthTextureData[] textureData,
                                                             boolean isShaded, boolean darkenedTinting,
                                                             RenderType layer, boolean centeredGroundCross) {
         int blockId = bake.blockId;
         BlockState blockState = bake.state;
-        if (this.idMappings[blockId] != -1) {
-            //This should be impossible to reach as it means that multiple bakes for the same blockId happened and where inflight at the same time!
-            throw new IllegalStateException("Block id already added: " + blockId + " for state: " + blockState);
-        }
-
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.contains(blockId)) {
-            this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
-        }
-        this.blockStatesInFlightLock.unlock();
+        int previousModelId = this.idMappings[blockId];
 
         //TODO: add thing for `blockState.hasEmissiveLighting()` and `blockState.getLuminance()`
 
@@ -537,7 +718,9 @@ public class ModelFactory {
         int clientFluidStateId = -1;
 
         if (bake.containedFluidBlockId != -1) {
-            clientFluidStateId = this.idMappings[bake.containedFluidBlockId];
+            int current = this.idMappings[bake.containedFluidBlockId];
+            clientFluidStateId = generation == 0 ? current
+                    : this.pendingResourceBindings.getOrDefault(bake.containedFluidBlockId, current);
             if (clientFluidStateId == -1) {
                 throw new IllegalStateException("Block has a fluid state but fluid state is not already baked!!!");
             }
@@ -564,31 +747,50 @@ public class ModelFactory {
             }
         }
 
-        ModelEntry entry;
-        {//Deduplicate same entries
-            entry = new ModelEntry(textureData, clientFluidStateId, constantTint, leafModel, trackModel, cullBackfaces);
-            int possibleDuplicate = this.modelTexture2id.getInt(entry);
-            if (possibleDuplicate != -1) {//Duplicate found
-                this.idMappings[blockId] = possibleDuplicate;
-                modelId = possibleDuplicate;
-                if (vanillaFluidKind != 0) {
-                    this.vanillaFluidKinds[modelId] = vanillaFluidKind;
-                }
-                //Remove from flight
-                this.blockStatesInFlightLock.lock();
-                if (!this.blockStatesInFlight.remove(blockId)) {
-                    this.blockStatesInFlightLock.unlock();
-                    throw new IllegalStateException();
-                }
-                this.blockStatesInFlightLock.unlock();
-                return null;
-            } else {//Not a duplicate so create a new entry
-                modelId = this.modelTexture2id.size();
-                //NOTE: we set the mapping at the very end so that race conditions with this and getMetadata dont occur
-                //this.idMappings[blockId] = modelId;
-                this.modelTexture2id.put(entry, modelId);
+        if (clientFluidStateId != -1) {
+            isBiomeColourDependent |= ModelQueries.isBiomeColoured(this.getModelMetadataFromClientId(clientFluidStateId));
+        }
+        int flags = (isShaded ? 1 : 0) | (darkenedTinting ? 2 : 0) | (centeredGroundCross ? 4 : 0)
+                | (balancedLeaf ? 8 : 0) | (trackModel ? 16 : 0) | (cullBackfaces ? 32 : 0)
+                | (colourProvider != null ? 64 : 0) | (Byte.toUnsignedInt(vanillaFluidKind) << 7)
+                | (isFluid ? Math.round(blockState.getFluidState().getOwnHeight() * 9.0f) << 9 : 0);
+        var entry = new ModelEntry(textureData, blockState.getBlock(), isBiomeColourDependent ? blockState : null,
+                layer, clientFluidStateId, constantTint, flags);
+        int duplicate = this.modelTexture2id.getInt(entry);
+        if (duplicate != -1) {
+            if (generation == 0) {
+                this.finishInitialBake(bake, duplicate);
+            } else if (duplicate != previousModelId) {
+                return this.reserveResourceBinding(blockId, duplicate, generation);
+            }
+            return null;
+        }
+        if (generation != 0 && this.modelReferences[previousModelId] == 1 && !this.sharedModelSlots.get(previousModelId)
+                && this.pendingModelReferences[previousModelId] == 0) {
+            var previous = this.modelEntries.get(previousModelId);
+            if (previous.sameMeshInputs(entry)) {
+                var update = new TextureUpdate(bake, generation, previousModelId, previous, entry);
+                MipGen.putTextures(darkenedTinting, textureData, update.pixels);
+                this.pendingResourceResults.incrementAndGet();
+                return update;
             }
         }
+
+        // Incompatible models occupy a separate slot. Cached and published
+        // meshes retain the exact model they were built against.
+        modelId = this.modelEntries.size();
+        if (modelId >= this.modelReferences.length) {
+            if (generation != 0) {
+                if (this.exhaustedResourceGeneration != generation) {
+                    this.exhaustedResourceGeneration = generation;
+                    Logger.warn("Voxy's model atlas is full. Some resource changes will take effect after rejoining");
+                }
+                return null;
+            }
+            throw new IllegalStateException("Voxy model atlas is full");
+        }
+        this.modelEntries.add(entry);
+        this.modelTexture2id.put(entry, modelId);
 
         if (isFluid) {
             this.fluidStateLUT[modelId] = modelId;
@@ -610,13 +812,6 @@ public class ModelFactory {
 
         //TODO: implement;
         // TODO: if it has a constant colour instead... idk why (apparently for things like spruce leaves)?? but premultiply the texture data by the constant colour
-
-        if (clientFluidStateId != -1) {
-
-            //Or it with the fluid state biome dependency
-            isBiomeColourDependent |= ModelQueries.isBiomeColoured(this.getModelMetadataFromClientId(clientFluidStateId));
-        }
-
 
 
         //TODO: special case stuff like vines and glow lichen, where it can be represented by a single double sided quad
@@ -848,14 +1043,8 @@ public class ModelFactory {
         //glGenerateTextureMipmap(this.textures.id);
 
         //Set the mapping at the very end
-        this.idMappings[blockId] = modelId;
-
-        this.blockStatesInFlightLock.lock();
-        if (!this.blockStatesInFlight.remove(blockId)) {
-            this.blockStatesInFlightLock.unlock();
-            throw new IllegalStateException("processing a texture bake result but the block state was not in flight!!");
-        }
-        this.blockStatesInFlightLock.unlock();
+        if (generation == 0) this.finishInitialBake(bake, modelId);
+        else uploadResult.binding = this.reserveResourceBinding(blockId, modelId, generation);
 
         return uploadResult;
     }

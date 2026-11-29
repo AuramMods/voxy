@@ -219,13 +219,19 @@ public class RenderGenerationService {
             this.scheduler.jobStarted(task != null);
         }
         if (task == null) return;
+        long revision = this.watcher.meshRevision(task.position);
+        if (revision == 0) {
+            if (this.directTargets) this.finishDirectTask(task);
+            this.releaseHeldSection(task);
+            return;
+        }
         LodWorkTrace.section("meshStart", task.position, 0, -1);
 
         WorldSection section = task.section == null ? this.acquireSection(task.position) : task.section;
         if (section == null) {
             LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
             if ((!this.directTargets || this.finishDirectTask(task)) && this.resultConsumer != null) {
-                this.resultConsumer.accept(BuiltSection.unavailable(task.position));
+                this.resultConsumer.accept(BuiltSection.unavailable(task.position).withInputRevision(revision));
             }
             return;
         }
@@ -253,7 +259,7 @@ public class RenderGenerationService {
                 mesh.free();
             } else if (this.resultConsumer != null) {
                 boolean hasGeometry = !mesh.isEmpty();
-                this.resultConsumer.accept(mesh);
+                this.resultConsumer.accept(mesh.withInputRevision(revision));
                 if (hasGeometry) COMPLETED_MESHES.increment();
             } else {
                 mesh.free();
