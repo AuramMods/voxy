@@ -37,7 +37,9 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
 
     @Inject(method = "allChanged()V", at = @At("RETURN"))
     private void voxy$ensureRenderer(CallbackInfo ci) {
-        if (this.level != null && this.renderer == null) {
+        if (this.renderer != null) {
+            this.renderer.refreshVanillaCoverage();
+        } else if (this.level != null) {
             this.voxy$createRenderer();
         }
     }

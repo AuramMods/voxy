@@ -34,6 +34,15 @@ public final class NearTerrainCoverage {
         this.submittedTranslucent.clear();
     }
 
+    /** Chunk renderer replacement invalidates the old draw list immediately. */
+    public void invalidateDraws() {
+        this.beginSolidPass();
+        this.nextVisibilityRefresh = Long.MAX_VALUE;
+        this.dirty |= !this.transitions.isEmpty() || !this.translucentSections.isEmpty();
+        this.transitions.clear();
+        this.translucentSections.clear();
+    }
+
     public void submit(int x, int y, int z) {
         this.submitted.add(sectionKey(x, y, z));
     }

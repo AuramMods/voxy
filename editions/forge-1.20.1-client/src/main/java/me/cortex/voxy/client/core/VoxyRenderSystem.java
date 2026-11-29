@@ -46,15 +46,20 @@ import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.world.WorldEngine;
+import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
 import net.minecraft.network.chat.Component;
+import net.minecraft.world.level.chunk.LevelChunk;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
 import org.lwjgl.opengl.GL11;
 
+import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 import static org.lwjgl.opengl.GL11.GL_VIEWPORT;
 import static org.lwjgl.opengl.GL11.glEnable;
@@ -89,6 +94,7 @@ public class VoxyRenderSystem {
     private final RenderDistanceTracker renderDistanceTracker;
     private final DirectLodTerrain directTerrain;
     public final NearTerrainCoverage nearTerrainCoverage;
+    private final Set<LevelChunk> ingestedNearChunks = Collections.newSetFromMap(new WeakHashMap<>());
     private NearTerrainCoverage shadowTerrainCoverage;
     private GlFramebuffer shadowFramebuffer;
     private int shadowDepthTexture;
@@ -105,6 +111,19 @@ public class VoxyRenderSystem {
     public NearTerrainCoverage getTerrainTransitionCoverage() {
         return this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainTransition()
                 ? this.nearTerrainCoverage : null;
+    }
+
+    public void refreshVanillaCoverage() {
+        this.nearTerrainCoverage.invalidateDraws();
+        if (this.shadowTerrainCoverage != null) this.shadowTerrainCoverage.invalidateDraws();
+        LodWorkTrace.section("vanillaRendererRefreshed", 0, 0, 0);
+    }
+
+    public void ingestNewNearChunk(LevelChunk chunk) {
+        // Embeddium replays onChunkAdded for the same loaded objects after a refresh.
+        if (!this.ingestedNearChunks.contains(chunk) && VoxelIngestService.tryAutoIngestChunk(chunk)) {
+            this.ingestedNearChunks.add(chunk);
+        }
     }
 
     // Fog parameters captured before modification by MixinFogRenderer, for Voxy's own fog pass

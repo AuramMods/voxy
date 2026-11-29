@@ -79,7 +79,9 @@ public class MixinRenderSectionManager {
             if (cccm != null) {
                 var chunk = cccm.getChunk(x, z, ChunkStatus.FULL, false);
                 if (chunk != null) {
-                    VoxelIngestService.tryAutoIngestChunk(chunk);
+                    var system = ((IGetVoxyRenderSystem) this.level.levelRenderer).voxy$getRenderSystem();
+                    if (system != null) system.ingestNewNearChunk(chunk);
+                    else VoxelIngestService.tryAutoIngestChunk(chunk);
                 }
             }
         }
