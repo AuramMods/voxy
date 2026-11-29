@@ -42,8 +42,9 @@ public final class LodWorkTrace {
         emit("gpuUpload", renderer, key, bytes, quadOffset, now);
     }
 
-    public static void drawFrame(int generation, long submitted, int count, int rows, long address) {
-        emit("drawFrame", generation, 0, count, rows, submitted);
+    public static void drawFrame(int generation, long submitted, int inputCount, int count, int rows, long address) {
+        // Frame rows use the section field for the number of tiles from traversal.
+        emit("drawFrame", generation, Integer.toUnsignedLong(inputCount), count, rows, submitted);
         if (generation != renderer) return;
         for (int i = 0; i < rows; i++, address += 12) {
             long key = ((long) MemoryUtil.memGetInt(address) << 32)

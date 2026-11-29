@@ -11,6 +11,13 @@ layout(binding = 7, std430) restrict writeonly buffer TranslucentDistanceCounts 
     uint distanceCounts[];
 };
 
+#ifdef VOXY_DRAW_TRACE_BINDING
+layout(binding = VOXY_DRAW_TRACE_BINDING, std430) buffer DrawTraceHeader {
+    uint traceCount;
+    uint traceInputCount;
+};
+#endif
+
 void main() {
     if (shadowSectionLimit == 0u) {
         for (uint i = gl_LocalInvocationIndex; i < TRANSLUCENT_DISTANCE_BUCKETS; i += gl_WorkGroupSize.x) {
@@ -20,6 +27,9 @@ void main() {
     if (gl_LocalInvocationIndex != 0u) return;
 
     uint inputCount = shadowSectionLimit == 0u ? sectionCount : min(sectionCount, shadowSectionLimit);
+    #ifdef VOXY_DRAW_TRACE_BINDING
+    traceInputCount = inputCount;
+    #endif
     cmdGenDispatchX = (inputCount + 127u) / 128u;
     cmdGenDispatchY = 1;
     cmdGenDispatchZ = 1;

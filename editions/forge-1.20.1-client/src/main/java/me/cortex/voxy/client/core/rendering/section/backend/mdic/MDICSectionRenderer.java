@@ -101,6 +101,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     .define("TRANSLUCENT_WRITE_BASE", TRANSLUCENT_DISTANCE_BUCKETS)
                     .define("TEMPORAL_OFFSET", TEMPORAL_OFFSET)
                     .define("SHARED_INDEX_QUAD_CAPACITY", SharedIndexBuffer.QUAD_INDEX_CAPACITY)
+                    .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
 
                     .define("TRANSLUCENT_DISTANCE_BUFFER_BINDING", 7)
 
@@ -116,6 +117,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     this.shadowBoundsPatch == null ? commandSource : commandSource + "\n" + this.shadowBoundsPatch).compile();
             this.prepShader = Shader.make()
                     .define("TRANSLUCENT_DISTANCE_BUCKETS", TRANSLUCENT_DISTANCE_BUCKETS)
+                    .defineIf("VOXY_DRAW_TRACE_BINDING", LodWorkTrace.ENABLED, DRAW_TRACE_BINDING)
                     .add(ShaderType.COMPUTE, "voxy:lod/gl46/prep.comp")
                     .compile();
             this.prefixSumShader = Shader.make()
@@ -133,7 +135,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             this.uniform = new GlBuffer(1024).zero();
             this.distanceCountBuffer = new GlBuffer(4L * (TRANSLUCENT_DISTANCE_BUCKETS + TRANSLUCENT_DRAW_COUNT)).zero();
             this.statisticsBuffer = new GlBuffer(1024).zero();
-            this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(4L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
+            this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(8L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
             this.pipeline = pipeline;
             var level = Minecraft.getInstance().level;
             this.fluidDatumY = level == null ? -1.0e9f : level.getSeaLevel() - (7.0f / 64.0f);
@@ -370,7 +372,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         this.prepareDrawCalls(viewport);
 
         GPUTiming.INSTANCE.marker("OT");
-        {//Test occlusion
+        if (this.pipeline.getDirectTerrain() == null) {
+            // The legacy opaque and temporal passes share visibility history.
+            // Direct targets use the traversal's current frustum and Hi-Z result.
             this.cullShader.bind();
             if (this.pipeline.hasTAA()) this.pipeline.bindUniforms();//Used for shader TAA
             if (Capabilities.INSTANCE.repFragTest) {
@@ -411,6 +415,10 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, viewport.drawCountCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, viewport.getRenderList().id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, this.distanceCountBuffer.id);
+        if (this.drawTraceBuffer != null) {
+            this.drawTraceBuffer.zero();
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, DRAW_TRACE_BINDING, this.drawTraceBuffer.id);
+        }
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         glDispatchCompute(1, 1, 1);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT | GL_COMMAND_BARRIER_BIT);
@@ -434,7 +442,6 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, viewport.drawCountCallBuffer.id);
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
         if (this.drawTraceBuffer != null) {
-            this.drawTraceBuffer.zero();
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, DRAW_TRACE_BINDING, this.drawTraceBuffer.id);
         }
         glDispatchComputeIndirect(0);
@@ -445,8 +452,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             long submitted = System.nanoTime();
             DownloadStream.INSTANCE.download(this.drawTraceBuffer, data -> {
                 int count = MemoryUtil.memGetInt(data.address);
+                int inputCount = MemoryUtil.memGetInt(data.address + 4);
                 int rows = Math.min(count, DRAW_TRACE_CAPACITY);
-                LodWorkTrace.drawFrame(renderer, submitted, count, rows, data.address + 4);
+                LodWorkTrace.drawFrame(renderer, submitted, inputCount, count, rows, data.address + 8);
             });
         }
 
