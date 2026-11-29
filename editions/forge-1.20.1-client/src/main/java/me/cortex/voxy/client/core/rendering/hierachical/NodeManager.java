@@ -185,13 +185,13 @@ public class NodeManager {
 
     //==================================================================================================================
 
-    public void processGeometryResult(BuiltSection sectionResult) {
+    public boolean processGeometryResult(BuiltSection sectionResult) {
         long pos = sectionResult.position;
         int nodeId = this.activeSectionMap.get(pos);
         if (nodeId == -1) {
             //Logger.warn("Got geometry update for pos " + WorldEngine.pprintPos(pos) + " but it was not in active map, discarding!");
             sectionResult.free();
-            return;
+            return false;
         }
 
         if ((nodeId&NODE_TYPE_MSK)==NODE_TYPE_REQUEST) {
@@ -236,7 +236,7 @@ public class NodeManager {
                 }
                 Logger.warn("Recieved geometry update but not watching it, discarding");
                 sectionResult.free();
-                return;
+                return false;
             }
 
             //Unmark geometry inflight
@@ -248,6 +248,7 @@ public class NodeManager {
         } else {
             throw new IllegalStateException();
         }
+        return true;
     }
 
     private void removeGeometryCached(long pos, int id) {

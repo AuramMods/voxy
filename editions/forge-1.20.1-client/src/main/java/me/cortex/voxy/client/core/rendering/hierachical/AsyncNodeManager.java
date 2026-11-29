@@ -7,6 +7,10 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.ints.IntConsumer;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.function.LongPredicate;
+import java.util.function.ObjLongConsumer;
 import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.shader.Shader;
@@ -94,6 +98,21 @@ public class AsyncNodeManager {
     private final IntOpenHashSet cleanerIdResetClear = new IntOpenHashSet();//Tells the cleaner if it needs to clear the id to 0, or reset the id to the current frame
 
     private boolean needsWaitForSync = false;
+
+    public enum Publication { MESH, EMPTY, UNAVAILABLE, REMOVED }
+
+    private final Long2ObjectOpenHashMap<Publication> publications = new Long2ObjectOpenHashMap<>();
+    private LongPredicate directDemand;
+    private ObjLongConsumer<Publication> directPublication;
+
+    public void enableDirectTargets(LongPredicate demand, ObjLongConsumer<Publication> publication) {
+        this.directDemand = demand;
+        this.directPublication = publication;
+    }
+
+    public boolean usesDirectTargets() {
+        return this.directPublication != null;
+    }
 
     public AsyncNodeManager(int maxNodeCount, IGeometryData geometryData, RenderGenerationService renderService,
                             SectionUpdateRouter router) {
@@ -225,12 +244,12 @@ public class AsyncNodeManager {
         boolean removedNodes = false;
 
         {
-            LongOpenHashSet add = null;
+            LongLinkedOpenHashSet add = null;
             LongOpenHashSet rem = null;
             long stamp = this.tlnLock.writeLock();
 
             if (!this.tlnAdd.isEmpty()) {
-                add = new LongOpenHashSet(this.tlnAdd);
+                add = new LongLinkedOpenHashSet(this.tlnAdd);
                 this.tlnAdd.clear();
             }
             if (!this.tlnRem.isEmpty()) {
@@ -243,7 +262,9 @@ public class AsyncNodeManager {
             if (rem != null) {
                 var iter = rem.longIterator();
                 while (iter.hasNext()) {
-                    this.manager.removeTopLevelNode(iter.nextLong());
+                    long key = iter.nextLong();
+                    this.manager.removeTopLevelNode(key);
+                    if (this.usesDirectTargets()) this.publications.put(key, Publication.REMOVED);
                     removedNodes = true;
                     work++;
                 }
@@ -290,6 +311,11 @@ public class AsyncNodeManager {
             var job = this.geometryUpdateQueue.peek();
             if (job == null)
                 break;
+            if (this.usesDirectTargets() && !this.directDemand.test(job.position)) {
+                this.geometryUpdateQueue.poll().free();
+                workDone++;
+                continue;
+            }
             if (!this.geometryManager.canUpload(job)) {
                 this.geometryAllocationStalled = true;
                 Logger.warn("Geometry upload paused until a contiguous allocation can be reclaimed");
@@ -297,7 +323,11 @@ public class AsyncNodeManager {
             }
             job = this.geometryUpdateQueue.poll();
             try {
-                this.manager.processGeometryResult(job);
+                if (this.manager.processGeometryResult(job) && this.usesDirectTargets()) {
+                    Publication publication = job.unavailable ? Publication.UNAVAILABLE
+                            : job.isEmpty() ? Publication.EMPTY : Publication.MESH;
+                    this.publications.put(job.position, publication);
+                }
             } catch (BasicAsyncGeometryManager.GeometryCapacityException e) {
                 this.geometryUpdateQueue.addFirst(job);
                 this.geometryAllocationStalled = true;
@@ -534,6 +564,8 @@ public class AsyncNodeManager {
             }
         }
 
+        results.publications.putAll(this.publications);
+        this.publications.clear();
         results.geometrySectionCount = this.geometryManager.getSectionCount();
         results.usedGeometry = this.geometryManager.getGeometryUsedBytes();
         results.currentMaxNodeId = this.manager.getCurrentMaxNodeId();
@@ -682,6 +714,13 @@ public class AsyncNodeManager {
 
         this.currentMaxNodeId = results.currentMaxNodeId;
         this.usedGeometryAmount = results.usedGeometry;
+        if (this.usesDirectTargets()) {
+            var entries = results.publications.long2ObjectEntrySet().fastIterator();
+            while (entries.hasNext()) {
+                var entry = entries.next();
+                this.directPublication.accept(entry.getValue(), entry.getLongKey());
+            }
+        }
 
         //Insert the result set into the cache
         if (!RESULT_CACHE_1_HANDLE.compareAndSet(this, null, results)) {
@@ -730,7 +769,7 @@ public class AsyncNodeManager {
     private final ConcurrentLinkedDeque<MemoryBuffer> removeBatchQueue = new ConcurrentLinkedDeque<>();
 
     private final StampedLock tlnLock = new StampedLock();
-    private final LongOpenHashSet tlnAdd = new LongOpenHashSet();
+    private final LongLinkedOpenHashSet tlnAdd = new LongLinkedOpenHashSet();
     private final LongOpenHashSet tlnRem = new LongOpenHashSet();
 
     private void addWork() {
@@ -793,7 +832,7 @@ public class AsyncNodeManager {
         this.tlnLock.unlockWrite(stamp);
     }
 
-    public void removeTopLevel(long section) {//Only called from render thread
+    public boolean removeTopLevel(long section) {//Only called from render thread
         if (!this.running) throw new IllegalStateException("Not running");
         long stamp = this.tlnLock.writeLock();
         int state = 0;
@@ -807,6 +846,7 @@ public class AsyncNodeManager {
             LockSupport.unpark(this.thread);
         }
         this.tlnLock.unlockWrite(stamp);
+        return state >= 0;
     }
 
     //==================================================================================================================
@@ -945,7 +985,10 @@ public class AsyncNodeManager {
         //Cleaner operations
         private final IntOpenHashSet cleanerOperations = new IntOpenHashSet();
 
+        private final Long2ObjectOpenHashMap<Publication> publications = new Long2ObjectOpenHashMap<>();
+
         public void reset() {
+            this.publications.clear();
             this.cleanerOperations.clear();
             this.scatterWriteLocationMap.clear();
             this.currentMaxNodeId = 0;

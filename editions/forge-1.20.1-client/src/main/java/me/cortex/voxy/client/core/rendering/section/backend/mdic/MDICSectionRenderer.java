@@ -144,6 +144,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                 var shadowBuilder = Shader.make()
                         .apply(this.properties::apply)
                         .define("VOXY_SHADOW_PASS")
+                        .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
                         .defineIf("VOXY_SHADOW_BOUNDS", this.shadowBoundsPatch != null)
                         .addSource(ShaderType.VERTEX, vertex + "\n" + shadowPosition)
                         .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
@@ -159,6 +160,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             var builder = Shader.make()
                     .apply(this.properties::apply)
                     .defineIf("TAA_PATCH", taa != null)
+                    .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
                     .defineIf("DEBUG_RENDER", false)
 
                     //.defineIf("USE_NV_JANK", Capabilities.INSTANCE.isNvidia)//TODO: fix use capability to try compile the jank thing to see if it can be and use that
@@ -261,6 +263,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, viewport.positionScratchBuffer.id);
         LightMapHelper.bind(1);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, viewport.nearTerrainSections.id);
+        if (this.pipeline.getDirectTerrain() != null) this.pipeline.getDirectTerrain().bind();
 
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, SharedIndexBuffer.INSTANCE.id());
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, viewport.drawCallBuffer.id);
@@ -507,6 +510,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         this.modelStore.bind(3, 4, 0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, viewport.positionScratchBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, viewport.nearTerrainSections.id);
+        if (this.pipeline.getDirectTerrain() != null) this.pipeline.getDirectTerrain().bind();
         glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, SharedIndexBuffer.INSTANCE.id());
         glBindBuffer(GL_DRAW_INDIRECT_BUFFER, viewport.drawCallBuffer.id);
         glBindBuffer(GL_PARAMETER_BUFFER_ARB, viewport.drawCountCallBuffer.id);
@@ -517,7 +521,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     @Override
     public void renderTemporal(MDICViewport viewport) {
-        if (this.geometryManager.getSectionCount() != 0) {
+        if (this.pipeline.getDirectTerrain() == null && this.geometryManager.getSectionCount() != 0) {
             this.renderTerrain(viewport, TEMPORAL_OFFSET*5*4, 4*5,
                     Math.min(this.geometryManager.getSectionCount(), TEMPORAL_DRAW_COUNT), true);
         }

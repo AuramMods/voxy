@@ -129,6 +129,7 @@ public class HierarchicalOcclusionTraverser {
             .defineIf("STATISTICS_BUFFER_BINDING", RenderStatistics.enabled, STATISTICS_BUFFER_BINDING)
 
             .defineIf("TAA", taa != null)
+            .defineIf("VOXY_DIRECT_TARGETS", this.nodeManager.usesDirectTargets())
             .defineIf("VOXY_STREAMED_TERRAIN", me.cortex.voxy.client.network.ClientLodStream.hasScope())
 
             .addSource(ShaderType.COMPUTE, scr)
@@ -223,7 +224,7 @@ public class HierarchicalOcclusionTraverser {
         double available = Math.max(0, (targetCount - this.meshGen.getTaskCount()) / targetCount);
         int requestSize = (int) Math.ceil(available * available * MAX_REQUEST_QUEUE_SIZE);
         int limit = viewport.isShadowPass() ? 32 : MAX_REQUEST_QUEUE_SIZE;
-        int requestBudget = Math.min(limit, requestSize);
+        int requestBudget = this.nodeManager.usesDirectTargets() ? 0 : Math.min(limit, requestSize);
         MemoryUtil.memPutInt(ptr, requestBudget); ptr += 4;
 
         //Put the render distance here so that it can generate a correct circle, TODO: make it not top level section sized
@@ -289,7 +290,9 @@ public class HierarchicalOcclusionTraverser {
         //Traverse
         this.traverseInternal();
 
-        this.downloadRequestQueue(viewport.isShadowPass(), requestBudget == 0 ? null : requestScanComplete);
+        if (!this.nodeManager.usesDirectTargets() || requestScanComplete != null) {
+            this.downloadRequestQueue(viewport.isShadowPass(), requestBudget == 0 ? null : requestScanComplete);
+        }
 
         if (RenderStatistics.enabled) {
             DownloadStream.INSTANCE.download(this.statisticsBuffer, down->{

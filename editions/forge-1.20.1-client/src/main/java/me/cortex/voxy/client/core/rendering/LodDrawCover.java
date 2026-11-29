@@ -25,7 +25,9 @@ public final class LodDrawCover {
     }
 
     /** Publishes one drawable or confirmed empty target. Pending targets leave existing cover in place. */
-    public void publish(long key, boolean hasMesh) {
+    public boolean publish(long key, boolean hasMesh) {
+        long newOwner = hasMesh ? key : NO_MESH;
+        if (this.regions.get(key) == newOwner) return false;
         long ancestor = key;
         while (WorldEngine.getLevel(ancestor) < WorldEngine.MAX_LOD_LAYER) {
             ancestor = parent(ancestor);
@@ -46,7 +48,21 @@ public final class LodDrawCover {
             break;
         }
         this.removeSubtree(key);
-        this.addRegion(key, hasMesh ? key : NO_MESH);
+        this.addRegion(key, newOwner);
+        return true;
+    }
+
+    public boolean retain(java.util.function.LongPredicate visible) {
+        var discarded = new it.unimi.dsi.fastutil.longs.LongArrayList();
+        this.forEachRegion((region, mesh) -> {
+            if (!visible.test(region)) discarded.add(region);
+        });
+        var keys = discarded.iterator();
+        while (keys.hasNext()) {
+            long key = keys.nextLong();
+            this.removeRegion(key, this.regions.get(key));
+        }
+        return !discarded.isEmpty();
     }
 
     public long at(int x, int y, int z) {

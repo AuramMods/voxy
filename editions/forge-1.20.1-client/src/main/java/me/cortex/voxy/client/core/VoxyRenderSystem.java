@@ -12,6 +12,7 @@ import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.compat.MenuTerrainVisibility;
 import me.cortex.voxy.client.compat.DynamicFpsCompat;
 import me.cortex.voxy.client.compat.JustZoomCompat;
+import me.cortex.voxy.client.core.rendering.DirectLodTerrain;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.gl.Capabilities;
@@ -85,6 +86,7 @@ public class VoxyRenderSystem {
     private final HierarchicalOcclusionTraverser traversal;
 
     private final RenderDistanceTracker renderDistanceTracker;
+    private final DirectLodTerrain directTerrain;
     public final NearTerrainCoverage nearTerrainCoverage;
     private final NearTerrainCoverage shadowTerrainCoverage;
     private GlFramebuffer shadowFramebuffer;
@@ -187,10 +189,16 @@ public class VoxyRenderSystem {
 
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
 
+                var level = Minecraft.getInstance().level;
+                this.directTerrain = Boolean.getBoolean("voxy.experimental.directLod") && !VoxyCommon.IS_MINE_IN_ABYSS
+                        && Minecraft.getInstance().hasSingleplayerServer()
+                        ? new DirectLodTerrain(this.nodeManager, level.getMinBuildHeight(), level.getMaxBuildHeight())
+                        : null;
                 this.nodeManager.start();
             }
 
             this.pipeline = RenderPipelineFactory.createPipeline(this.properties, this.nodeManager, this.nodeCleaner, this.traversal, this::frexStillHasWork);
+            this.pipeline.setDirectTerrain(this.directTerrain);
             this.pipeline.setupExtraModelBakeryData(this.modelService);//Configure the model service
 
             //Late stage traversal compile for shaders with taa
@@ -359,8 +367,13 @@ public class VoxyRenderSystem {
         }
         boolean zooming = JustZoomCompat.isZooming();
         this.renderGen.setZooming(zooming);
-        this.traversal.updateRefinementView(viewport, zooming);
-        me.cortex.voxy.client.network.ClientLodStream.prioritize(viewport);
+        if (this.directTerrain == null) {
+            this.traversal.updateRefinementView(viewport, zooming);
+            me.cortex.voxy.client.network.ClientLodStream.prioritize(viewport);
+        } else {
+            float radius = me.cortex.voxy.client.network.ClientLodStream.clampRadius(VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
+            this.directTerrain.capture(viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
+        }
 
         TimingStatistics.resetSamplers();
 
@@ -416,8 +429,11 @@ public class VoxyRenderSystem {
             if (me.cortex.voxy.client.network.ClientLodStream.isReadingLocalTerrain()) {
                 this.setRenderDistance(VoxyConfig.CONFIG.sectionRenderDistance);
             }
-            this.renderDistanceTracker.setProcessRate(this.getTopLevelNodeProcessRate());
-            while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ) && VoxyClient.isFrexActive());//While FF is active, run until everything is processed
+            if (this.directTerrain == null) {
+                this.renderDistanceTracker.setProcessRate(this.getTopLevelNodeProcessRate());
+                while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ)
+                        && VoxyClient.isFrexActive());
+            }
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
             do { this.modelService.tick(this.getModelBakeBudgetNanos()); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
@@ -621,6 +637,7 @@ public class VoxyRenderSystem {
             this.modelService.addDebugData(debug);
             this.renderGen.addDebugData(debug);
             this.nodeManager.addDebug(debug);
+        if (this.directTerrain != null) this.directTerrain.addDebug(debug);
             this.pipeline.addDebug(debug);
         }
         {
@@ -668,6 +685,7 @@ public class VoxyRenderSystem {
             if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
             if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
             if (this.nearTerrainCoverage != null) cleanup.run(this.nearTerrainCoverage::free);
+            if (this.directTerrain != null) cleanup.run(this.directTerrain::close);
             if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
             if (this.pipeline != null) cleanup.run(this.pipeline::free);
             if (this.traversal != null) cleanup.run(this.traversal::free);

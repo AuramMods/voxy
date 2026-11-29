@@ -8,6 +8,7 @@ import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.compat.MenuTerrainVisibility;
 import me.cortex.voxy.client.compat.distant.DistantBlockShader;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
+import me.cortex.voxy.client.core.rendering.DirectLodTerrain;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
@@ -54,6 +55,15 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
     private final BooleanSupplier frexStillHasWork;
 
     private final AsyncNodeManager nodeManager;
+    private DirectLodTerrain directTerrain;
+
+    public final void setDirectTerrain(DirectLodTerrain terrain) {
+        this.directTerrain = terrain;
+    }
+
+    public final DirectLodTerrain getDirectTerrain() {
+        return this.directTerrain;
+    }
     private final NodeCleaner nodeCleaner;
     private final HierarchicalOcclusionTraverser traversal;
 
@@ -113,7 +123,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
 
         var rs = ((AbstractSectionRenderer)this.sectionRenderer);
         boolean drawTerrain = !MenuTerrainVisibility.isHidden();
-        if (drawTerrain) {
+        if (drawTerrain && this.directTerrain == null) {
             GPUTiming.INSTANCE.marker("RO");
             rs.renderOpaque(viewport);
         }
@@ -134,6 +144,7 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
         // the menu is opaque. The next visible frame can draw the resident meshes.
         if (drawTerrain) {
             GPUTiming.INSTANCE.marker("TP");
+            if (this.directTerrain != null) rs.renderOpaque(viewport);
             rs.renderTemporal(viewport);
             rs.postOpaquePreperation(viewport);
             me.cortex.voxy.client.compat.LodPipelineHooks.beforeTranslucent(
@@ -230,9 +241,10 @@ public abstract class AbstractRenderPipeline extends TrackedObject {
             TimingStatistics.D.stop();
 
             this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
+            if (this.directTerrain != null) this.directTerrain.update();
             //glFlush();
 
-            this.nodeCleaner.tick(this.traversal.getNodeBuffer());//Probably do this here??
+            if (this.directTerrain == null) this.nodeCleaner.tick(this.traversal.getNodeBuffer());
 
             TimingStatistics.dynamic.stop();
             TimingStatistics.main.start();

@@ -136,6 +136,9 @@ void traverse(in UnpackedNode node) {
     } else {
         //It is visible, TODO: maybe do a more detailed hiz test? (or make it so that )
 
+        #ifdef VOXY_DIRECT_TARGETS
+        if (hasMesh(node)) enqueueSelfForRender(node);
+        #else
         //Only decend if not a root node
         if (node.lodLevel != 0 && shouldDescend(node)) {
             if (hasChildren(node)) {
@@ -180,6 +183,7 @@ void traverse(in UnpackedNode node) {
                 }
             }
         }
+        #endif
     }
 }
 

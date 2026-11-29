@@ -22,6 +22,11 @@ layout(location = 1) in vec2 uv;
 #endif
 layout(location = 2) in float boundaryDistanceSquared;
 layout(location = 3) in vec3 trackLocalPosition;
+#ifdef VOXY_DIRECT_TARGETS
+layout(binding = 7, std430) readonly buffer DirectCoverBuffer { uint coverWords[]; };
+layout(location = 4) in vec3 coverLocalPosition;
+layout(location = 5) flat in ivec2 coverMask;
+#endif
 layout(binding = 6, std430) readonly buffer NearTerrainSections {
     uvec4 nearTerrainHeader;
     ivec4 nearTerrainSections[];
@@ -319,6 +324,20 @@ void main() {
     vec2 baseUV = getBaseUV();
     vec2 dx = dFdx(uv) * faceSize;
     vec2 dy = dFdy(uv) * faceSize;
+
+    #ifdef VOXY_DIRECT_TARGETS
+    if (coverMask.x < 0) discard;
+    if (coverMask.x > 0) {
+        uint face = getFace();
+        vec3 inside = coverLocalPosition;
+        uint axis = face < 2u ? 1u : (face < 4u ? 2u : 0u);
+        inside[axis] += (face & 1u) == 0u ? 0.001 : -0.001;
+        int side = coverMask.y;
+        ivec3 cell = clamp(ivec3(floor(inside / 32.0)), ivec3(0), ivec3(side - 1));
+        int bit = cell.x + side * (cell.z + side * cell.y);
+        if ((coverWords[coverMask.x + (bit >> 5)] & (1u << (bit & 31))) == 0u) discard;
+    }
+    #endif
 
     #ifdef TRANSLUCENT
     if ((interData.x & (1u << 7u)) != 0u && getFace() != faceTowardViewer(getFace())) discard;

@@ -32,6 +32,25 @@ layout(location = 1) out vec2 uv;
 layout(location = 2) out float boundaryDistanceSquared;
 layout(location = 3) out vec3 trackLocalPosition;
 
+#ifdef VOXY_DIRECT_TARGETS
+layout(binding = 7, std430) readonly buffer DirectCoverBuffer { uint coverWords[]; };
+layout(location = 4) out vec3 coverLocalPosition;
+layout(location = 5) flat out ivec2 coverMask;
+
+int lookupCoverMask(uvec2 pos) {
+    uint mask = coverWords[0];
+    uint slot = (pos.x * 73856093u ^ pos.y * 19349663u) & mask;
+    for (uint probes = 0u; probes <= mask; probes++) {
+        uint index = 4u + slot * 4u;
+        int offset = int(coverWords[index + 2u]);
+        if (offset == 0) return 0;
+        if (all(equal(uvec2(coverWords[index], coverWords[index + 1u]), pos))) return offset;
+        slot = (slot + 1u) & mask;
+    }
+    return 0;
+}
+#endif
+
 #ifdef USE_NV_JANK
 #ifdef GL_NV_gpu_shader5
 out gl_PerVertex {
@@ -62,6 +81,11 @@ void main() {
     uint cornerId = gl_VertexID&3;
 
     trackLocalPosition = getQuadCornerPoint(quad, cornerId);
+    #ifdef VOXY_DIRECT_TARGETS
+    uint detail = getLoDLevel(pos);
+    coverLocalPosition = trackLocalPosition - vec3(((getLoDPosition(pos) << detail) - baseSectionPos) * 32);
+    coverMask = ivec2(lookupCoverMask(pos), 1 << detail);
+    #endif
     vec3 boundaryOffset = trackLocalPosition - cameraSubPos;
     boundaryDistanceSquared = dot(boundaryOffset, boundaryOffset);
 

@@ -62,6 +62,12 @@ public final class ShadowCasterChanges {
         }
     }
 
+    public void coverageChanged() {
+        this.fullRefresh = true;
+        this.revision++;
+        this.regions.clear();
+    }
+
     public long revision() {
         return this.revision;
     }
