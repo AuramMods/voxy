@@ -115,8 +115,8 @@ public class AsyncNodeManager {
         this.renderService.enableDirectTargets();
     }
 
-    public void setAdmittedDetail(int detail) {
-        this.renderService.setAdmittedDetail(detail);
+    public void setAdmittedDetail(int detail, boolean lookahead) {
+        this.renderService.setAdmittedDetail(detail, lookahead);
     }
 
     public boolean usesDirectTargets() {

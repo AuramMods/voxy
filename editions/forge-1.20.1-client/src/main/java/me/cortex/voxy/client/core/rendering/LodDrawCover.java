@@ -91,6 +91,25 @@ public final class LodDrawCover {
         return this.meshRegions.containsKey(mesh);
     }
 
+    /** Confirmed empty regions count as covered, including when children partition the region. */
+    boolean covers(long key) {
+        long ancestor = key;
+        while (WorldEngine.getLevel(ancestor) < WorldEngine.MAX_LOD_LAYER) {
+            ancestor = parent(ancestor);
+            if (this.regions.containsKey(ancestor)) return true;
+        }
+        return this.coversSubtree(key);
+    }
+
+    private boolean coversSubtree(long key) {
+        if (this.regions.containsKey(key)) return true;
+        if (!this.descendants.containsKey(key)) return false;
+        for (int i = 0; i < 8; i++) {
+            if (!this.coversSubtree(child(key, i))) return false;
+        }
+        return true;
+    }
+
     public void forEachRegion(RegionConsumer consumer) {
         var iterator = this.regions.long2LongEntrySet().fastIterator();
         while (iterator.hasNext()) {

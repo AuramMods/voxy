@@ -101,7 +101,6 @@ public final class DirectLodTerrain {
         long now = System.nanoTime();
         if (!next.equals(this.signature) && now >= this.nextView) {
             this.signature = next;
-            this.nodes.setAdmittedDetail(0);
             this.nextView = now + VIEW_INTERVAL;
             this.requested = LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision);
             this.pending.set(this.requested);
@@ -208,20 +207,45 @@ public final class DirectLodTerrain {
         }
         if (this.current.view != this.requested) return;
 
-        int fetchLimit = this.network == null ? 0 : this.network.capacity();
-        var batch = LodStageScheduler.next(this.current.plan, this::status, fetchLimit, BUILD_LIMIT);
-        this.stage = batch.detail();
-        this.nodes.setAdmittedDetail(this.stage >= 0 ? this.stage : WorldEngine.MAX_LOD_LAYER);
-        if (this.network != null) {
-            this.network.preempt(this.current.keys, this.stage);
-            if (batch.fetch().length != 0) this.network.fetch(batch.fetch());
+        int capacity = this.network == null ? 0 : this.network.capacity();
+        var primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
+        this.stage = primary.detail();
+        if (this.network != null && this.network.preempt(this.current.keys, this.stage, LodStageScheduler.LOOKAHEAD_LIMIT)) {
+            capacity = this.network.capacity();
+            primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
+            this.stage = primary.detail();
         }
-        if (this.stage < 0) return;
-        int buildCount = Math.min(batch.build().length, BUILD_LIMIT - this.waiting[this.stage]);
+        if (this.stage < 0) {
+            this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
+            return;
+        }
+        int adjacent = this.stage + 1;
+        int adjacentFetches = this.network == null ? 0 : this.network.inFlightAt(adjacent);
+        int adjacentBuilds = adjacent < this.waiting.length ? this.waiting[adjacent] : 0;
+        int primaryFetches = this.network == null ? 0 : this.network.inFlightAt(this.stage);
+        int primaryReserve = Math.max(0, LodStageScheduler.PRIMARY_BURST - primaryFetches);
+        int previewFetchCapacity = Math.max(0, capacity - Math.min(primary.fetch().length, primaryReserve));
+        var preview = LodStageScheduler.lookahead(this.current.plan, this.stage, this::status,
+                key -> !this.cover.covers(key), adjacentFetches, adjacentBuilds, previewFetchCapacity);
+
+        this.nodes.setAdmittedDetail(this.stage, adjacent < this.waiting.length);
+        this.enqueueBuilds(primary, BUILD_LIMIT - this.waiting[this.stage]);
+        this.enqueueBuilds(preview, preview.build().length);
+        if (this.network != null) {
+            var near = primary.fetch();
+            int nearLimit = capacity - preview.fetch().length;
+            if (near.length > nearLimit) near = Arrays.copyOf(near, nearLimit);
+            var demand = LodStageScheduler.orderFetches(near, preview.fetch());
+            if (demand.length != 0) this.network.fetch(demand);
+        }
+    }
+
+    private void enqueueBuilds(LodStageScheduler.Batch batch, int available) {
+        int buildCount = Math.min(batch.build().length, available);
         for (int i = 0; i < buildCount; i++) {
             long key = batch.build()[i];
             this.tiles.put(key, Tile.WAITING);
-            this.waiting[this.stage]++;
+            this.waiting[batch.detail()]++;
             this.nodes.addTopLevel(key);
         }
     }

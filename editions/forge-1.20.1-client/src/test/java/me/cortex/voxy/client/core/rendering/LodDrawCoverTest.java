@@ -67,6 +67,23 @@ class LodDrawCoverTest {
     }
 
     @Test
+    void detectsPartialHolesAndFullyCoveredDescendants() {
+        var cover = new LodDrawCover();
+        long region = WorldEngine.getWorldSectionId(1, -1, 0, 0);
+        long parent = WorldEngine.getWorldSectionId(2, -1, 0, 0);
+        assertFalse(cover.covers(region));
+        cover.publish(parent, true);
+        assertTrue(cover.covers(region));
+        cover.retain(key -> false);
+        for (int i = 0; i < 8; i++) {
+            assertFalse(cover.covers(region));
+            cover.publish(WorldEngine.getWorldSectionId(0, -2 + (i & 1), i >> 2, (i >> 1) & 1), i > 0);
+        }
+        assertTrue(cover.covers(region));
+        assertFalse(cover.covers(parent));
+    }
+
+    @Test
     void liveEditCanEmptyAReplacedParentWithoutErasingItsFineNeighbor() {
         var cover = new LodDrawCover();
         long coarse = WorldEngine.getWorldSectionId(1, 0, 0, 0);

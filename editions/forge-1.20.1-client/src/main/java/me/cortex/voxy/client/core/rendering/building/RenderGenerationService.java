@@ -7,6 +7,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.model.IdNotYetComputedException;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
+import me.cortex.voxy.client.core.rendering.LodStageScheduler;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
@@ -15,6 +16,8 @@ import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 import me.cortex.voxy.common.world.other.Mapper;
 
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.List;
 import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -60,10 +63,14 @@ public class RenderGenerationService {
     private volatile int schedulableTaskCount;
     private boolean directTargets;
     private int admittedDetail;
+    private boolean lookahead;
+    private int primaryStarts;
     private final Long2ObjectOpenHashMap<BuildTask> waitingForModels = new Long2ObjectOpenHashMap<>();
     // The queue and its position index share a lock so a worker and a prune cannot both take a task.
     private final Object taskLock = new Object();
-    private final PriorityQueue<BuildTask> taskQueue = new PriorityQueue<>(5000, (a,b)-> Long.compareUnsigned(a.priority, b.priority));
+    private static final Comparator<BuildTask> TASK_PRIORITY = (a, b) -> Long.compareUnsigned(a.priority, b.priority);
+    private final PriorityQueue<BuildTask> taskQueue = new PriorityQueue<>(5000, TASK_PRIORITY);
+    private final List<PriorityQueue<BuildTask>> directQueues = new ArrayList<>(WorldEngine.MAX_LOD_LAYER + 1);
     private final Long2ObjectOpenHashMap<BuildTask> taskMap = new Long2ObjectOpenHashMap<>(5000);
 
     private final WorldEngine world;
@@ -96,13 +103,18 @@ public class RenderGenerationService {
     }
 
     public void enableDirectTargets() {
+        for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            this.directQueues.add(new PriorityQueue<>(64, TASK_PRIORITY));
+        }
         this.directTargets = true;
     }
 
-    public void setAdmittedDetail(int detail) {
+    public void setAdmittedDetail(int detail, boolean lookahead) {
         synchronized (this.taskLock) {
-            if (this.admittedDetail == detail) return;
+            if (this.admittedDetail == detail && this.lookahead == lookahead) return;
+            if (this.admittedDetail != detail) this.primaryStarts = 0;
             this.admittedDetail = detail;
+            this.lookahead = lookahead;
             this.updateQueueState();
             this.scheduler.queueChanged();
         }
@@ -202,14 +214,11 @@ public class RenderGenerationService {
     private void processJob(RenderDataFactory factory, IntOpenHashSet seenMissedIds) {
         BuildTask task;
         synchronized (this.taskLock) {
-            task = this.taskQueue.peek();
-            if (task != null && (!this.directTargets || WorldEngine.getLevel(task.position) <= this.admittedDetail)) {
-                this.taskQueue.remove();
+            task = this.directTargets ? this.pollDirectTask() : this.taskQueue.poll();
+            if (task != null) {
                 if (this.directTargets) task.processing = true;
                 else this.taskMap.remove(task.position);
                 this.updateQueueState();
-            } else {
-                task = null;
             }
             this.scheduler.jobStarted(task != null);
         }
@@ -353,16 +362,43 @@ public class RenderGenerationService {
     private void queueTask(BuildTask task) {
         task.updatePriority(this.directTargets);
         this.taskMap.put(task.position, task);
-        this.taskQueue.add(task);
+        if (this.directTargets) this.directQueues.get(WorldEngine.getLevel(task.position)).add(task);
+        else this.taskQueue.add(task);
         this.updateQueueState();
         this.scheduler.queueChanged();
     }
 
+    private BuildTask pollDirectTask() {
+        int detail = 0;
+        while (detail <= this.admittedDetail && this.directQueues.get(detail).isEmpty()) detail++;
+        if (this.lookahead && (detail > this.admittedDetail || this.primaryStarts >= LodStageScheduler.PRIMARY_BURST)) {
+            var preview = this.directQueues.get(this.admittedDetail + 1).poll();
+            if (preview != null) {
+                this.primaryStarts = 0;
+                return preview;
+            }
+        }
+        if (detail > this.admittedDetail) return null;
+        if (this.primaryStarts < LodStageScheduler.PRIMARY_BURST) this.primaryStarts++;
+        return this.directQueues.get(detail).remove();
+    }
+
     private void updateQueueState() {
-        this.taskQueueCount = this.taskQueue.size();
-        var head = this.taskQueue.peek();
-        this.schedulableTaskCount = head != null && (!this.directTargets
-                || WorldEngine.getLevel(head.position) <= this.admittedDetail) ? this.taskQueueCount : 0;
+        if (!this.directTargets) {
+            this.taskQueueCount = this.taskQueue.size();
+            this.schedulableTaskCount = this.taskQueueCount;
+            return;
+        }
+        int total = 0;
+        int schedulable = 0;
+        int maxDetail = this.admittedDetail + (this.lookahead ? 1 : 0);
+        for (int detail = 0; detail < this.directQueues.size(); detail++) {
+            int count = this.directQueues.get(detail).size();
+            total += count;
+            if (detail <= maxDetail) schedulable += count;
+        }
+        this.taskQueueCount = total;
+        this.schedulableTaskCount = schedulable;
     }
 
     private boolean isWatched(long pos) {
@@ -378,12 +414,16 @@ public class RenderGenerationService {
                 this.taskMap.remove(key);
                 waiting.remove();
             }
-            if (!this.taskQueue.removeIf(task -> {
-                if (this.isWatched(task.position)) return false;
-                this.taskMap.remove(task.position);
-                this.releaseHeldSection(task);
-                return true;
-            })) return;
+            boolean changed = false;
+            for (var queue : this.directTargets ? this.directQueues : List.of(this.taskQueue)) {
+                changed |= queue.removeIf(task -> {
+                    if (this.isWatched(task.position)) return false;
+                    this.taskMap.remove(task.position);
+                    this.releaseHeldSection(task);
+                    return true;
+                });
+            }
+            if (!changed) return;
             this.updateQueueState();
             this.scheduler.queueChanged();
         }
@@ -402,12 +442,14 @@ public class RenderGenerationService {
         this.scheduler.close();
         cleanup.run(this.service::shutdown);
         synchronized (this.taskLock) {
-            BuildTask task;
-            while ((task = this.taskQueue.poll()) != null) {
-                BuildTask pending = task;
-                cleanup.run(() -> this.releaseHeldSection(pending));
-                if (this.taskMap.remove(task.position) != task) {
-                    cleanup.run(() -> { throw new IllegalStateException("Mesh task map mismatch"); });
+            for (var queue : this.directTargets ? this.directQueues : List.of(this.taskQueue)) {
+                BuildTask task;
+                while ((task = queue.poll()) != null) {
+                    BuildTask pending = task;
+                    cleanup.run(() -> this.releaseHeldSection(pending));
+                    if (this.taskMap.remove(task.position) != task) {
+                        cleanup.run(() -> { throw new IllegalStateException("Mesh task map mismatch"); });
+                    }
                 }
             }
             this.waitingForModels.keySet().forEach((long key) -> this.taskMap.remove(key));

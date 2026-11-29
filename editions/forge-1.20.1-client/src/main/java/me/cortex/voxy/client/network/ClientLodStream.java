@@ -77,18 +77,28 @@ public final class ClientLodStream {
             if (this.data.size() > MAX_TRACKED) this.data.removeFirst();
         }
 
-        public void preempt(LongOpenHashSet desired, int detail) {
-            if (this.waiting.isEmpty()) return;
+        public int inFlightAt(int detail) {
+            int count = 0;
+            var iterator = this.waiting.iterator();
+            while (iterator.hasNext()) {
+                if (WorldEngine.getLevel(iterator.nextLong()) == detail) count++;
+            }
+            return count;
+        }
+
+        public boolean preempt(LongOpenHashSet desired, int detail, int lookaheadLimit) {
+            int lowPriority = 0;
             var iterator = this.waiting.iterator();
             while (iterator.hasNext()) {
                 long key = iterator.nextLong();
-                if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)) {
-                    this.waiting.clear();
-                    this.epoch++;
-                    this.fetch(new long[0]);
-                    return;
-                }
+                if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)) lowPriority++;
             }
+            // Keep useful transfers when a moving view only invalidates a minority of the batch.
+            if (lowPriority <= lookaheadLimit || lowPriority * 2 <= this.waiting.size()) return false;
+            this.waiting.clear();
+            this.epoch++;
+            this.fetch(new long[0]);
+            return true;
         }
 
         public void revisit(long key) {

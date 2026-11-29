@@ -5,6 +5,7 @@ import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
+import java.util.HashSet;
 
 import static me.cortex.voxy.client.core.rendering.LodStageScheduler.State.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -47,5 +48,45 @@ class LodStageSchedulerTest {
         status.put(near, VANILLA);
         status.put(coarse, EMPTY);
         assertTrue(LodStageScheduler.next(plan, key -> status.getOrDefault(key, DRAWABLE), 1, 1).settled());
+    }
+
+    @Test
+    void fillsUncoveredNextBandWhileNewFineWorkKeepsArriving() {
+        var view = new LodDemandView(-15, 20, -37, -64, 120, 352, 4,
+                new FrustumIntersection(new Matrix4f().ortho(-1024, 1024, -1024, 1024, -1024, 1024)));
+        var plan = LodTargetPlan.select(view, () -> false);
+        var next = plan.stage(1);
+        var drawn = new HashSet<Long>();
+        int limit = LodStageScheduler.LOOKAHEAD_LIMIT;
+        for (int update = 0; update < 3; update++) {
+            long fine = plan.stage(0).get(update).key();
+            assertEquals(0, LodStageScheduler.next(plan, key -> key == fine ? WAITING : NEEDS_MESH, 0, 8).detail());
+            int remaining = limit - 1;
+            var preview = LodStageScheduler.lookahead(plan, 0, key -> NEEDS_MESH,
+                    key -> key != next.get(0).key() && !drawn.contains(key), 0, 1, 0);
+            assertEquals(1, preview.detail());
+            assertEquals(0, preview.fetch().length);
+            assertArrayEquals(next.subList(1 + update * remaining, 1 + (update + 1) * remaining)
+                    .stream().mapToLong(LodTargetPlan.Target::key).toArray(), preview.build());
+            for (long key : preview.build()) drawn.add(key);
+        }
+        assertTrue(LodStageScheduler.lookahead(plan, 0, key -> NEEDS_MESH, key -> true, limit, limit, 0).settled());
+        assertTrue(LodStageScheduler.lookahead(plan, 0, key -> NEEDS_MESH, key -> false, 0, 0, 0).settled());
+    }
+
+    @Test
+    void putsBoundedNetworkLookaheadAfterTheFirstFineBurst() {
+        var view = new LodDemandView(-15, 20, -37, -64, 120, 352, 4,
+                new FrustumIntersection(new Matrix4f().ortho(-1024, 1024, -1024, 1024, -1024, 1024)));
+        var plan = LodTargetPlan.select(view, () -> false);
+        var primary = LodStageScheduler.next(plan, key -> NEEDS_DATA, LodStageScheduler.PRIMARY_BURST + 1, 0);
+        var preview = LodStageScheduler.lookahead(plan, primary.detail(), key -> NEEDS_DATA, key -> true, 2, 0, 1);
+        assertArrayEquals(new long[] {plan.stage(1).get(0).key()}, preview.fetch());
+        var ordered = LodStageScheduler.orderFetches(primary.fetch(), preview.fetch());
+        int firstCoarse = LodStageScheduler.PRIMARY_BURST;
+        assertArrayEquals(java.util.Arrays.copyOf(primary.fetch(), firstCoarse),
+                java.util.Arrays.copyOf(ordered, firstCoarse));
+        assertEquals(preview.fetch()[0], ordered[firstCoarse]);
+        assertEquals(primary.fetch()[firstCoarse], ordered[firstCoarse + 1]);
     }
 }
