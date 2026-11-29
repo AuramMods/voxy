@@ -169,7 +169,7 @@ public class RenderGenerationService {
         if (section == null) {
             LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
             if (this.resultConsumer != null) {
-                this.resultConsumer.accept(BuiltSection.empty(task.position));
+                this.resultConsumer.accept(BuiltSection.unavailable(task.position));
             }
             return;
         }
