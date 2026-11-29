@@ -16,6 +16,8 @@ import net.minecraft.world.level.ChunkPos;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -32,6 +34,7 @@ final class ServerLodStreams {
     private static final int MAX_PENDING_CHANGES = 512;
     private static final int MAX_DIRECT_SUBSCRIPTIONS = 32_768;
     private static final int SECTIONS_PER_GROUP = 4;
+    private static final byte[] EMPTY_PAYLOAD = {};
 
     private static final class Stream {
         final ServerPlayer player;
@@ -56,6 +59,8 @@ final class ServerLodStreams {
         boolean reconcile = true;
         LodSectionCursor cursor;
         CompletableFuture<LodChannel.Offer> offer;
+        long[] querying;
+        long[] encoding;
         LodChannel.Offer sentOffer;
         CompletableFuture<ArrayDeque<LodChannel.Section>> sections;
         final ArrayDeque<LodChannel.Section> ready = new ArrayDeque<>();
@@ -91,23 +96,36 @@ final class ServerLodStreams {
         int lookups = 0;
         long now = System.nanoTime();
         var online = new HashSet<UUID>();
+        var ready = new ArrayList<Stream>();
         for (var player : this.service.server().getPlayerList().getPlayers()) {
             if (player.connection.connection.isMemoryConnection() || !LodChannel.available(player)) continue;
             online.add(player.getUUID());
             int radius = config.get(ServerVoxyConfig.RADIUS);
             var stream = this.streams.get(player.getUUID());
             if (stream == null || stream.player != player || stream.level != player.serverLevel() || stream.radius != radius) {
+                if (stream != null) stream.directEpoch++;
                 var dimension = this.service.dimension(player.serverLevel());
                 stream = new Stream(player, dimension, ++this.nextScope, radius, playerRate);
                 this.streams.put(player.getUUID(), stream);
                 LodChannel.send(player, new LodChannel.Scope(this.service.worldId, this.session,
                         stream.level.dimension().location(), stream.scope, radius));
             }
-            boolean mayQuery = lookups < MAX_METADATA_LOOKUPS_PER_TICK && this.tasks.get() < 32;
             stream.budget.tick(playerRate);
-            if (stream.clientReady && this.sendNext(player, stream, now, mayQuery)) lookups++;
+            if (stream.clientReady) ready.add(stream);
         }
-        this.streams.keySet().retainAll(online);
+        ready.sort(Comparator.comparingInt(stream ->
+                stream.directEpoch != 0 && !stream.visibleDemand.isEmpty() ? 0 : stream.directEpoch != 0 ? 1 : 2));
+        for (var stream : ready) {
+            boolean mayQuery = lookups < MAX_METADATA_LOOKUPS_PER_TICK && this.tasks.get() < 32;
+            if (this.sendNext(stream.player, stream, now, mayQuery)) lookups++;
+        }
+        var streams = this.streams.entrySet().iterator();
+        while (streams.hasNext()) {
+            var entry = streams.next();
+            if (online.contains(entry.getKey())) continue;
+            entry.getValue().directEpoch++;
+            streams.remove();
+        }
     }
 
     void publish(ServerLevel level, long[] changed) {
@@ -134,19 +152,29 @@ final class ServerLodStreams {
 
         if (stream.sections != null && stream.sections.isDone()) {
             var completed = completed(stream.sections);
-            if (completed != null) stream.ready.addAll(completed);
+            if (completed != null) {
+                stream.ready.addAll(completed);
+            } else if (epoch != 0) {
+                for (long key : stream.encoding) stream.ready.add(unavailable(stream, key));
+            }
             stream.sections = null;
+            stream.encoding = null;
         }
         while (!stream.ready.isEmpty()) {
             var ready = stream.ready.peekFirst();
-            if (LodSectionCursor.inWorldRange(ready.key(), center, stream.radius)) {
-                int bytes = ready.data().length + LodStreamBudget.SECTION_OVERHEAD_BYTES;
-                if (!stream.budget.canSend(bytes) || !this.budget.canSend(bytes)) break;
-                if (epoch == 0) LodChannel.send(player, ready);
-                else DirectLodChannel.send(player, new DirectLodChannel.Tile(epoch, ready));
-                stream.budget.sent(bytes);
-                this.budget.sent(bytes);
+            boolean inRange = LodSectionCursor.inWorldRange(ready.key(), center, stream.radius);
+            if (epoch == 0 && !inRange) {
+                stream.ready.removeFirst();
+                continue;
             }
+            if (!inRange && ready.version() != null) ready = unavailable(stream, ready.key());
+            int bytes = ready.data().length + LodStreamBudget.SECTION_OVERHEAD_BYTES
+                    + (epoch != 0 ? LodStreamBudget.DIRECT_EPOCH_BYTES : 0);
+            if (!stream.budget.canSend(bytes) || !this.budget.canSend(bytes)) break;
+            if (epoch == 0) LodChannel.send(player, ready);
+            else DirectLodChannel.send(player, new DirectLodChannel.Tile(epoch, ready));
+            stream.budget.sent(bytes);
+            this.budget.sent(bytes);
             stream.ready.removeFirst();
         }
         if (stream.sections == null && stream.ready.isEmpty() && !stream.requests.isEmpty() && mayQuery) {
@@ -154,11 +182,12 @@ final class ServerLodStreams {
             int count = 0;
             while (count < keys.length && !stream.requests.isEmpty()) {
                 long key = stream.requests.removeFirst();
-                if (LodSectionCursor.inWorldRange(key, center, stream.radius)) keys[count++] = key;
+                if (epoch != 0 || LodSectionCursor.inWorldRange(key, center, stream.radius)) keys[count++] = key;
             }
             int total = count;
             if (total > 0) {
-                stream.sections = this.submit(() -> encodeSections(stream, keys, total, epoch));
+                if (epoch != 0) stream.encoding = Arrays.copyOf(keys, total);
+                stream.sections = this.submit(() -> encodeSections(stream, keys, total, epoch, center));
                 return true;
             }
         }
@@ -170,6 +199,9 @@ final class ServerLodStreams {
 
         if (stream.offer != null && stream.offer.isDone()) {
             var offer = completed(stream.offer);
+            if (offer == null && epoch != 0) {
+                offer = new LodChannel.Offer(stream.scope, stream.batch, stream.querying, new TileVersion[stream.querying.length]);
+            }
             if (offer != null && offer.keys().length != 0) {
                 if (!this.sendOffer(player, stream, offer, now)) return false;
                 for (int i = 0; i < offer.keys().length; i++) {
@@ -177,9 +209,11 @@ final class ServerLodStreams {
                 }
                 if (!stream.offered.isEmpty()) stream.sentOffer = offer;
                 stream.offer = null;
+                stream.querying = null;
                 return false;
             }
             stream.offer = null;
+            stream.querying = null;
         }
 
         if (stream.offer == null && mayQuery && (stream.cursor != null || !stream.changes.isEmpty()
@@ -219,6 +253,7 @@ final class ServerLodStreams {
                     LodSectionCursor.preferVisible(keys, firstScanKey, total, center, player.getLookAngle());
                 }
                 long batch = ++stream.batch;
+                if (epoch != 0) stream.querying = Arrays.copyOf(keys, total);
                 stream.offer = this.submit(() -> offer(stream, keys, total, reconcile, batch, epoch, center));
                 return true;
             }
@@ -227,7 +262,8 @@ final class ServerLodStreams {
     }
 
     private boolean sendOffer(ServerPlayer player, Stream stream, LodChannel.Offer offer, long now) {
-        int bytes = offer.keys().length * 26 + 16;
+        int bytes = offer.keys().length * 26 + 16
+                + (stream.directEpoch != 0 ? LodStreamBudget.DIRECT_EPOCH_BYTES : 0);
         if (!stream.budget.canSend(bytes) || !this.budget.canSend(bytes)) return false;
         stream.waitUntil = now + 3_000_000_000L;
         if (stream.directEpoch == 0) LodChannel.send(player, offer);
@@ -277,9 +313,15 @@ final class ServerLodStreams {
             return;
         }
         if (epoch > stream.directEpoch) {
+            if (stream.directEpoch == 0) {
+                stream.budget.useDirectFrames();
+                this.budget.useDirectFrames();
+            }
             stream.directEpoch = epoch;
             stream.cursor = null;
             stream.offer = null;
+            stream.querying = null;
+            stream.encoding = null;
             stream.sentOffer = null;
             stream.offered.clear();
             stream.requests.clear();
@@ -314,7 +356,8 @@ final class ServerLodStreams {
     private static void requestPayloads(ServerPlayer player, Stream stream, LodChannel.Request request) {
         if (stream.batch != request.batch()) return;
         for (long key : request.keys()) {
-            if (stream.offered.remove(key) && LodSectionCursor.inWorldRange(key, player.chunkPosition(), stream.radius)) {
+            if (stream.offered.remove(key) && (stream.directEpoch != 0
+                    || LodSectionCursor.inWorldRange(key, player.chunkPosition(), stream.radius))) {
                 stream.requests.addLast(key);
             }
         }
@@ -345,16 +388,25 @@ final class ServerLodStreams {
         return new LodChannel.Offer(stream.scope, batch, Arrays.copyOf(offered, count), Arrays.copyOf(versions, count));
     }
 
-    private static ArrayDeque<LodChannel.Section> encodeSections(Stream stream, long[] keys, int count, long epoch) {
+    private static ArrayDeque<LodChannel.Section> encodeSections(Stream stream, long[] keys, int count, long epoch,
+                                                             ChunkPos center) {
         var sections = new ArrayDeque<LodChannel.Section>(count);
         for (int index = 0; index < count; index++) {
             if (stream.directEpoch != epoch) break;
             long key = keys[index];
-            var tile = stream.dimension.storage().wireTile(key);
-            if (tile == null) tile = encodeTile(stream, key);
+            WireTile tile = null;
+            if (epoch == 0 || validDirectKey(stream, key, center)) {
+                tile = stream.dimension.storage().wireTile(key);
+                if (tile == null) tile = encodeTile(stream, key);
+            }
             if (tile != null) sections.add(new LodChannel.Section(stream.scope, key, tile.version(), tile.data()));
+            else if (epoch != 0) sections.add(unavailable(stream, key));
         }
         return sections;
+    }
+
+    private static LodChannel.Section unavailable(Stream stream, long key) {
+        return new LodChannel.Section(stream.scope, key, null, EMPTY_PAYLOAD);
     }
 
     private static WireTile encodeTile(Stream stream, long key) {

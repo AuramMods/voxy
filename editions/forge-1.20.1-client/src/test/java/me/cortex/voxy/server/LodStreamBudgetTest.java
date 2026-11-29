@@ -29,4 +29,15 @@ class LodStreamBudgetTest {
         budget.sent(section);
         assertFalse(budget.canSend(1));
     }
+
+    @Test
+    void directStreamsAlsoAccumulateCreditForTheEpochHeader() {
+        var budget = new LodStreamBudget(64, 0);
+        budget.useDirectFrames();
+        int section = LodSectionCodec.MAX_COMPRESSED_BYTES + LodStreamBudget.SECTION_OVERHEAD_BYTES
+                + LodStreamBudget.DIRECT_EPOCH_BYTES;
+        for (int i = 0; i < 160; i++) budget.tick(64);
+        assertTrue(budget.canSend(section));
+        assertFalse(budget.canSend(section + 1));
+    }
 }

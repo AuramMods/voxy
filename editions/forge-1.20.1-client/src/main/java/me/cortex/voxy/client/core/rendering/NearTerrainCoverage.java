@@ -55,6 +55,21 @@ public final class NearTerrainCoverage {
         return this.transitions.containsKey(sectionKey(x, y, z));
     }
 
+    public boolean fullySubmitsTile(int x, int y, int z, int minY, int maxY) {
+        int now = clock(Util.getMillis());
+        for (int dy = 0; dy < 2; dy++) {
+            int sectionY = y + dy;
+            if ((sectionY + 1) * 16 <= minY || sectionY * 16 >= maxY) continue;
+            for (int dz = 0; dz < 2; dz++) {
+                for (int dx = 0; dx < 2; dx++) {
+                    int state = this.transitions.get(sectionKey(x + dx, sectionY, z + dz));
+                    if (state <= 0 || ((now - state) & TIME_MASK) < FADE_MS) return false;
+                }
+            }
+        }
+        return true;
+    }
+
     public boolean updateVisibility(int x, int y, int z, boolean inRange) {
         long key = sectionKey(x, y, z);
         int state = this.transitions.get(key);

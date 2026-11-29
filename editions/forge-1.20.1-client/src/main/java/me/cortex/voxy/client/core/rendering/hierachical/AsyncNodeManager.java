@@ -9,6 +9,7 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.function.LongConsumer;
 import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
 import me.cortex.voxy.client.TimingStatistics;
@@ -104,10 +105,13 @@ public class AsyncNodeManager {
     private final Long2ObjectOpenHashMap<Publication> publications = new Long2ObjectOpenHashMap<>();
     private LongPredicate directDemand;
     private ObjLongConsumer<Publication> directPublication;
+    private LongConsumer directDataArrival;
 
-    public void enableDirectTargets(LongPredicate demand, ObjLongConsumer<Publication> publication) {
+    public void enableDirectTargets(LongPredicate demand, ObjLongConsumer<Publication> publication,
+                                    LongConsumer dataArrival) {
         this.directDemand = demand;
         this.directPublication = publication;
+        this.directDataArrival = dataArrival;
         this.renderService.enableDirectTargets();
     }
 
@@ -937,6 +941,9 @@ public class AsyncNodeManager {
     }
 
     public void worldEvent(WorldSection section, int flags, int neighborMask) {
+        if (this.directDataArrival != null && (flags & WorldEngine.UPDATE_TYPE_BLOCK_BIT) != 0) {
+            this.directDataArrival.accept(section.key);
+        }
         this.router.forwardEvent(section, flags);
         if ((neighborMask & 1) != 0) this.router.triggerRemesh(WorldEngine.getWorldSectionId(section.lvl, section.x, section.y - 1, section.z));
         if ((neighborMask & 2) != 0) this.router.triggerRemesh(WorldEngine.getWorldSectionId(section.lvl, section.x, section.y + 1, section.z));

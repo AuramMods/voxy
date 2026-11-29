@@ -167,6 +167,7 @@ public class VoxyRenderSystem {
             glFinish();
 
             this.properties = RenderProperties.getRenderProperties();
+            this.nearTerrainCoverage = new NearTerrainCoverage();
             var backendFactory = getRenderBackendFactory();
             {
                 this.modelService = new ModelBakerySubsystem(world.getMapper());
@@ -191,9 +192,10 @@ public class VoxyRenderSystem {
 
                 var level = Minecraft.getInstance().level;
                 var network = me.cortex.voxy.client.network.ClientLodStream.directSession(world);
-                this.directTerrain = Boolean.getBoolean("voxy.experimental.directLod") && !VoxyCommon.IS_MINE_IN_ABYSS
+                this.directTerrain = me.cortex.voxy.client.network.ClientLodStream.DIRECT_TARGETS_ENABLED
                         && (network != null || Minecraft.getInstance().hasSingleplayerServer())
-                        ? new DirectLodTerrain(this.nodeManager, network, level.getMinBuildHeight(), level.getMaxBuildHeight())
+                        ? new DirectLodTerrain(this.nodeManager, network, this.nearTerrainCoverage,
+                                level.getMinBuildHeight(), level.getMaxBuildHeight())
                         : null;
                 this.nodeManager.start();
             }
@@ -231,7 +233,6 @@ public class VoxyRenderSystem {
                 this.setRenderDistance(VoxyConfig.CONFIG.sectionRenderDistance);
             }
 
-            this.nearTerrainCoverage = new NearTerrainCoverage();
             this.shadowTerrainCoverage = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.shadowPositionPatch() != null
                     ? new NearTerrainCoverage() : null;
 

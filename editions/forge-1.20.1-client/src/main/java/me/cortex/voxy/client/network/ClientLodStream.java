@@ -35,6 +35,9 @@ import java.util.concurrent.TimeUnit;
 
 @Mod.EventBusSubscriber(modid = "voxy", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientLodStream {
+    public static final boolean DIRECT_TARGETS_ENABLED = !Boolean.getBoolean("voxy.disableDirectLod")
+            && !VoxyCommon.IS_MINE_IN_ABYSS;
+
     private static volatile Context context;
     private static volatile LodChannel.Scope announced;
     private static ThreadPoolExecutor worker;
@@ -55,7 +58,6 @@ public final class ClientLodStream {
         private final LongOpenHashSet waiting = new LongOpenHashSet();
         private final Long2ObjectLinkedOpenHashMap<Data> data = new Long2ObjectLinkedOpenHashMap<>();
         private volatile long epoch = 1;
-        private long retryAfter;
 
         public enum Data { NEEDS_REQUEST, WAITING, PRESENT, UNAVAILABLE }
 
@@ -71,6 +73,7 @@ public final class ClientLodStream {
         private void result(long key, Data result) {
             this.waiting.remove(key);
             this.data.putAndMoveToLast(key, result);
+            if (result == Data.UNAVAILABLE) LodWorkTrace.section("directDataUnavailable", key, 0, -1);
             if (this.data.size() > MAX_TRACKED) this.data.removeFirst();
         }
 
@@ -79,8 +82,7 @@ public final class ClientLodStream {
             var iterator = this.waiting.iterator();
             while (iterator.hasNext()) {
                 long key = iterator.nextLong();
-                if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)
-                        || System.nanoTime() >= this.retryAfter) {
+                if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)) {
                     this.waiting.clear();
                     this.epoch++;
                     this.fetch(new long[0]);
@@ -98,8 +100,10 @@ public final class ClientLodStream {
         }
 
         public void fetch(long[] keys) {
-            if (this.waiting.isEmpty()) this.retryAfter = System.nanoTime() + TimeUnit.SECONDS.toNanos(8);
-            for (long key : keys) this.waiting.add(key);
+            for (long key : keys) {
+                this.waiting.add(key);
+                LodWorkTrace.section("directDemand", key, 0, -1);
+            }
             DirectLodChannel.send(new DirectLodChannel.Demand(this.epoch,
                     new LodChannel.Request(this.scope, DirectLodChannel.DEMAND, keys)));
         }
@@ -262,7 +266,7 @@ public final class ClientLodStream {
         var previous = context;
         if (previous != null && previous.scope.equals(scope)) return;
         var connection = minecraft.getConnection();
-        var direct = Boolean.getBoolean("voxy.experimental.directLod") && !VoxyCommon.IS_MINE_IN_ABYSS && connection != null
+        var direct = DIRECT_TARGETS_ENABLED && connection != null
                 && DirectLodChannel.available(connection.getConnection()) ? new DirectSession(scope.scope()) : null;
         context = new Context(scope, vanilla, remote, level.registryAccess(), world, storage, direct);
         previousPlan = null;
@@ -310,13 +314,18 @@ public final class ClientLodStream {
         } else if (message instanceof DirectLodChannel.Tile wrapped) {
             var tile = wrapped.tile();
             if (ready.scope.scope() != tile.scope() || !isCurrent(ready, wrapped.epoch())) return;
+            if (tile.version() == null) {
+                ready.direct.result(tile.key(), DirectSession.Data.UNAVAILABLE);
+                return;
+            }
             receivedBytes += tile.data().length;
             receivedTiles++;
             LodWorkTrace.section("payloadReceived", tile.key(), tile.data().length, -1);
             submit(ready, () -> {
-                if (!isCurrent(ready, wrapped.epoch()) || !accept(ready, tile, false)) return;
+                if (!isCurrent(ready, wrapped.epoch())) return;
+                var result = accept(ready, tile, false) ? DirectSession.Data.PRESENT : DirectSession.Data.UNAVAILABLE;
                 Minecraft.getInstance().execute(() -> {
-                    if (isCurrent(ready, wrapped.epoch())) ready.direct.result(tile.key(), DirectSession.Data.PRESENT);
+                    if (isCurrent(ready, wrapped.epoch())) ready.direct.result(tile.key(), result);
                 });
             });
         }

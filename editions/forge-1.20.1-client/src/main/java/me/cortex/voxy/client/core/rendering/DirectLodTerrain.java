@@ -12,6 +12,10 @@ import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
@@ -34,6 +38,7 @@ public final class DirectLodTerrain {
 
     private final AsyncNodeManager nodes;
     private final ClientLodStream.DirectSession network;
+    private final NearTerrainCoverage nearTerrain;
     private final int minY;
     private final int maxY;
     private final Thread planner;
@@ -48,6 +53,8 @@ public final class DirectLodTerrain {
 
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
     private final LodDrawCover cover = new LodDrawCover();
+    private final Set<Long> unavailable = ConcurrentHashMap.newKeySet();
+    private final ConcurrentLinkedQueue<Long> refreshed = new ConcurrentLinkedQueue<>();
     private final LongArrayList changedTiles = new LongArrayList();
     private GlBuffer maskBuffer = new GlBuffer(32, true);
     private final int[] waiting = new int[WorldEngine.MAX_LOD_LAYER + 1];
@@ -55,12 +62,14 @@ public final class DirectLodTerrain {
     private int stage = -1;
     private boolean masksDirty;
 
-    public DirectLodTerrain(AsyncNodeManager nodes, ClientLodStream.DirectSession network, int minY, int maxY) {
+    public DirectLodTerrain(AsyncNodeManager nodes, ClientLodStream.DirectSession network,
+                            NearTerrainCoverage nearTerrain, int minY, int maxY) {
         this.nodes = nodes;
         this.network = network;
+        this.nearTerrain = nearTerrain;
         this.minY = minY;
         this.maxY = maxY;
-        this.nodes.enableDirectTargets(key -> this.wanted.contains(key), this::publication);
+        this.nodes.enableDirectTargets(key -> this.wanted.contains(key), this::publication, this::dataArrived);
         this.planner = new Thread(this::planLoop, "Voxy LOD target planner");
         this.planner.setDaemon(true);
         this.planner.start();
@@ -100,17 +109,24 @@ public final class DirectLodTerrain {
         }
     }
 
+    private void dataArrived(long key) {
+        if (this.unavailable.remove(key)) this.refreshed.add(key);
+    }
+
     /** Called on the render thread after both geometry and node metadata reach the GPU. */
     private void publication(AsyncNodeManager.Publication publication, long key) {
         Tile previous = this.tiles.get(key);
         if (publication == AsyncNodeManager.Publication.REMOVED) {
             this.tiles.remove(key);
+            this.unavailable.remove(key);
             LodWorkTrace.section("directRemoved", key, 0, this.viewId);
             this.masksDirty |= previous == Tile.REMOVING;
             return;
         }
         if (previous == null || previous == Tile.REMOVING) return;
         if (previous == Tile.WAITING) this.waiting[WorldEngine.getLevel(key)]--;
+        if (publication == AsyncNodeManager.Publication.UNAVAILABLE) this.unavailable.add(key);
+        else this.unavailable.remove(key);
         this.tiles.put(key, switch (publication) {
             case MESH -> Tile.DRAWABLE;
             case EMPTY -> Tile.EMPTY;
@@ -148,6 +164,14 @@ public final class DirectLodTerrain {
             this.masksDirty |= this.cover.retain(selected.view::inRetentionRange);
         }
         if (this.current == null) return;
+        Long refreshedKey;
+        while ((refreshedKey = this.refreshed.poll()) != null) {
+            long key = refreshedKey;
+            if (this.tiles.get(key) != Tile.UNAVAILABLE) continue;
+            this.tiles.put(key, Tile.WAITING);
+            this.waiting[WorldEngine.getLevel(key)]++;
+            LodWorkTrace.section("directRetry", key, 0, this.viewId);
+        }
 
         boolean underPressure = this.tiles.size() > RETENTION_LIMIT
                 || this.nodes.getUsedGeometryCapacity() > this.nodes.getGeometryCapacity() * 3 / 4;
@@ -170,6 +194,7 @@ public final class DirectLodTerrain {
                 var tile = entry.getValue();
                 if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
                 if (tile == Tile.WAITING) this.waiting[WorldEngine.getLevel(key)]--;
+                this.unavailable.remove(key);
                 if (this.nodes.removeTopLevel(key)) entry.setValue(Tile.REMOVING);
                 else entries.remove();
                 this.masksDirty |= tile == Tile.DRAWABLE;
@@ -203,6 +228,9 @@ public final class DirectLodTerrain {
 
     private LodStageScheduler.State status(long key) {
         var tile = this.tiles.get(key);
+        if (tile == null && WorldEngine.getLevel(key) == 0 && this.hasVanillaCoverageWithFallback(key)) {
+            return LodStageScheduler.State.VANILLA;
+        }
         if (tile != null) {
             return switch (tile) {
                 case DRAWABLE -> LodStageScheduler.State.DRAWABLE;
@@ -218,6 +246,15 @@ public final class DirectLodTerrain {
             case PRESENT -> LodStageScheduler.State.NEEDS_MESH;
             case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
         };
+    }
+
+    private boolean hasVanillaCoverageWithFallback(long key) {
+        int x = WorldEngine.getX(key);
+        int y = WorldEngine.getY(key);
+        int z = WorldEngine.getZ(key);
+        // Keep a Voxy fallback before relying on vanilla coverage that may unload as the player moves.
+        return this.cover.at(x, y, z) != LodDrawCover.NO_COVER
+                && this.nearTerrain.fullySubmitsTile(x << 1, y << 1, z << 1, this.minY, this.maxY);
     }
 
     private void publish(long key) {
@@ -280,7 +317,7 @@ public final class DirectLodTerrain {
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MASK_BINDING, this.maskBuffer.id);
     }
 
-    public void addDebug(java.util.List<String> debug) {
+    public void addDebug(List<String> debug) {
         debug.add("Direct LOD stage " + this.stage + ", waiting " + Arrays.stream(this.waiting).sum() + ", resident " + this.tiles.size());
     }
 
