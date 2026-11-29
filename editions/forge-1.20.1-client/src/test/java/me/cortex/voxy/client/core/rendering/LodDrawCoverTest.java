@@ -35,6 +35,25 @@ class LodDrawCoverTest {
     }
 
     @Test
+    void clipsOnlyTheReplacedSubregionOfACoarseDraw() {
+        var cover = new LodDrawCover();
+        long coarse = WorldEngine.getWorldSectionId(4, -1, 0, 0);
+        cover.publish(coarse, true);
+        assertTrue(cover.partialMeshMasks().isEmpty());
+
+        int x = 13, y = 7, z = 4;
+        long fine = WorldEngine.getWorldSectionId(0, x - 16, y, z);
+        cover.publish(fine, true);
+        var masks = cover.partialMeshMasks();
+        assertEquals(1, masks.size());
+        var words = masks.get(coarse);
+        int bit = x + 16 * (z + 16 * y);
+        assertEquals(128, words.length);
+        assertEquals(4095, java.util.Arrays.stream(words).map(Integer::bitCount).sum());
+        assertEquals(0, words[bit >>> 5] & 1 << (bit & 31));
+    }
+
+    @Test
     void parentIsReleasedOnlyWhenItsLastRegionHasBeenReplaced() {
         var cover = new LodDrawCover();
         long coarse = WorldEngine.getWorldSectionId(1, 0, 0, 0);
