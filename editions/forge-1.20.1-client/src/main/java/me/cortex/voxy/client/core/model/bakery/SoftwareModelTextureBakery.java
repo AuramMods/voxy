@@ -319,6 +319,27 @@ public class SoftwareModelTextureBakery {
 
     private static final long SINGLE_FACE_OUTPUT_SIZE = (ModelFactory.MODEL_TEXTURE_SIZE
             * ModelFactory.MODEL_TEXTURE_SIZE) * 8;
+
+    /** Rasterizes only the resolved face, using the same atlas and projection as the base model. */
+    public synchronized void renderConnectedFace(ConnectedTextureModel.Face geometry, int face, long outputBuffer) {
+        this.opaqueVC.reset();
+        this.translucentVC.reset();
+        for (var quad : geometry.quads()) {
+            (quad.layer() == RenderType.translucent() ? this.translucentVC : this.opaqueVC)
+                    .quad(quad.quad(), quad.layer());
+        }
+        this.rasterFace(face, outputBuffer);
+    }
+
+    private void rasterFace(int face, long outputBuffer) {
+        this.rasterizer.setFaceCull(face == 1 || face == 2 || face == 4);
+        this.rasterizer.clear();
+        this.rasterizer.setBlending(false);
+        this.rasterizer.raster(VIEWS[face], this.opaqueVC);
+        this.rasterizer.setBlending(true);
+        this.rasterizer.raster(VIEWS[face], this.translucentVC);
+        UnsafeUtil.memcpy(this.rasterizer.getRawFramebuffer(), outputBuffer);
+    }
     // The outputBuffer layout is different from the non software rasterized
     // ModelTextureBakery
     // in this version the values are simply appended
@@ -367,14 +388,7 @@ public class SoftwareModelTextureBakery {
             if (!(this.opaqueVC.isEmpty() && this.translucentVC.isEmpty())) {// only render if there... is shit to
                                                                              // render
                 for (int i = 0; i < VIEWS.length; i++) {
-                    this.rasterizer.setFaceCull(i == 1 || i == 2 || i == 4);
-                    this.rasterizer.clear();
-                    this.rasterizer.setBlending(false);
-                    this.rasterizer.raster(VIEWS[i], this.opaqueVC);
-                    this.rasterizer.setBlending(true);
-                    this.rasterizer.raster(VIEWS[i], this.translucentVC);
-                    UnsafeUtil.memcpy(this.rasterizer.getRawFramebuffer(),
-                            outputBuffer + (SINGLE_FACE_OUTPUT_SIZE * i));
+                    this.rasterFace(i, outputBuffer + (SINGLE_FACE_OUTPUT_SIZE * i));
                 }
             }
         } else {// Is fluid, slow path :(
@@ -392,15 +406,7 @@ public class SoftwareModelTextureBakery {
                 anyTranslucent |= !this.translucentVC.isEmpty();
                 anyDiscard |= this.opaqueVC.anyDiscard;
 
-                this.rasterizer.setFaceCull(i == 1 || i == 2 || i == 4);
-
-                // The projection matrix
-                this.rasterizer.clear();
-                this.rasterizer.setBlending(false);
-                this.rasterizer.raster(VIEWS[i], this.opaqueVC);
-                this.rasterizer.setBlending(true);
-                this.rasterizer.raster(VIEWS[i], this.translucentVC);
-                UnsafeUtil.memcpy(this.rasterizer.getRawFramebuffer(), outputBuffer + (SINGLE_FACE_OUTPUT_SIZE * i));
+                this.rasterFace(i, outputBuffer + (SINGLE_FACE_OUTPUT_SIZE * i));
             }
         }
 

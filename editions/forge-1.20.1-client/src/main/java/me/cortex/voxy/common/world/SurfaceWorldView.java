@@ -8,6 +8,8 @@ import java.util.Objects;
 
 /** 建面任务共用的原始体素视图；只获取实际采样的邻段，不修改存储。 */
 public final class SurfaceWorldView implements AutoCloseable {
+    // Only LOD0 uses this sentinel. Its stored block, biome and light data leave bit 0 clear.
+    public static final long UNKNOWN_LOD0_VOXEL = 1L;
     // 横向各一段；纵向多留一段，供邻面和季节暴露判定读取上下原始值。
     private static final int CENTER = 22;
     private final WorldSection[] sections = new WorldSection[45];
@@ -61,6 +63,17 @@ public final class SurfaceWorldView implements AutoCloseable {
         if (section == null) return 0;
         int index = (x & 31) | ((z & 31) << 5) | ((y & 31) << 10);
         return this.resolve(section, index, raw(section, index));
+    }
+
+    /** Reads original LOD0 data while distinguishing missing inputs from stored air. */
+    public long getKnownLod0(int x, int y, int z) {
+        if (this.origin().lvl != 0) throw new IllegalStateException("Block model context requires LOD0");
+        var section = this.sectionAt(x >> 5, y >> 5, z >> 5);
+        if (section == null) return UNKNOWN_LOD0_VOXEL;
+        int index = (x & 31) | ((z & 31) << 5) | ((y & 31) << 10);
+        synchronized (section) {
+            return section.getSurfaceData().isUncoveredVoxel(index) ? UNKNOWN_LOD0_VOXEL : raw(section, index);
+        }
     }
 
     private long resolve(WorldSection section, int index, long current) {
