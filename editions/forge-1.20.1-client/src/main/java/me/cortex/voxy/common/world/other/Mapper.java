@@ -10,10 +10,12 @@ import me.cortex.voxy.common.world.other.Mapper.StateEntry;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import net.minecraft.nbt.NbtOps;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.datafix.DataFixers;
 import net.minecraft.util.datafix.fixes.References;
 import net.minecraft.world.level.BlockGetter;
@@ -31,6 +33,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.BitSet;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Random;
@@ -48,8 +51,11 @@ public class Mapper {
     private static final long SURFACE_CARRIER_MASK = SURFACE_CARRIER_FLAG | SURFACE_CARRIER_BLOCK_MASK;
     private static final int BLOCK_STATE_TYPE = 1;
     private static final int BIOME_TYPE = 2;
+    private static final ResourceLocation FLUX_GAS = new ResourceLocation("thaumaturge", "flux_gas");
 
     private final IMappingStorage storage;
+    private final Block excludedBlock;
+    private final BitSet excludedStoredIds = new BitSet();
     public static final long UNKNOWN_MAPPING = -1;
     public static final long AIR = 0;
 
@@ -65,7 +71,12 @@ public class Mapper {
     private Consumer<StateEntry> newStateCallback;
     private Consumer<BiomeEntry> newBiomeCallback;
     public Mapper(IMappingStorage storage) {
+        this(storage, BuiltInRegistries.BLOCK.getOptional(FLUX_GAS).orElse(null));
+    }
+
+    Mapper(IMappingStorage storage, Block excludedBlock) {
         this.storage = storage;
+        this.excludedBlock = excludedBlock;
         //Insert air since its a special entry (index 0)
         var airEntry = new StateEntry(0, Blocks.AIR.defaultBlockState());
         this.block2stateEntry.put(airEntry.state, airEntry);
@@ -163,6 +174,7 @@ public class Mapper {
                     sentryErrors.add(new Pair<>(entry.getValue(), id));
                     continue;
                 }
+                if (sentry.state.getBlock() == this.excludedBlock) this.excludedStoredIds.set(id);
                 sentries.add(sentry);
                 var oldEntry = this.block2stateEntry.putIfAbsent(sentry.state, sentry);
                 if (oldEntry != null) {
@@ -265,8 +277,9 @@ public class Mapper {
 
     //TODO:FIXME: IS VERY SLOW NEED TO MAKE IT LOCK FREE, or at minimum use a concurrent map
     public long getBaseId(byte light, BlockState state, Holder<Biome> biome) {
-        if (state.isAir()) return Byte.toUnsignedLong(light) <<56;//Special case and fast return for air, dont care about the biome
-        return composeMappingId(light, this.getIdForBlockState(state), this.getIdForBiome(biome));
+        int blockId = this.getIdForBlockState(state);
+        if (blockId == 0) return airWithLight(light);
+        return composeMappingId(light, blockId, this.getIdForBiome(biome));
     }
 
     public BlockState getBlockStateFromBlockId(int blockId) {
@@ -274,7 +287,7 @@ public class Mapper {
     }
 
     public int getIdForBlockState(BlockState state) {
-        if (state.isAir()) {
+        if (state.isAir() || state.getBlock() == this.excludedBlock) {
             return 0;
         }
         var mapping = this.block2stateEntry.get(state);
@@ -282,6 +295,22 @@ public class Mapper {
             mapping = this.registerNewBlockState(state);
         }
         return mapping.id;
+    }
+
+    /** Clears excluded legacy voxels while preserving their light and saved mapping IDs. */
+    public int clearExcludedStoredVoxels(long[] voxels) {
+        if (this.excludedStoredIds.isEmpty()) return 0;
+        int removed = 0;
+        for (int i = 0; i < voxels.length; i++) {
+            long voxel = voxels[i];
+            boolean carried = isSurfaceCarrier(voxel);
+            int id = carried ? (int) (voxel & SURFACE_CARRIER_BLOCK_MASK) : getBlockId(voxel);
+            if (this.excludedStoredIds.get(id)) {
+                voxels[i] = airWithLight(getLightId(voxel));
+                if (!carried) removed++;
+            }
+        }
+        return removed;
     }
 
     public int getBlockStateOpacity(long mappingId) {

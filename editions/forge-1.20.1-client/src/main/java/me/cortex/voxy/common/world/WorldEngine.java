@@ -78,7 +78,18 @@ public final class WorldEngine {
         this.ownsMapper = sharedMapper == null;
         this.mapper = this.ownsMapper ? new Mapper(storage) : sharedMapper;
         //5 cache size bits means that the section tracker has 32 separate maps that it uses
-        this.sectionTracker = new ActiveSectionTracker(6, storage::loadNewSection, this);
+        this.sectionTracker = new ActiveSectionTracker(6,
+                section -> this.filterLoadedSection(section, storage.loadNewSection(section)), this);
+    }
+
+    private int filterLoadedSection(WorldSection section, int status) {
+        if (status != 0) return status;
+        int removed = this.mapper.clearExcludedStoredVoxels(section._unsafeGetRawDataArray());
+        if (section.lvl == 0 && removed != 0) {
+            section.addNonEmptyBlockCount(-removed);
+            section.updateLvl0State();
+        }
+        return status;
     }
 
     public WorldSection acquireIfExists(int lvl, int x, int y, int z) {
@@ -110,7 +121,8 @@ public final class WorldEngine {
             synchronized (section) {
                 byte previous = section.getNonEmptyChildren();
                 boolean loadedHere = freshLoad.status >= 0;
-                int status = loadedHere ? freshLoad.status : this.storage.loadSection(section);
+                int status = loadedHere ? freshLoad.status
+                        : this.filterLoadedSection(section, this.storage.loadSection(section));
                 if (status != 0) return;
 
                 int flags = UPDATE_TYPE_BLOCK_BIT | UPDATE_TYPE_DONT_SAVE;
