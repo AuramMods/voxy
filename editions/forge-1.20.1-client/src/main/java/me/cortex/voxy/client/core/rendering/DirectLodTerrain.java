@@ -203,6 +203,15 @@ public final class DirectLodTerrain {
         LodStageScheduler.Batch primary = null;
         int capacity = 0;
         long now = System.nanoTime();
+        if (this.earlyDowngrade != LodStageScheduler.NO_DOWNGRADE) {
+            var tile = this.tiles.get(this.earlyDowngrade);
+            if (tile != Tile.WAITING) {
+                if ((tile == Tile.DRAWABLE || tile == Tile.EMPTY) && this.current.keys.contains(this.earlyDowngrade)) {
+                    this.nextDowngrade = now + DOWNGRADE_INTERVAL;
+                }
+                this.earlyDowngrade = LodStageScheduler.NO_DOWNGRADE;
+            }
+        }
         boolean restored = false;
         if (this.current.view == this.requested) {
             capacity = this.network == null ? 0 : this.network.capacity();
@@ -256,7 +265,7 @@ public final class DirectLodTerrain {
         int primaryFetches = this.network == null ? 0 : this.network.inFlightAt(this.stage);
         int primaryReserve = Math.max(0, LodStageScheduler.PRIMARY_BURST - primaryFetches);
         int previewFetchCapacity = Math.max(0, capacity - Math.min(primary.fetch().length, primaryReserve));
-        boolean allowDowngrade = now - this.nextDowngrade >= 0 && this.tiles.get(this.earlyDowngrade) != Tile.WAITING;
+        boolean allowDowngrade = now - this.nextDowngrade >= 0 && this.earlyDowngrade == LodStageScheduler.NO_DOWNGRADE;
         var preview = LodStageScheduler.lookahead(this.current.plan, this.stage, this::status,
                 key -> !this.cover.covers(key), allowDowngrade ? this::isLateDowngrade : null,
                 adjacentFetches, adjacentBuilds, previewFetchCapacity);
