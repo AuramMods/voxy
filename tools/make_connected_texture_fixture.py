@@ -15,6 +15,14 @@ BLOCKS = (
     ("thaumaturge_glass", "thaumaturge:warded_glass"),
 )
 
+TINKERS_BLOCKS = (
+    ("clear_glass", "tconstruct:clear_glass"),
+    ("seared_glass", "tconstruct:seared_glass"),
+    ("scorched_glass", "tconstruct:scorched_glass"),
+    ("stained_glass", "tconstruct:blue_clear_stained_glass"),
+    ("clear_glass_pane", "tconstruct:clear_glass_pane"),
+)
+
 # X and Y offsets from (0, 160) at negative and positive voxel coordinates.
 # Include a solid patch, a missing diagonal, a concave edge, and an isolated block.
 PANEL = (
@@ -27,13 +35,13 @@ PANEL = (
 )
 
 
-def build_functions():
+def build_functions(blocks):
     setup = [
         "fill -12 154 -20 27 167 20 minecraft:air",
         "fill -12 155 -20 27 155 20 minecraft:smooth_stone",
     ]
     functions = {}
-    for index, (name, block) in enumerate(BLOCKS):
+    for index, (name, block) in enumerate(blocks):
         z = -13 + 6 * index
         for row, pattern in enumerate(PANEL):
             y = 163 - row
@@ -60,18 +68,20 @@ def build_functions():
     return functions
 
 
-def write_fixture(destination):
+def write_fixture(destination, blocks):
     def write(archive, name, content):
         archive.writestr(ZipInfo(name), content, compress_type=ZIP_DEFLATED)
 
     with ZipFile(destination, "x") as archive:
         metadata = {"pack": {"pack_format": 15, "description": "Voxy LOD0 connected-texture fixture"}}
         write(archive, "pack.mcmeta", json.dumps(metadata, indent=2) + "\n")
-        for name, commands in build_functions().items():
+        for name, commands in build_functions(blocks).items():
             write(archive, f"data/voxy_ctm_qa/functions/{name}.mcfunction", "\n".join(commands) + "\n")
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("destination", type=Path, help="New output .zip file")
-    write_fixture(cli.parse_args().destination)
+    cli.add_argument("--tinkers", action="store_true", help="Use Tinkers' Construct glass and panes")
+    args = cli.parse_args()
+    write_fixture(args.destination, TINKERS_BLOCKS if args.tinkers else BLOCKS)

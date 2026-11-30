@@ -93,7 +93,15 @@ public class RenderDataFactory {
         private void putBlock(int voxelIndex, int face, long data) {
             if (RenderDataFactory.this.connectedFacesActive) {
                 int variant = Short.toUnsignedInt(RenderDataFactory.this.connectedFaces[voxelIndex * 6 + face]);
-                if (variant != 0) data = replaceFaceModel(data, variant);
+                if (variant != 0) {
+                    long metadata = RenderDataFactory.this.modelMan.getModelMetadataFromClientId(variant);
+                    // A fully surrounded glass tile can bake to a completely transparent face.
+                    if (!ModelQueries.faceExists(metadata, face)) {
+                        this.skip(1);
+                        return;
+                    }
+                    data = replaceFaceModel(data, variant);
+                }
             }
             this.putNext(data);
         }

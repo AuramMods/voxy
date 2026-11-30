@@ -8,6 +8,13 @@ result in the test world's `datapacks` directory.
 python3 tools/make_connected_texture_fixture.py /tmp/voxy_ctm_qa.zip
 ```
 
+For the Mantle fixture, use Tinkers' Construct 3.11.2.166 and Mantle 1.11.97
+and pass `--tinkers`. This places clear, seared, scorched and blue stained
+glass, plus clear glass panes. Check that the clear tiles have no seams in
+the interior and that stained glass keeps its translucent tint. The edit
+functions use the panel names `clear_glass`, `seared_glass`, `scorched_glass`,
+`stained_glass` and `clear_glass_pane`.
+
 1. Run `/reload`, then `/function voxy_ctm_qa:setup`. The setup replaces
    blocks in the test site's bounding box near world coordinates `0 160 0`.
 2. Run `/function voxy_ctm_qa:view/near`. Capture the vanilla reference with

@@ -19,7 +19,8 @@ public final class ConnectedTextureModel {
     private static final Set<String> CONTEXTUAL_MODELS = Set.of(
             "com.simibubi.create.foundation.block.connected.CTModel",
             "net.joefoxe.hexerei.block.connected.CTModel",
-            "com.leclowndu93150.thaumaturge.client.model.connected.AbstractConnectedModel");
+            "com.leclowndu93150.thaumaturge.client.model.connected.AbstractConnectedModel",
+            "slimeknights.mantle.client.model.connected.ConnectedModel$Baked");
     private static final Direction[] SIDES = {
             Direction.DOWN, Direction.UP, Direction.NORTH, Direction.SOUTH, Direction.WEST, Direction.EAST, null
     };
