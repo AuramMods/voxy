@@ -2,6 +2,7 @@ package me.cortex.voxy.server;
 
 import org.junit.jupiter.api.Test;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -31,12 +32,57 @@ class ServerLodEditsTest {
     @Test
     void failedEditsStayBackedOffEvenAfterNewChanges() {
         var edit = new ServerLodEdits.Pending(100);
-        edit.retryAt = 220;
+        edit.retryAfterFailure(120);
         edit.changed(130);
 
         assertFalse(edit.ready(219, true));
         assertFalse(edit.ready(219, false));
         assertTrue(edit.ready(220, true));
         assertTrue(edit.ready(220, false));
+    }
+
+    @Test
+    void unavailableColumnsUseIncreasingDelayWithACap() {
+        var edit = new ServerLodEdits.Pending(100);
+        edit.writingStamp = edit.stamp;
+        int now = 110;
+        for (int delay : new int[] {100, 200, 400, 800, 1200, 1200}) {
+            edit.deferUnavailable(now);
+            assertFalse(edit.canRetry(now + delay - 1));
+            assertTrue(edit.canRetry(now + delay));
+            now += delay;
+        }
+
+        edit.deferUnavailable(now);
+        assertFalse(edit.canRetry(now));
+        edit.chunkAvailable();
+        assertTrue(edit.canRetry(now));
+        edit.writingStamp = edit.stamp;
+        edit.deferUnavailable(now);
+        assertEquals(now + 100, edit.retryAt);
+    }
+
+    @Test
+    void saveOrLoadDuringTheDiskReadPreventsAStaleMissFromDelayingTheEdit() {
+        var edit = new ServerLodEdits.Pending(100);
+        edit.writingStamp = edit.stamp;
+        edit.readingSaved = true;
+
+        edit.chunkAvailable();
+        assertEquals(edit.writingStamp + 1, edit.stamp);
+        edit.deferUnavailable(120);
+        assertTrue(edit.canRetry(120));
+    }
+
+    @Test
+    void aRealFailureKeepsItsBackoffWhenTheChunkBecomesAvailable() {
+        var edit = new ServerLodEdits.Pending(100);
+        edit.writingStamp = edit.stamp;
+        edit.deferUnavailable(110);
+        edit.retryAfterFailure(220);
+
+        edit.chunkAvailable();
+        assertFalse(edit.canRetry(319));
+        assertTrue(edit.canRetry(320));
     }
 }

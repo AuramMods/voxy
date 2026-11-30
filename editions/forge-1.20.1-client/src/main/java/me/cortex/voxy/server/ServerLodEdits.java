@@ -9,6 +9,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
@@ -26,8 +27,14 @@ final class ServerLodEdits {
     private static final int DISTANT_MAX_DELAY_TICKS = 200;
     private static final int DISTANT_WRITE_INTERVAL_TICKS = 4;
     private static final int RETRY_TICKS = 100;
+    private static final int MAX_UNAVAILABLE_RETRY_TICKS = 1200;
 
     private record Column(ServerLevel level, long position) {}
+
+    private record WriteResult(long[] changed, boolean unavailable) {
+        private static final WriteResult SUPERSEDED = new WriteResult(null, false);
+        private static final WriteResult UNAVAILABLE = new WriteResult(null, true);
+    }
 
     static final class Pending {
         final AtomicBoolean relit = new AtomicBoolean();
@@ -35,8 +42,10 @@ final class ServerLodEdits {
         int firstAt;
         int lastAt;
         int retryAt;
+        int unavailableDelay;
+        boolean readingSaved;
         long writingStamp;
-        CompletableFuture<long[]> write;
+        CompletableFuture<WriteResult> write;
 
         Pending(int now) {
             this.firstAt = now;
@@ -55,6 +64,27 @@ final class ServerLodEdits {
 
         boolean canRetry(int now) {
             return this.retryAt == 0 || now - this.retryAt >= 0;
+        }
+
+        void deferUnavailable(int now) {
+            if (this.writingStamp != this.stamp) return;
+            this.unavailableDelay = Math.min(MAX_UNAVAILABLE_RETRY_TICKS,
+                    Math.max(RETRY_TICKS, this.unavailableDelay * 2));
+            this.retryAt = now + this.unavailableDelay;
+        }
+
+        void chunkAvailable() {
+            // A load or save during a disk read can make that read obsolete.
+            if (this.readingSaved || this.unavailableDelay != 0) this.stamp++;
+            if (this.unavailableDelay != 0) {
+                this.unavailableDelay = 0;
+                this.retryAt = 0;
+            }
+        }
+
+        void retryAfterFailure(int now) {
+            this.unavailableDelay = 0;
+            this.retryAt = now + RETRY_TICKS;
         }
     }
 
@@ -119,6 +149,11 @@ final class ServerLodEdits {
         return this.pending.containsKey(new Column(level, position));
     }
 
+    void chunkAvailable(ServerLevel level, long position) {
+        var edit = this.pending.get(new Column(level, position));
+        if (edit != null) edit.chunkAvailable();
+    }
+
     void tick(int now) {
         this.tick(now, false);
     }
@@ -134,18 +169,21 @@ final class ServerLodEdits {
                 if (!edit.write.isDone()) continue;
                 this.inFlight--;
                 try {
-                    var changed = edit.write.join();
+                    var result = edit.write.join();
+                    if (result.unavailable()) edit.deferUnavailable(now);
+                    var changed = result.changed();
                     if (changed != null) this.service.publish(column.level, changed);
                     if (changed != null && edit.writingStamp == edit.stamp) {
                         this.pending.remove(column, edit);
                         continue;
                     }
                 } catch (RuntimeException failure) {
-                    edit.retryAt = now + RETRY_TICKS;
+                    edit.retryAfterFailure(now);
                     Logger.warn("Voxy could not refresh an edited column at " + new ChunkPos(column.position)
                             + " in " + column.level.dimension().location() + ": " + failure);
                 }
                 edit.write = null;
+                edit.readingSaved = false;
             }
             if (this.inFlight >= MAX_WRITES || !edit.canRetry(now) || (!flushing && !edit.ready(now, true))) continue;
             boolean near = flushing || isNearPlayer(column);
@@ -205,10 +243,15 @@ final class ServerLodEdits {
         var column = new Column(level, chunk.getPos().toLong());
         var edit = this.pending.get(column);
         int now = level.getServer().getTickCount();
-        // Distant unloads use the saved-chunk path when their coalescing window expires.
-        if (edit != null && edit.write == null && this.inFlight < MAX_WRITES && edit.canRetry(now)
-                && chunk.isLightCorrect() && isNearPlayer(column)) {
-            this.trySchedule(column, edit, chunk, now);
+        if (edit == null || !chunk.isLightCorrect()) return;
+        edit.chunkAvailable();
+        if (edit.write != null || !edit.canRetry(now)) return;
+        boolean near = isNearPlayer(column);
+        // Prefer the final live snapshot when there is room in the regular write budget.
+        if (near && this.inFlight < MAX_WRITES) this.trySchedule(column, edit, chunk, now);
+        if (!near && this.inFlight < MAX_WRITES - 1 && now >= this.nextDistantWrite
+                && this.trySchedule(column, edit, chunk, now)) {
+            this.nextDistantWrite = now + DISTANT_WRITE_INTERVAL_TICKS;
         }
     }
 
@@ -219,7 +262,7 @@ final class ServerLodEdits {
             edit.retryAt = 0;
             return true;
         } catch (RuntimeException failure) {
-            edit.retryAt = now + RETRY_TICKS;
+            edit.retryAfterFailure(now);
             Logger.warn("Voxy could not snapshot an edited column at " + new ChunkPos(column.position) + ": " + failure);
             return false;
         }
@@ -229,23 +272,26 @@ final class ServerLodEdits {
         var dimension = this.service.dimension(column.level);
         long stamp = edit.stamp;
         edit.writingStamp = stamp;
-        CompletableFuture<ServerChunkSnapshot> snapshot;
+        CompletableFuture<Optional<ServerChunkSnapshot>> snapshot;
         if (chunk != null) {
-            snapshot = CompletableFuture.completedFuture(ServerChunkSnapshot.fromLive(column.level, chunk));
+            snapshot = CompletableFuture.completedFuture(Optional.of(ServerChunkSnapshot.fromLive(column.level, chunk)));
+            edit.unavailableDelay = 0;
         } else {
             var position = new ChunkPos(column.position);
             var map = (AccessorChunkMap) column.level.getChunkSource().chunkMap;
-            snapshot = map.voxy$readSavedChunk(position).thenApplyAsync(saved -> saved
-                    .flatMap(tag -> ServerChunkSnapshot.fromSaved(column.level, position, tag))
-                    .orElseThrow(() -> new IllegalStateException("The edited chunk is not accessible yet")), this.worker);
+            snapshot = map.voxy$readSavedChunk(position).thenApplyAsync(saved ->
+                    saved.flatMap(tag -> ServerChunkSnapshot.fromSaved(column.level, position, tag)), this.worker);
         }
+        edit.readingSaved = chunk == null;
         edit.write = snapshot.thenApplyAsync(data -> {
-            if (edit.stamp != stamp || edit.relit.get()) return null;
-            try (var prepared = this.service.voxelize(data, dimension)) {
+            if (edit.stamp != stamp || edit.relit.get()) return WriteResult.SUPERSEDED;
+            if (data.isEmpty()) return WriteResult.UNAVAILABLE;
+            try (var prepared = this.service.voxelize(data.orElseThrow(), dimension)) {
                 synchronized (dimension) {
-                    if (edit.stamp != stamp || edit.relit.get()) return null;
-                    return ServerColumnWriter.commit(dimension.world(), dimension.storage(), prepared,
+                    if (edit.stamp != stamp || edit.relit.get()) return WriteResult.SUPERSEDED;
+                    var changed = ServerColumnWriter.commit(dimension.world(), dimension.storage(), prepared,
                             () -> edit.stamp == stamp && !edit.relit.get());
+                    return changed == null ? WriteResult.SUPERSEDED : new WriteResult(changed, false);
                 }
             }
         }, this.worker);

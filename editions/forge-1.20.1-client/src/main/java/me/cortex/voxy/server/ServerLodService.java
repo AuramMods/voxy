@@ -14,10 +14,12 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.ChunkStatus;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.LevelResource;
 import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.event.level.ChunkDataEvent;
 import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.event.level.LevelEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
@@ -205,6 +207,26 @@ public final class ServerLodService implements AutoCloseable {
         if (terrain != null && terrain.dimension().equals(level.dimension()) && changed.length != 0) {
             terrain.queueRefresh(changed);
         }
+    }
+
+    @SubscribeEvent
+    public static void onChunkLoad(ChunkEvent.Load event) {
+        if (event.getLevel() instanceof ServerLevel level && event.getChunk() instanceof LevelChunk chunk) {
+            chunkAvailable(level, chunk.getPos().toLong());
+        }
+    }
+
+    @SubscribeEvent
+    public static void onChunkSave(ChunkDataEvent.Save event) {
+        if (event.getLevel() instanceof ServerLevel level && event.getChunk().getStatus() == ChunkStatus.FULL) {
+            chunkAvailable(level, event.getChunk().getPos().toLong());
+        }
+    }
+
+    private static void chunkAvailable(ServerLevel level, long position) {
+        var server = level.getServer();
+        var service = forServer(server);
+        if (service != null && server.isSameThread()) service.edits.chunkAvailable(level, position);
     }
 
     @SubscribeEvent
