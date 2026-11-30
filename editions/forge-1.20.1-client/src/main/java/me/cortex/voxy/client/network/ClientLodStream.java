@@ -54,8 +54,10 @@ public final class ClientLodStream {
     /** Render-thread state for one negotiated world scope. Payloads are verified on the cache worker. */
     public static final class DirectSession {
         private static final int MAX_TRACKED = 32_768;
+        private static final long[] NO_SECTIONS = {};
         private final long scope;
         private final LongOpenHashSet waiting = new LongOpenHashSet();
+        private final LongOpenHashSet waitingConnected = new LongOpenHashSet();
         private final Long2ObjectLinkedOpenHashMap<Data> data = new Long2ObjectLinkedOpenHashMap<>();
         private volatile long epoch = 1;
 
@@ -72,6 +74,7 @@ public final class ClientLodStream {
 
         private void result(long key, Data result) {
             this.waiting.remove(key);
+            this.waitingConnected.remove(key);
             this.data.putAndMoveToLast(key, result);
             if (result == Data.UNAVAILABLE) LodWorkTrace.section("directDataUnavailable", key, 0, -1);
             if (this.data.size() > MAX_TRACKED) this.data.removeFirst();
@@ -81,7 +84,8 @@ public final class ClientLodStream {
             int count = 0;
             var iterator = this.waiting.iterator();
             while (iterator.hasNext()) {
-                if (WorldEngine.getLevel(iterator.nextLong()) == detail) count++;
+                long key = iterator.nextLong();
+                if (!this.waitingConnected.contains(key) && WorldEngine.getLevel(key) == detail) count++;
             }
             return count;
         }
@@ -91,13 +95,15 @@ public final class ClientLodStream {
             var iterator = this.waiting.iterator();
             while (iterator.hasNext()) {
                 long key = iterator.nextLong();
+                if (this.waitingConnected.contains(key)) continue;
                 if (!desired.contains(key) || (detail >= 0 && WorldEngine.getLevel(key) > detail)) lowPriority++;
             }
             // Keep useful transfers when a moving view only invalidates a minority of the batch.
             if (lowPriority <= lookaheadLimit || lowPriority * 2 <= this.waiting.size()) return false;
             this.waiting.clear();
+            this.waitingConnected.clear();
             this.epoch++;
-            this.fetch(new long[0]);
+            this.fetch(NO_SECTIONS, NO_SECTIONS);
             return true;
         }
 
@@ -109,10 +115,15 @@ public final class ClientLodStream {
             return LodChannel.MAX_OFFER - this.waiting.size();
         }
 
-        public void fetch(long[] keys) {
+        public int connectedInFlight() {
+            return this.waitingConnected.size();
+        }
+
+        public void fetch(long[] keys, long[] connected) {
+            for (long key : connected) this.waitingConnected.add(key);
             for (long key : keys) {
                 this.waiting.add(key);
-                LodWorkTrace.section("directDemand", key, 0, -1);
+                LodWorkTrace.section(this.waitingConnected.contains(key) ? "directConnectedDemand" : "directDemand", key, 0, -1);
             }
             DirectLodChannel.send(new DirectLodChannel.Demand(this.epoch,
                     new LodChannel.Request(this.scope, DirectLodChannel.DEMAND, keys)));

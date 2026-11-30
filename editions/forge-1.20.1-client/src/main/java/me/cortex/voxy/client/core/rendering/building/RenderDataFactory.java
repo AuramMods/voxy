@@ -1,9 +1,14 @@
 package me.cortex.voxy.client.core.rendering.building;
 
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntArrayList;
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.client.core.model.IdNotYetComputedException;
 import me.cortex.voxy.client.core.model.ModelFactory;
 import me.cortex.voxy.client.core.model.ModelQueries;
+import me.cortex.voxy.client.core.model.bakery.ConnectedTextureModel;
+import me.cortex.voxy.client.core.model.bakery.Lod0ModelView;
+import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.core.util.ScanMesher2D;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.MemoryBuffer;
@@ -16,6 +21,8 @@ import me.cortex.voxy.commonImpl.VoxyCommon;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /** 1.20.1 Forge 的区段网格构建器；输出缓冲布局与主版本保持一致。 */
 public class RenderDataFactory {
@@ -35,6 +42,13 @@ public class RenderDataFactory {
 
     private final WorldEngine world;
     private final ModelFactory modelMan;
+    private final SectionUpdateRouter watcher;
+    private final Lod0ModelView connectedView;
+    private final IntArrayList connectedVoxels = new IntArrayList();
+    private static final Set<Class<?>> LOGGED_CONNECTED_MODEL_ERRORS = ConcurrentHashMap.newKeySet();
+    private short[] connectedFaces;
+    private boolean connectedFacesActive;
+    private static final long QUAD_MODEL_MASK = 0xffffL << 26;
 
     //private final long[] sectionData = new long[32*32*32*2];
     private final long[] sectionData = new long[32*32*32*2];
@@ -75,6 +89,14 @@ public class RenderDataFactory {
         public int auxiliaryPosition = 0;
         public boolean doAuxiliaryFaceOffset = true;
         public int axis = 0;//Y,Z,X
+
+        private void putBlock(int voxelIndex, int face, long data) {
+            if (RenderDataFactory.this.connectedFacesActive) {
+                int variant = Short.toUnsignedInt(RenderDataFactory.this.connectedFaces[voxelIndex * 6 + face]);
+                if (variant != 0) data = replaceFaceModel(data, variant);
+            }
+            this.putNext(data);
+        }
 
         //Note x, z are in top right
         @Override
@@ -200,16 +222,23 @@ public class RenderDataFactory {
         }
     }
 
+    static long replaceFaceModel(long quad, int modelId) {
+        return (quad & ~QUAD_MODEL_MASK) | ((long) modelId << 26);
+    }
+
     private final Mesher blockMesher = new Mesher();
     private final Mesher secondaryBlockMesher = new Mesher();
 
-    public RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets) {
-        this(world, modelManager, emitMeshlets, false);
+    public RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets, SectionUpdateRouter watcher) {
+        this(world, modelManager, emitMeshlets, false, watcher);
     }
     /** 创建并复用区段建面工作区；所有数组均属于当前构建线程。 */
-    public RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets, boolean generateOccupancy) {
+    private RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets, boolean generateOccupancy,
+                              SectionUpdateRouter watcher) {
         this.world = world;
         this.modelMan = modelManager;
+        this.watcher = watcher;
+        this.connectedView = this.modelMan.createConnectedWorldView(this.surfaceView);
         if (generateOccupancy && BUILD_OCCUPANCY_SET) {
             this.occupancy = new OccupancySet();
         } else {
@@ -422,6 +451,7 @@ public class RenderDataFactory {
         final var rawModelIds = this.modelMan._unsafeRawAccess();
         final var coverage = section.getSurfaceData();
         final boolean partialLod = section.lvl != 0 && coverage.mode() == 2;
+        final boolean findConnectedModels = section.lvl == 0 && this.modelMan.hasConnectedModels();
         long opaque = 0;
         long notEmpty = 0;
         long pureFluid = 0;
@@ -438,7 +468,8 @@ public class RenderDataFactory {
                             ? UNKNOWN_AIR : (block & (0xFFL << 56)) >>> 1;
                     sectionData[i * 2 + 1] = 0;
                 } else {
-                    int modelId = rawModelIds[this.trackModelInput(Mapper.getBlockId(block))];
+                    int blockId = this.trackModelInput(Mapper.getBlockId(block));
+                    int modelId = rawModelIds[blockId];
                     if (modelId == -1) {//Failed, so just return error
                         return Mapper.getBlockId(block) | (1 << 31);
                     }
@@ -446,6 +477,7 @@ public class RenderDataFactory {
                         sectionData[i * 2] = (block & (0xFFL << 56)) >>> 1;
                         sectionData[i * 2 + 1] = 0;
                     } else {
+                        if (findConnectedModels && this.modelMan.connectedModel(blockId) != null) this.connectedVoxels.add(i);
                         //TODO: cache the results of this, then link it to `block` do same optimization as SaveLoadSystem3
 
                         long modelMetadata = this.modelMan.getModelMetadataFromClientId(modelId);
@@ -480,6 +512,52 @@ public class RenderDataFactory {
             }
         }
         return neighborAcquireMskAndFlags;
+    }
+
+    private void prepareConnectedFaces(WorldSection section) {
+        if (section.lvl != 0) return;
+        if (this.connectedVoxels.isEmpty()) {
+            this.watcher.trackConnectedNeighbors(section.key, 0, 0);
+            return;
+        }
+        // Register before access so an arrival concurrent with the build invalidates its result.
+        this.watcher.trackConnectedNeighbors(section.key, SectionUpdateRouter.ALL_CONNECTED_NEIGHBORS, 0);
+        this.connectedView.beginSection();
+        if (this.connectedFaces == null) this.connectedFaces = new short[WorldSection.SECTION_VOLUME * 6];
+        else Arrays.fill(this.connectedFaces, (short) 0);
+        ModelFactory.ConnectedFaceVariant pending = null;
+        int resolved = 0;
+        for (int i = 0; i < this.connectedVoxels.size(); i++) {
+            int index = this.connectedVoxels.getInt(i);
+            var block = this.modelMan.connectedModel(Mapper.getBlockId(this.rawSectionData[index]));
+            if (block == null) continue;
+            ConnectedTextureModel.Face[] faces;
+            try {
+                faces = ConnectedTextureModel.resolve(block.model(), block.state(), this.connectedView, index);
+            } catch (RuntimeException exception) {
+                if (LOGGED_CONNECTED_MODEL_ERRORS.add(block.model().getClass())) {
+                    Logger.warn("Could not resolve a connected-texture model in Voxy", block.model().getClass().getName(), exception);
+                }
+                continue;
+            }
+            if (faces == null) continue;
+            int baseModelId = (int) ((this.sectionData[index * 2] & QUAD_MODEL_MASK) >>> 26);
+            for (int face = 0; face < faces.length; face++) {
+                var variant = this.modelMan.requestConnectedFace(block, baseModelId, face, faces[face]);
+                if (variant == null) continue;
+                int modelId = variant.modelId();
+                if (modelId == ModelFactory.ConnectedFaceVariant.PENDING) {
+                    if (pending == null) pending = variant;
+                } else if (modelId > 0) {
+                    this.connectedFaces[index * 6 + face] = (short) modelId;
+                    resolved++;
+                }
+            }
+        }
+        this.watcher.trackConnectedNeighbors(section.key, this.connectedView.sampledSections(), this.connectedView.missingSections());
+        if (pending != null) throw new IdNotYetComputedException(pending);
+        this.connectedFacesActive = resolved != 0;
+        LodWorkTrace.section("connectedLod0Faces", section.key, resolved, this.connectedView.missingSections());
     }
 
     private static int getNeighborMsk(long notEmpty, int i) {
@@ -684,9 +762,9 @@ public class RenderDataFactory {
         return true;
     }
 
-    private static void meshNonOpaqueFace(int face, long quad, long meta, long neighborQuad, long neighborMeta, Mesher mesher) {
+    private static void meshNonOpaqueFace(int index, int face, long quad, long meta, long neighborQuad, long neighborMeta, Mesher mesher) {
         if (shouldMeshNonOpaqueBlockFace(face, quad, meta, neighborQuad, neighborMeta)) {
-            mesher.putNext(applyQuadLight(
+            mesher.putBlock(index, face, applyQuadLight(
                     (long) (face&1) |
                     (quad&~LM) |
                     ((ModelQueries.faceUsesSelfLighting(meta, face)?quad:neighborQuad) & LM),
@@ -761,7 +839,7 @@ public class RenderDataFactory {
                             }
                         }
 
-                        this.blockMesher.putNext(
+                        this.blockMesher.putBlock(iA >> 1, (axis << 1) | facingForward,
                             applyQuadLight(
                                 ((long) facingForward) |//Facing
                                 (selfModel&~LM) |
@@ -835,7 +913,7 @@ public class RenderDataFactory {
                             }
                         }
 
-                        this.blockMesher.putNext(applyQuadLight(
+                        this.blockMesher.putBlock(idx, (axis << 1) | side, applyQuadLight(
                                 ((side == 0) ? 0L : 1L) |
                                 (A&~LM) |
                                 outerOpaqueFaceLight(neighborId, idx),
@@ -1073,8 +1151,8 @@ public class RenderDataFactory {
                         long A = this.sectionData[idx * 2];
                         long B = this.sectionData[idx * 2+1];
 
-                        meshNonOpaqueFace((axis<<1)|0, A, B, this.sectionData[(idx-skipAmount)*2], this.sectionData[(idx-skipAmount)*2+1], this.secondaryBlockMesher);//-
-                        meshNonOpaqueFace((axis<<1)|1, A, B, this.sectionData[(idx+skipAmount)*2], this.sectionData[(idx+skipAmount)*2+1], this.blockMesher);//+
+                        meshNonOpaqueFace(idx, (axis<<1)|0, A, B, this.sectionData[(idx-skipAmount)*2], this.sectionData[(idx-skipAmount)*2+1], this.secondaryBlockMesher);//-
+                        meshNonOpaqueFace(idx, (axis<<1)|1, A, B, this.sectionData[(idx+skipAmount)*2], this.sectionData[(idx+skipAmount)*2+1], this.blockMesher);//+
                     }
                 }
                 this.blockMesher.endRow();
@@ -1161,7 +1239,7 @@ public class RenderDataFactory {
 
                         //TODO: LIGHTING
                         if (ModelQueries.faceExists(Am, (axis<<1)|1) && ((side==1&&!fail) || (side==0&&!failB))) {
-                            this.blockMesher.putNext(applyQuadLight(
+                            this.blockMesher.putBlock(idx, (axis << 1) | 1, applyQuadLight(
                                     (long) (false ? 0L : 1L) |
                                     A |
                                     0,//((ModelQueries.faceUsesSelfLighting(B, (axis<<1)|1)?A:) & (0xFFL << 55))//TODO:THIS
@@ -1172,7 +1250,7 @@ public class RenderDataFactory {
                         }
 
                         if (ModelQueries.faceExists(Am, (axis<<1)|0) && ((side==0&&!fail) || (side==1&&!failB))) {
-                            this.secondaryBlockMesher.putNext(applyQuadLight(
+                            this.secondaryBlockMesher.putBlock(idx, axis << 1, applyQuadLight(
                                     (long) (true ? 0L : 1L) |
                                     A |
                                     0,//(((0xFFL) & 0xFF) << 55)//TODO:THIS
@@ -1327,7 +1405,7 @@ public class RenderDataFactory {
                         long nextModel = this.sectionData[iB];
 
                         //Example thing thats just wrong but as example
-                        mesher.putNext(applyQuadLight(
+                        mesher.putBlock(iA >> 1, (2 << 1) | facingForward, applyQuadLight(
                                 ((long) facingForward) |//Facing
                                 (selfModel&~LM) |
                                 opaqueFaceLight(nextModel, this.rawSectionData, iA >> 1),
@@ -1394,7 +1472,7 @@ public class RenderDataFactory {
                         ma.skip(skipA); skipA = 0;
                         long A = this.sectionData[(i<<5) * 2];
                         long Am = this.sectionData[(i<<5) * 2+1];
-                        ma.putNext(applyQuadLight(
+                        ma.putBlock(i << 5, 2 << 1, applyQuadLight(
                                 0L |
                                 (A&~LM) |
                                 outerOpaqueFaceLight(neighborId, i << 5),
@@ -1420,7 +1498,7 @@ public class RenderDataFactory {
                         mb.skip(skipB); skipB = 0;
                         long A = this.sectionData[(i*32+31) * 2];
                         long Am = this.sectionData[(i*32+31) * 2+1];
-                        mb.putNext(applyQuadLight(
+                        mb.putBlock((i << 5) + 31, (2 << 1) | 1, applyQuadLight(
                                 1L |
                                 (A&~LM) |
                                 outerOpaqueFaceLight(neighborId, (i << 5) + 31),
@@ -2091,8 +2169,8 @@ public class RenderDataFactory {
                         long Am = this.sectionData[idx*2+1];
 
                         //Check and generate the mesh for both + and - faces
-                        meshNonOpaqueFace(2<<1, A, Am, this.sectionData[(idx-1)*2], this.sectionData[(idx-1)*2+1], mesherB);//-
-                        meshNonOpaqueFace((2<<1)|1, A, Am, this.sectionData[(idx+1)*2], this.sectionData[(idx+1)*2+1], mesherA);//+
+                        meshNonOpaqueFace(idx, 2<<1, A, Am, this.sectionData[(idx-1)*2], this.sectionData[(idx-1)*2+1], mesherB);//-
+                        meshNonOpaqueFace(idx, (2<<1)|1, A, Am, this.sectionData[(idx+1)*2], this.sectionData[(idx+1)*2+1], mesherA);//+
                     }
                 }
             }
@@ -2122,12 +2200,12 @@ public class RenderDataFactory {
         }
     }
 
-    private static void dualMeshNonOpaqueOuterX(int side, long quad, long meta, int neighborAId, int neighborLight, long neighborAMeta, long neighborBQuad, long neighborBMeta, Mesher ma, Mesher mb) {
+    private static void dualMeshNonOpaqueOuterX(int index, int side, long quad, long meta, int neighborAId, int neighborLight, long neighborAMeta, long neighborBQuad, long neighborBMeta, Mesher ma, Mesher mb) {
         //side == 0 if is on 0 side and 1 if on 31 side
 
         //TODO: Check (neighborAId!=0) && works oki
         if ((neighborAId==0 && ModelQueries.faceExists(meta, ((2<<1)|0)^side))||(neighborAId!=0&&shouldMeshNonOpaqueBlockFace(((2<<1)|0)^side, quad, meta, ((long)neighborAId)<<26, neighborAMeta))) {
-            ma.putNext(applyQuadLight(
+            ma.putBlock(index, (2 << 1) | side, applyQuadLight(
                     ((long)side)|
                     (quad&~LM) |
                     (ModelQueries.faceUsesSelfLighting(meta, ((2<<1)|0)^side)?quad:(((long)neighborLight)<<55)),
@@ -2139,7 +2217,7 @@ public class RenderDataFactory {
         }
 
         if (shouldMeshNonOpaqueBlockFace(((2<<1)|1)^side, quad, meta, neighborBQuad, neighborBMeta)) {
-            mb.putNext(applyQuadLight(
+            mb.putBlock(index, (2 << 1) | (side ^ 1), applyQuadLight(
                     ((long)(side^1))|
                     (quad&~LM) |
                     ((ModelQueries.faceUsesSelfLighting(meta, ((2<<1)|1)^side)?quad:neighborBQuad)&(0xFFL<<55)),
@@ -2181,7 +2259,7 @@ public class RenderDataFactory {
                     nnx.skip(skipA);
                     npx.skip(skipA); skipA = 0;
 
-                    dualMeshNonOpaqueOuterX(0, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx+2], this.sectionData[sidx+3], nnx, npx);
+                    dualMeshNonOpaqueOuterX(sidx >> 1, 0, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx+2], this.sectionData[sidx+3], nnx, npx);
                 } else {skipA++;}
 
                 if ((msk & (1<<31)) != 0) {//+x
@@ -2202,7 +2280,7 @@ public class RenderDataFactory {
                     pnx.skip(skipB);
                     ppx.skip(skipB); skipB = 0;
 
-                    dualMeshNonOpaqueOuterX(1, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx-2], this.sectionData[sidx-1], ppx, pnx);
+                    dualMeshNonOpaqueOuterX(sidx >> 1, 1, A, Am, modelId, Mapper.getLightId(neighborId), nM, this.sectionData[sidx-2], this.sectionData[sidx-1], ppx, pnx);
                 } else {skipB++;}
             }
             nnx.skip(skipA);
@@ -2311,6 +2389,8 @@ public class RenderDataFactory {
         int modelRevision = this.modelMan.modelRevision();
         this.modelInputs.clear();
         this.lastModelInput = 0;
+        this.connectedVoxels.clear();
+        this.connectedFacesActive = false;
         //TODO: FIXME: because of the exceptions that are thrown when aquiring modelId
         // this can result in the state of all block meshes and well _everything_ from being incorrect
         //THE EXCEPTION THAT THIS THROWS CAUSES MAJOR ISSUES
@@ -2362,6 +2442,7 @@ public class RenderDataFactory {
         if ((neighborMskAndFlags&(1<<31))!=0) {//We failed to get everything so throw exception
             throw new IdNotYetComputedException(neighborMskAndFlags&((1<<20)-1), true);
         }
+        this.prepareConnectedFaces(section);
         int neighborMsk = neighborMskAndFlags&0b11_11_11;
         int flags = neighborMskAndFlags>>>6;
         if (CHECK_NEIGHBOR_FACE_OCCLUSION) {

@@ -56,7 +56,7 @@ public class ModelBakerySubsystem {
             throw new RuntimeException(this.processingThreadException);
         }
         this.factory.processUploads(totalBudget);
-        if (this.factory.hasResourceWork()) LockSupport.unpark(this.processingThread);
+        if (this.factory.hasPendingModelWork()) LockSupport.unpark(this.processingThread);
     }
 
     public void drainBlendPalette() {

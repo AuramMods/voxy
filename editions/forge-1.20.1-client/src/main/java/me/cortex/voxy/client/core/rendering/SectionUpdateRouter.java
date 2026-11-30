@@ -2,12 +2,16 @@ package me.cortex.voxy.client.core.rendering;
 
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import me.cortex.voxy.client.core.model.bakery.Lod0ModelView;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.StampedLock;
 import java.util.function.LongConsumer;
+import java.util.function.LongPredicate;
 
 import static me.cortex.voxy.common.world.WorldEngine.UPDATE_TYPE_BLOCK_BIT;
 
@@ -18,6 +22,10 @@ public class SectionUpdateRouter implements ISectionWatcher {
     private final Long2ByteOpenHashMap[] slices = new Long2ByteOpenHashMap[SLICES];
     private final Long2LongOpenHashMap[] meshRevisions = new Long2LongOpenHashMap[SLICES];
     private final AtomicLong revisionCounter = new AtomicLong();
+    public static final int ALL_CONNECTED_NEIGHBORS = (1 << 27) - 1;
+    private static final int CENTER_CONNECTED_NEIGHBOR = 1 << 13;
+    private record ConnectedNeighbors(int sampled, int missing) {}
+    private final ConcurrentHashMap<Long, ConnectedNeighbors> connectedNeighbors = new ConcurrentHashMap<>();
     private final StampedLock[] locks = new StampedLock[SLICES];
     {
         for (int i = 0; i < this.slices.length; i++) {
@@ -91,7 +99,10 @@ public class SectionUpdateRouter implements ISectionWatcher {
             }
             remaining = current & ~types;
             meshRemoved = (current & types & UPDATE_TYPE_BLOCK_BIT) != 0;
-            if (meshRemoved) this.meshRevisions[idx].remove(position);
+            if (meshRemoved) {
+                this.meshRevisions[idx].remove(position);
+                this.connectedNeighbors.remove(position);
+            }
             if (remaining == 0) set.remove(position);
             else if (remaining != current) set.put(position, (byte) remaining);
         } finally {
@@ -141,6 +152,45 @@ public class SectionUpdateRouter implements ISectionWatcher {
             lock.unlockWrite(stamp);
         }
         this.renderMeshGen.accept(position);
+    }
+
+    public void trackConnectedNeighbors(long position, int sampled, int missing) {
+        int otherSections = sampled & ~CENTER_CONNECTED_NEIGHBOR;
+        if (otherSections == 0 && !this.connectedNeighbors.containsKey(position)) return;
+        int idx = getSliceIndex(position);
+        long stamp = this.locks[idx].readLock();
+        try {
+            if (!this.meshRevisions[idx].containsKey(position)) return;
+            if (otherSections == 0) this.connectedNeighbors.remove(position);
+            else this.connectedNeighbors.put(position, new ConnectedNeighbors(otherSections, missing & otherSections));
+        } finally {
+            this.locks[idx].unlockRead(stamp);
+        }
+    }
+
+    public void updateConnectedNeighbors(long changedSection) {
+        if (this.connectedNeighbors.isEmpty() || WorldEngine.getLevel(changedSection) != 0) return;
+        for (int bit = 0; bit < 27; bit++) {
+            if ((1 << bit) == CENTER_CONNECTED_NEIGHBOR) continue;
+            long origin = Lod0ModelView.sectionKey(changedSection, 26 - bit);
+            var connection = this.connectedNeighbors.get(origin);
+            if (connection != null && (connection.sampled & (1 << bit)) != 0) this.triggerRemesh(origin);
+        }
+    }
+
+    public long[] missingConnectedNeighbors(int limit, LongPredicate include) {
+        if (limit <= 0 || this.connectedNeighbors.isEmpty()) return new long[0];
+        var result = new LongOpenHashSet(limit);
+        for (var entry : this.connectedNeighbors.entrySet()) {
+            int mask = entry.getValue().missing;
+            while (mask != 0) {
+                int bit = Integer.numberOfTrailingZeros(mask);
+                mask &= mask - 1;
+                long key = Lod0ModelView.sectionKey(entry.getKey(), bit);
+                if (include.test(key) && result.add(key) && result.size() == limit) return result.toLongArray();
+            }
+        }
+        return result.toLongArray();
     }
 
     private static int getSliceIndex(long value) {

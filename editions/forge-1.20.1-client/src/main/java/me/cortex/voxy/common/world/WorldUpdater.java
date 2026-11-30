@@ -67,7 +67,7 @@ public class WorldUpdater {
 
                         long status = insertSectionLvlIntoWorld(into, section, worldSection);
                         boolean coverageChanged = (status & COVERAGE_CHANGED) != 0;
-                        boolean didStateChange = (status & 1) != 0 || (lvl != 0 && coverageChanged);
+                        boolean didStateChange = (status & 1) != 0 || coverageChanged;
                         int nonAirCount = (int) ((status >> 1) & 0x1FFF);
                         if (lvl == 0) {
                             int delta = section.lvl0NonAirCount - nonAirCount;

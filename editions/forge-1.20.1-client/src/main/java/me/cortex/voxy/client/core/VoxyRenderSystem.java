@@ -226,7 +226,7 @@ public class VoxyRenderSystem {
                 var network = me.cortex.voxy.client.network.ClientLodStream.directSession(world);
                 this.directTerrain = me.cortex.voxy.client.network.ClientLodStream.DIRECT_TARGETS_ENABLED
                         && (network != null || Minecraft.getInstance().hasSingleplayerServer())
-                        ? new DirectLodTerrain(this.nodeManager, network, this.nearTerrainCoverage,
+                        ? new DirectLodTerrain(this.nodeManager, network, sectionUpdates, this.nearTerrainCoverage,
                                 level.getMinBuildHeight(), level.getMaxBuildHeight())
                         : null;
                 this.nodeManager.start();

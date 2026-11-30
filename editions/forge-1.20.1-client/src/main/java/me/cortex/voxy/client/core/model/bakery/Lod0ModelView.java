@@ -77,8 +77,12 @@ public final class Lod0ModelView implements BlockAndTintGetter {
     }
 
     public long sectionKey(int bit) {
-        return WorldEngine.getWorldSectionId(0, WorldEngine.getX(this.section) + bit % 3 - 1,
-                WorldEngine.getY(this.section) + bit / 9 - 1, WorldEngine.getZ(this.section) + bit / 3 % 3 - 1);
+        return sectionKey(this.section, bit);
+    }
+
+    public static long sectionKey(long center, int bit) {
+        return WorldEngine.getWorldSectionId(0, WorldEngine.getX(center) + bit % 3 - 1,
+                WorldEngine.getY(center) + bit / 9 - 1, WorldEngine.getZ(center) + bit / 3 % 3 - 1);
     }
 
     private long voxel(BlockPos position) {

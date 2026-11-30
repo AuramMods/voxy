@@ -10,16 +10,20 @@ import it.unimi.dsi.fastutil.objects.ObjectOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectSet;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.GlTexture;
+import me.cortex.voxy.client.core.model.bakery.ConnectedTextureModel;
+import me.cortex.voxy.client.core.model.bakery.Lod0ModelView;
 import me.cortex.voxy.client.core.model.bakery.SoftwareModelTextureBakery;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.util.Pair;
+import me.cortex.voxy.common.world.SurfaceWorldView;
 import me.cortex.voxy.common.world.other.Mapper;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.color.block.BlockColor;
 import net.minecraft.client.color.block.BlockColors;
 import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -86,6 +90,7 @@ public class ModelFactory {
     }
 
     private final Biome DEFAULT_BIOME = Minecraft.getInstance().level.registryAccess().lookupOrThrow(Registries.BIOME).getOrThrow(Biomes.PLAINS).value();
+    private final net.minecraft.world.level.dimension.DimensionType modelDimension = Minecraft.getInstance().level.dimensionType();
 
     public final SoftwareModelTextureBakery bakery2;
     private final long bakeScratchBuffer = MemoryUtil.nmemAlloc(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*8*6);
@@ -162,6 +167,14 @@ public class ModelFactory {
     public BiomeBlendPalette blendPalette() { return this.blendPalette; }
 
     private final ConcurrentLinkedDeque<BlockBake> bakeQueue = new ConcurrentLinkedDeque<>();
+    private static final int MAX_CONNECTED_FACE_KEYS = 4096;
+    private static final int MAX_CONNECTED_MODEL_SLOTS = 2048;
+    private static final int MAX_CONNECTED_UPLOADS = 24;
+    private final ConcurrentHashMap<Integer, ConnectedModel> connectedModels = new ConcurrentHashMap<>();
+    private final Map<ConnectedFaceKey, ConnectedFaceVariant> connectedFaces = new HashMap<>();
+    private final ConcurrentLinkedDeque<ConnectedFaceVariant> connectedFaceBakes = new ConcurrentLinkedDeque<>();
+    private final AtomicInteger pendingConnectedUploads = new AtomicInteger();
+    private int connectedModelSlots;
 
     private final ConcurrentLinkedDeque<ResultUploader> uploadResults = new ConcurrentLinkedDeque<>();
     private final AtomicBoolean seasonalTintRefresh = new AtomicBoolean();
@@ -215,15 +228,107 @@ public class ModelFactory {
     private record BlockBake(int blockId, BlockState state, int containedFluidBlockId) {
     }
 
+    public record ConnectedModel(BakedModel model, BlockState state, int blockId, int fluidBlockId, int generation) {}
+
+    private record ConnectedFaceKey(ConnectedModel model, int baseModelId, int face, ConnectedTextureModel.Face geometry) {}
+
+    public static final class ConnectedFaceVariant {
+        public static final int PENDING = -1;
+        public static final int BASE = -2;
+        private final ConnectedFaceKey key;
+        private volatile int modelId = PENDING;
+
+        private ConnectedFaceVariant(ConnectedFaceKey key) {
+            this.key = key;
+        }
+
+        public int modelId() { return this.modelId; }
+    }
+
+    public ConnectedModel connectedModel(int blockId) {
+        return this.connectedModels.get(blockId);
+    }
+
+    public boolean hasConnectedModels() {
+        return !this.connectedModels.isEmpty();
+    }
+
+    public Lod0ModelView createConnectedWorldView(SurfaceWorldView surface) {
+        return new Lod0ModelView(surface, this.mapper, this::modelContextBiome,
+                this.modelDimension.minY(), this.modelDimension.height(), this.modelDimension.hasSkyLight());
+    }
+
+    private Biome modelContextBiome(int biomeId) {
+        synchronized (this.biomes) {
+            return biomeId < this.biomes.size() && this.biomes.get(biomeId) != null
+                    ? this.biomes.get(biomeId) : this.DEFAULT_BIOME;
+        }
+    }
+
+    public ConnectedFaceVariant requestConnectedFace(ConnectedModel model, int baseModelId, int face,
+                                                      ConnectedTextureModel.Face geometry) {
+        if (geometry.quads().isEmpty() || model.generation != this.requestedResourceGeneration.get()) return null;
+        var key = new ConnectedFaceKey(model, baseModelId, face, geometry);
+        synchronized (this.connectedFaces) {
+            if (model.generation != this.requestedResourceGeneration.get()) return null;
+            var existing = this.connectedFaces.get(key);
+            if (existing != null) return existing;
+            if (this.connectedFaces.size() >= MAX_CONNECTED_FACE_KEYS) return null;
+            var result = new ConnectedFaceVariant(key);
+            this.connectedFaces.put(key, result);
+            this.connectedFaceBakes.add(result);
+            return result;
+        }
+    }
+
+    private boolean processConnectedFaceBake() {
+        if (this.pendingConnectedUploads.get() >= MAX_CONNECTED_UPLOADS) return false;
+        var variant = this.connectedFaceBakes.poll();
+        if (variant == null) return false;
+        var key = variant.key;
+        if (key.model.generation != this.requestedResourceGeneration.get() || key.baseModelId == 0) {
+            variant.modelId = ConnectedFaceVariant.BASE;
+            return true;
+        }
+
+        var base = this.modelEntries.get(key.baseModelId);
+        this.bakery2.renderConnectedFace(key.geometry, key.face, this.bakeScratchBuffer);
+        var pixels = readFacePixels(this.bakeScratchBuffer);
+        var textures = new ColourDepthTextureData[]{base.down, base.up, base.north, base.south, base.west, base.east};
+        if (pixels.equals(textures[key.face])) {
+            variant.modelId = ConnectedFaceVariant.BASE;
+            return true;
+        }
+        textures[key.face] = pixels;
+        var bake = new BlockBake(key.model.blockId, key.model.state, key.model.fluidBlockId);
+        synchronized (this.modelTexture2id) {
+            if (key.model.generation != this.requestedResourceGeneration.get()) {
+                variant.modelId = ConnectedFaceVariant.BASE;
+                return true;
+            }
+            var upload = this.processTextureBakeResult(bake, 0, textures, (base.flags & 1) != 0,
+                    (base.flags & 2) != 0, base.layer, (base.flags & 4) != 0, variant);
+            if (upload != null) this.uploadResults.add(upload);
+        }
+        return true;
+    }
+
     void reloadResourceAtlas() {
         this.bakery2.setupTexture();
         this.requestedResourceGeneration.incrementAndGet();
+        synchronized (this.connectedFaces) {
+            this.connectedFaces.clear();
+            ConnectedFaceVariant obsolete;
+            while ((obsolete = this.connectedFaceBakes.poll()) != null) {
+                obsolete.modelId = ConnectedFaceVariant.BASE;
+            }
+        }
         this.resourcePending = true;
         this.requestSeasonalTintRefresh();
     }
 
-    boolean hasResourceWork() {
-        return this.resourcePending;
+    boolean hasPendingModelWork() {
+        return this.resourcePending || !this.connectedFaceBakes.isEmpty();
     }
 
     public void setModelRefreshListener(Runnable listener) {
@@ -308,6 +413,16 @@ public class ModelFactory {
         ColourDepthTextureData[] textureData = new ColourDepthTextureData[6];
 
         int flags = this.bakery2.renderToOutput(bake.state, this.bakeScratchBuffer);
+        int connectedGeneration = this.requestedResourceGeneration.get();
+        var model = Minecraft.getInstance().getBlockRenderer().getBlockModel(bake.state);
+        var previousConnected = this.connectedModels.get(bake.blockId);
+        boolean contextual = ConnectedTextureModel.supports(model);
+        if (contextual) {
+            this.connectedModels.put(bake.blockId,
+                    new ConnectedModel(model, bake.state, bake.blockId, bake.containedFluidBlockId, connectedGeneration));
+        } else if (previousConnected != null) {
+            this.connectedModels.remove(bake.blockId);
+        }
 
 
         {//Create texture data
@@ -316,20 +431,7 @@ public class ModelFactory {
             final int FACE_SIZE = MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE;
             for (int face = 0; face < 6; face++) {
                 long faceDataPtr = ptr + (FACE_SIZE * 4) * face * 2;
-                int[] colour = new int[FACE_SIZE];
-                int[] depth = new int[FACE_SIZE];
-
-                //Copy out colour
-                for (int i = 0; i < FACE_SIZE; i++) {
-                    ////De-interpolate results
-                    //colour[i] = MemoryUtil.memGetInt(faceDataPtr + (i * 4 * 2));
-                    //depth[i] = MemoryUtil.memGetInt(faceDataPtr + (i * 4 * 2) + 4);
-
-                    long value = MemoryUtil.memGetLong(faceDataPtr+i*8);
-                    colour[i] = (int)value;
-                    depth[i] = (int) (value>>>32);
-                }
-                textureData[face] = new ColourDepthTextureData(colour, depth, MODEL_TEXTURE_SIZE, MODEL_TEXTURE_SIZE);
+                textureData[face] = readFacePixels(faceDataPtr);
             }
         }
 
@@ -378,9 +480,24 @@ public class ModelFactory {
         synchronized (this.modelTexture2id) {
             if (generation != 0 && generation != this.requestedResourceGeneration.get()) return;
             var bakeResult = this.processTextureBakeResult(bake, generation, textureData,
-                    isShaded, hasDarkenedTextures, layer, centeredGroundCross);
+                    isShaded, hasDarkenedTextures, layer, centeredGroundCross, null);
             if (bakeResult != null) this.uploadResults.add(bakeResult);
+            if (generation != 0 && (contextual || previousConnected != null)) {
+                this.uploadResults.add(new ConnectedResourceRefresh(bake.blockId, generation));
+            }
         }
+    }
+
+    private static ColourDepthTextureData readFacePixels(long address) {
+        final int samples = MODEL_TEXTURE_SIZE * MODEL_TEXTURE_SIZE;
+        int[] colour = new int[samples];
+        int[] depth = new int[samples];
+        for (int i = 0; i < samples; i++) {
+            long value = MemoryUtil.memGetLong(address + i * 8L);
+            colour[i] = (int) value;
+            depth[i] = (int) (value >>> 32);
+        }
+        return new ColourDepthTextureData(colour, depth, MODEL_TEXTURE_SIZE, MODEL_TEXTURE_SIZE);
     }
 
     private final ConcurrentLinkedDeque<Mapper.BiomeEntry> biomeQueue = new ConcurrentLinkedDeque<>();
@@ -414,7 +531,7 @@ public class ModelFactory {
 
         if (this.seasonalTintRefresh.getAndSet(false)) this.refreshBiomeTints();
         while (this.processModelResult());
-        if (this.processResourceBake()) return true;
+        if (this.processResourceBake() || this.processConnectedFaceBake()) return true;
         return (this.blockStatesInFlight.size()!=0)||(!this.bakeQueue.isEmpty())||!this.biomeQueue.isEmpty()
                 || this.seasonalTintRefresh.get();
     }
@@ -525,6 +642,8 @@ public class ModelFactory {
         long started = System.nanoTime();
         long budget = Math.max(0L, totalBudgetNanos);
         List<ResourceBinding> bindings = null;
+        List<ConnectedFacePublication> connectedPublications = null;
+        List<ConnectedResourceRefresh> connectedRefreshes = null;
 
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
         glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
@@ -547,6 +666,14 @@ public class ModelFactory {
                         if (bindings == null) bindings = new ArrayList<>();
                         bindings.add(binding);
                     }
+                    if (upload instanceof ConnectedFacePublication publication) {
+                        if (connectedPublications == null) connectedPublications = new ArrayList<>();
+                        connectedPublications.add(publication);
+                    }
+                    if (upload instanceof ConnectedResourceRefresh refresh) {
+                        if (connectedRefreshes == null) connectedRefreshes = new ArrayList<>();
+                        connectedRefreshes.add(refresh);
+                    }
                     if (upload instanceof TintUpload && this.onTintRowsUploaded != null) {
                         this.onTintRowsUploaded.run();
                     }
@@ -559,7 +686,39 @@ public class ModelFactory {
         } finally {
             UploadStream.INSTANCE.commit();
             if (bindings != null) this.publishResourceBindings(bindings);
+            if (connectedPublications != null) {
+                for (var publication : connectedPublications) {
+                    publication.variant.modelId = publication.variant.key.model.generation == this.requestedResourceGeneration.get()
+                            ? publication.modelId : ConnectedFaceVariant.BASE;
+                    this.pendingConnectedUploads.decrementAndGet();
+                }
+            }
+            if (connectedRefreshes != null) this.publishConnectedRefreshes(connectedRefreshes);
         }
+    }
+
+    private void publishConnectedRefreshes(List<ConnectedResourceRefresh> refreshes) {
+        int revision = this.modelRevision + 1;
+        boolean changed = false;
+        for (var refresh : refreshes) {
+            if (refresh.generation != this.requestedResourceGeneration.get()) continue;
+            this.lastModelChange[refresh.blockId] = revision;
+            changed = true;
+        }
+        if (changed) {
+            this.modelRevision = revision;
+            if (this.onModelBindingsChanged != null) this.onModelBindingsChanged.run();
+        }
+    }
+
+    private record ConnectedFacePublication(ConnectedFaceVariant variant, int modelId) implements ResultUploader {
+        @Override public void upload(ModelStore store) {}
+        @Override public void free() {}
+    }
+
+    private record ConnectedResourceRefresh(int blockId, int generation) implements ResultUploader {
+        @Override public void upload(ModelStore store) {}
+        @Override public void free() {}
     }
 
     private interface ResultUploader {
@@ -695,7 +854,8 @@ public class ModelFactory {
     private ResultUploader processTextureBakeResult(BlockBake bake, int generation,
                                                             ColourDepthTextureData[] textureData,
                                                             boolean isShaded, boolean darkenedTinting,
-                                                            RenderType layer, boolean centeredGroundCross) {
+                                                            RenderType layer, boolean centeredGroundCross,
+                                                            ConnectedFaceVariant connected) {
         int blockId = bake.blockId;
         BlockState blockState = bake.state;
         int previousModelId = this.idMappings[blockId];
@@ -754,11 +914,14 @@ public class ModelFactory {
                 | (balancedLeaf ? 8 : 0) | (trackModel ? 16 : 0) | (cullBackfaces ? 32 : 0)
                 | (colourProvider != null ? 64 : 0) | (Byte.toUnsignedInt(vanillaFluidKind) << 7)
                 | (isFluid ? Math.round(blockState.getFluidState().getOwnHeight() * 9.0f) << 9 : 0);
-        var entry = new ModelEntry(textureData, blockState.getBlock(), isBiomeColourDependent ? blockState : null,
+        var entry = new ModelEntry(textureData, blockState.getBlock(), isBiomeColourDependent || connected != null ? blockState : null,
                 layer, clientFluidStateId, constantTint, flags);
         int duplicate = this.modelTexture2id.getInt(entry);
         if (duplicate != -1) {
-            if (generation == 0) {
+            if (connected != null) {
+                this.pendingConnectedUploads.incrementAndGet();
+                return new ConnectedFacePublication(connected, duplicate);
+            } else if (generation == 0) {
                 this.finishInitialBake(bake, duplicate);
             } else if (duplicate != previousModelId) {
                 return this.reserveResourceBinding(blockId, duplicate, generation);
@@ -779,6 +942,11 @@ public class ModelFactory {
         // Incompatible models occupy a separate slot. Cached and published
         // meshes retain the exact model they were built against.
         modelId = this.modelEntries.size();
+        if (connected != null && (this.connectedModelSlots >= MAX_CONNECTED_MODEL_SLOTS
+                || modelId >= this.modelReferences.length - MAX_CONNECTED_MODEL_SLOTS)) {
+            connected.modelId = ConnectedFaceVariant.BASE;
+            return null;
+        }
         if (modelId >= this.modelReferences.length) {
             if (generation != 0) {
                 if (this.exhaustedResourceGeneration != generation) {
@@ -1043,8 +1211,16 @@ public class ModelFactory {
         //glGenerateTextureMipmap(this.textures.id);
 
         //Set the mapping at the very end
-        if (generation == 0) this.finishInitialBake(bake, modelId);
-        else uploadResult.binding = this.reserveResourceBinding(blockId, modelId, generation);
+        if (connected != null) {
+            this.connectedModelSlots++;
+            this.pendingConnectedUploads.incrementAndGet();
+            this.uploadResults.add(uploadResult);
+            return new ConnectedFacePublication(connected, modelId);
+        } else if (generation == 0) {
+            this.finishInitialBake(bake, modelId);
+        } else {
+            uploadResult.binding = this.reserveResourceBinding(blockId, modelId, generation);
+        }
 
         return uploadResult;
     }
@@ -1121,10 +1297,13 @@ public class ModelFactory {
         if (biome == null) {
             throw new IllegalStateException("Null biome");
         }
-        for (int i = this.biomes.size(); i <= id; i++) {
-            this.biomes.add(null);
+        Biome oldBiome;
+        synchronized (this.biomes) {
+            for (int i = this.biomes.size(); i <= id; i++) {
+                this.biomes.add(null);
+            }
+            oldBiome = this.biomes.set(id, biome);
         }
-        var oldBiome = this.biomes.set(id, biome);
 
         if (oldBiome != null && oldBiome != biome) {
             throw new IllegalStateException("Biome was put in an id that was not null");
@@ -1385,6 +1564,7 @@ public class ModelFactory {
         size += this.uploadResults.size();
         size += this.biomeQueue.size();
         size += this.bakeQueue.size();
+        size += this.connectedFaceBakes.size();
         return size;
     }
 

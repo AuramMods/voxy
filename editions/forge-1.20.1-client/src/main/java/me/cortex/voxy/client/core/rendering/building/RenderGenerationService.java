@@ -7,6 +7,7 @@ import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.model.IdNotYetComputedException;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
+import me.cortex.voxy.client.core.model.ModelFactory;
 import me.cortex.voxy.client.core.rendering.LodStageScheduler;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.common.thread.Service;
@@ -92,7 +93,7 @@ public class RenderGenerationService {
 
         this.service = sm.createService(()->{
             //Thread local instance of the factory
-            var factory = new RenderDataFactory(this.world, this.modelBakery.factory, this.emitMeshlets);
+            var factory = new RenderDataFactory(this.world, this.modelBakery.factory, this.emitMeshlets, this.watcher);
             IntOpenHashSet seenMissed = new IntOpenHashSet(128);
             return new Pair<>(() -> {
                 this.processJob(factory, seenMissed);
@@ -126,7 +127,6 @@ public class RenderGenerationService {
 
     /** Wake only meshes whose missing model data is now published. */
     public void releaseReadyModels() {
-        if (!this.directTargets) return;
         synchronized (this.taskLock) {
             var iterator = this.waitingForModels.long2ObjectEntrySet().fastIterator();
             while (iterator.hasNext()) {
@@ -142,6 +142,7 @@ public class RenderGenerationService {
     }
 
     private boolean modelAvailable(IdNotYetComputedException model) {
+        if (model.connectedFace != null) return model.connectedFace.modelId() != ModelFactory.ConnectedFaceVariant.PENDING;
         return model.isIdBlockId ? this.modelBakery.factory.hasModelForBlockId(model.id)
                 : this.modelBakery.factory.hasFluidStateForClientId(model.id);
     }
@@ -245,8 +246,8 @@ public class RenderGenerationService {
             LodWorkTrace.section(mesh.isEmpty() ? "meshEmpty" : "meshBuilt", task.position,
                     mesh.isEmpty() ? 0 : mesh.geometryBuffer.size, -1);
         } catch (IdNotYetComputedException e) {
-            this.requestMissingModels(task, section, seenMissedIds, e);
-            if (this.directTargets) this.waitForModel(task, e);
+            if (e.connectedFace == null) this.requestMissingModels(task, section, seenMissedIds, e);
+            if (this.directTargets || e.connectedFace != null) this.waitForModel(task, e);
             else requeued = this.requeueTask(task, section);
         } finally {
             if (!requeued) {
@@ -312,15 +313,16 @@ public class RenderGenerationService {
     private void waitForModel(BuildTask task, IdNotYetComputedException model) {
         synchronized (this.taskLock) {
             if (!this.service.isLive() || !this.isWatched(task.position)) {
-                this.taskMap.remove(task.position);
+                this.taskMap.remove(task.position, task);
                 return;
             }
+            if (!this.directTargets && this.taskMap.putIfAbsent(task.position, task) != null) return;
             task.processing = false;
             task.refresh = false;
             if (this.modelAvailable(model)) {
                 this.queueTask(task);
             } else {
-                task.waitingForModel = new IdNotYetComputedException(model.id, model.isIdBlockId);
+                task.waitingForModel = model.connectedFace != null ? model : new IdNotYetComputedException(model.id, model.isIdBlockId);
                 this.waitingForModels.put(task.position, task);
             }
         }

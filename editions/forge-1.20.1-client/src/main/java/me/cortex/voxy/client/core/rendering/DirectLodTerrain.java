@@ -26,6 +26,8 @@ import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BUFFER;
 /** Owns the main viewport's target plan and publishes coverage after the geometry uploads. */
 public final class DirectLodTerrain {
     private static final int BUILD_LIMIT = 64;
+    private static final int CONNECTED_REQUEST_LIMIT = 2;
+    private static final long[] NO_SECTIONS = {};
     private static final int RETENTION_LIMIT = 32_768;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
     private static final int MASK_BINDING = 7;
@@ -38,6 +40,7 @@ public final class DirectLodTerrain {
 
     private final AsyncNodeManager nodes;
     private final ClientLodStream.DirectSession network;
+    private final SectionUpdateRouter sectionUpdates;
     private final NearTerrainCoverage nearTerrain;
     private final int minY;
     private final int maxY;
@@ -63,9 +66,10 @@ public final class DirectLodTerrain {
     private boolean masksDirty;
 
     public DirectLodTerrain(AsyncNodeManager nodes, ClientLodStream.DirectSession network,
-                            NearTerrainCoverage nearTerrain, int minY, int maxY) {
+                            SectionUpdateRouter sectionUpdates, NearTerrainCoverage nearTerrain, int minY, int maxY) {
         this.nodes = nodes;
         this.network = network;
+        this.sectionUpdates = sectionUpdates;
         this.nearTerrain = nearTerrain;
         this.minY = minY;
         this.maxY = maxY;
@@ -217,6 +221,8 @@ public final class DirectLodTerrain {
         }
         if (this.stage < 0) {
             this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
+            long[] connected = this.connectedDemand(capacity);
+            if (connected.length != 0) this.network.fetch(connected, connected);
             return;
         }
         int adjacent = this.stage + 1;
@@ -232,12 +238,25 @@ public final class DirectLodTerrain {
         this.enqueueBuilds(primary, BUILD_LIMIT - this.waiting[this.stage]);
         this.enqueueBuilds(preview, preview.build().length);
         if (this.network != null) {
+            long[] connected = this.connectedDemand(previewFetchCapacity - preview.fetch().length);
             var near = primary.fetch();
-            int nearLimit = capacity - preview.fetch().length;
+            int nearLimit = capacity - preview.fetch().length - connected.length;
             if (near.length > nearLimit) near = Arrays.copyOf(near, nearLimit);
-            var demand = LodStageScheduler.orderFetches(near, preview.fetch());
-            if (demand.length != 0) this.network.fetch(demand);
+            var next = preview.fetch();
+            if (connected.length != 0) {
+                next = Arrays.copyOf(next, next.length + connected.length);
+                System.arraycopy(connected, 0, next, next.length - connected.length, connected.length);
+            }
+            var demand = LodStageScheduler.orderFetches(near, next);
+            if (demand.length != 0) this.network.fetch(demand, connected);
         }
+    }
+
+    private long[] connectedDemand(int capacity) {
+        if (this.network == null || capacity <= 0) return NO_SECTIONS;
+        int limit = Math.min(capacity, CONNECTED_REQUEST_LIMIT - this.network.connectedInFlight());
+        return this.sectionUpdates.missingConnectedNeighbors(limit, key ->
+                !this.current.keys.contains(key) && this.network.state(key) == ClientLodStream.DirectSession.Data.NEEDS_REQUEST);
     }
 
     private void enqueueBuilds(LodStageScheduler.Batch batch, int available) {

@@ -1041,6 +1041,7 @@ public class AsyncNodeManager {
             this.directDataArrival.accept(section.key);
         }
         this.router.forwardEvent(section, flags);
+        if ((flags & WorldEngine.UPDATE_TYPE_BLOCK_BIT) != 0) this.router.updateConnectedNeighbors(section.key);
         if ((neighborMask & 1) != 0) this.router.triggerRemesh(WorldEngine.getWorldSectionId(section.lvl, section.x, section.y - 1, section.z));
         if ((neighborMask & 2) != 0) this.router.triggerRemesh(WorldEngine.getWorldSectionId(section.lvl, section.x, section.y + 1, section.z));
         int radius = Math.min(7, Math.max(0, me.cortex.voxy.client.config.VoxyConfig.CONFIG.biomeBlendRadius));
