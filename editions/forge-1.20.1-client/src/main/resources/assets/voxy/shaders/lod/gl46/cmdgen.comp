@@ -6,7 +6,12 @@ layout(local_size_x = 128) in;
 #define DRAW_BUFFER_BINDING 1
 #define DRAW_COUNT_BUFFER_BINDING 2
 #define SECTION_METADATA_BUFFER_BINDING 3
+#ifdef VOXY_DIRECT_TARGETS
+#define DIRECT_COVER_BINDING 4
+#import <voxy:lod/gl46/direct_cover.glsl>
+#else
 #define VISIBILITY_BUFFER_BINDING 4
+#endif
 #define INDIRECT_SECTION_LOOKUP_BINDING 5
 #define POSITION_SCRATCH_BINDING 6
 #define POSITION_SCRATCH_ACCESS writeonly
@@ -112,6 +117,9 @@ void main() {
     }
     uint sectionId = indirectLookup[gl_GlobalInvocationID.x];
     SectionMeta meta = sectionData[sectionId];
+    #ifdef VOXY_DIRECT_TARGETS
+    if (lookupCoverMask(extractRawPos(meta)) < 0) return;
+    #endif
     uint detail = extractDetail(meta);
     ivec3 ipos = extractPosition(meta);
     #ifdef VOXY_SHADOW_BOUNDS

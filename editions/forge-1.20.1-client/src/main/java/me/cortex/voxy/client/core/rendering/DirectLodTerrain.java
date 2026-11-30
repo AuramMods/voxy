@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.rendering;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.client.core.gl.GlBuffer;
@@ -29,7 +30,10 @@ public final class DirectLodTerrain {
     private static final int CONNECTED_REQUEST_LIMIT = 2;
     private static final long[] NO_SECTIONS = {};
     private static final int RETENTION_LIMIT = 32_768;
+    private static final int CACHED_PARENT_LIMIT = 64;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
+    private static final long DOWNGRADE_INTERVAL = TimeUnit.SECONDS.toNanos(1);
+    private static final double DOWNGRADE_DISTANCE_MARGIN_SQUARED = 1.2 * 1.2;
     private static final int MASK_BINDING = 7;
     private static final int[] HIDDEN_MASK = {};
 
@@ -56,6 +60,9 @@ public final class DirectLodTerrain {
 
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
     private final LodDrawCover cover = new LodDrawCover();
+    private final LongLinkedOpenHashSet cachedDowngrades = new LongLinkedOpenHashSet();
+    private long nextDowngrade = System.nanoTime();
+    private long earlyDowngrade = LodStageScheduler.NO_DOWNGRADE;
     private final Set<Long> unavailable = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Long> refreshed = new ConcurrentLinkedQueue<>();
     private final LongArrayList changedTiles = new LongArrayList();
@@ -182,20 +189,47 @@ public final class DirectLodTerrain {
             this.masksDirty |= this.cover.retain(region -> Double.isFinite(this.current.view.visibleDistanceSquared(region)));
         }
 
-        if (changedView) {
-            for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
-                for (var target : this.current.plan.stage(detail)) this.publish(target.key());
-            }
-        } else {
-            for (int i = 0; i < this.changedTiles.size(); i++) this.publish(this.changedTiles.getLong(i));
+        for (int i = 0; i < this.changedTiles.size(); i++) {
+            long key = this.changedTiles.getLong(i);
+            if (!changedView || !this.current.keys.contains(key)) this.publish(key, false);
         }
-        if (changedView || !this.changedTiles.isEmpty()) {
+        if (changedView) {
+            this.cachedDowngrades.clear();
+            for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+                for (var target : this.current.plan.stage(detail)) this.publish(target.key(), true);
+            }
+        }
+
+        LodStageScheduler.Batch primary = null;
+        int capacity = 0;
+        long now = System.nanoTime();
+        boolean restored = false;
+        if (this.current.view == this.requested) {
+            capacity = this.network == null ? 0 : this.network.capacity();
+            primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
+            this.stage = primary.detail();
+            if (this.network != null && this.network.preempt(this.current.keys, this.stage, LodStageScheduler.LOOKAHEAD_LIMIT)) {
+                capacity = this.network.capacity();
+                primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
+                this.stage = primary.detail();
+            }
+            restored = this.restoreCachedDowngrades(now);
+        }
+
+        if (changedView || !this.changedTiles.isEmpty() || restored) {
+            int cached = 0;
             var entries = this.tiles.long2ObjectEntrySet().fastIterator();
             while (entries.hasNext()) {
                 var entry = entries.next();
                 long key = entry.getLongKey();
                 var tile = entry.getValue();
                 if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
+                // Keep a few fully hidden parents so moving back across a detail boundary can reuse them.
+                if (!underPressure && cached < CACHED_PARENT_LIMIT && tile == Tile.DRAWABLE
+                        && WorldEngine.getLevel(key) > 0 && this.cover.hasFinerMesh(key)) {
+                    cached++;
+                    continue;
+                }
                 if (tile == Tile.WAITING) this.waiting[WorldEngine.getLevel(key)]--;
                 this.unavailable.remove(key);
                 if (this.nodes.removeTopLevel(key)) entry.setValue(Tile.REMOVING);
@@ -209,16 +243,7 @@ public final class DirectLodTerrain {
             this.nodes.trackShadowChanges().coverageChanged();
             this.masksDirty = false;
         }
-        if (this.current.view != this.requested) return;
-
-        int capacity = this.network == null ? 0 : this.network.capacity();
-        var primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
-        this.stage = primary.detail();
-        if (this.network != null && this.network.preempt(this.current.keys, this.stage, LodStageScheduler.LOOKAHEAD_LIMIT)) {
-            capacity = this.network.capacity();
-            primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
-            this.stage = primary.detail();
-        }
+        if (primary == null) return;
         if (this.stage < 0) {
             this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
             long[] connected = this.connectedDemand(capacity);
@@ -231,12 +256,19 @@ public final class DirectLodTerrain {
         int primaryFetches = this.network == null ? 0 : this.network.inFlightAt(this.stage);
         int primaryReserve = Math.max(0, LodStageScheduler.PRIMARY_BURST - primaryFetches);
         int previewFetchCapacity = Math.max(0, capacity - Math.min(primary.fetch().length, primaryReserve));
+        boolean allowDowngrade = now - this.nextDowngrade >= 0 && this.tiles.get(this.earlyDowngrade) != Tile.WAITING;
         var preview = LodStageScheduler.lookahead(this.current.plan, this.stage, this::status,
-                key -> !this.cover.covers(key), adjacentFetches, adjacentBuilds, previewFetchCapacity);
+                key -> !this.cover.covers(key), allowDowngrade ? this::isLateDowngrade : null,
+                adjacentFetches, adjacentBuilds, previewFetchCapacity);
 
         this.nodes.setAdmittedDetail(this.stage, adjacent < this.waiting.length);
         this.enqueueBuilds(primary, BUILD_LIMIT - this.waiting[this.stage]);
         this.enqueueBuilds(preview, preview.build().length);
+        if (preview.downgrade() != LodStageScheduler.NO_DOWNGRADE) {
+            this.earlyDowngrade = preview.downgrade();
+            this.nextDowngrade = now + DOWNGRADE_INTERVAL;
+            LodWorkTrace.section("directDowngradeBuild", this.earlyDowngrade, 0, this.viewId);
+        }
         if (this.network != null) {
             long[] connected = this.connectedDemand(previewFetchCapacity - preview.fetch().length);
             var near = primary.fetch();
@@ -250,6 +282,32 @@ public final class DirectLodTerrain {
             var demand = LodStageScheduler.orderFetches(near, next);
             if (demand.length != 0) this.network.fetch(demand, connected);
         }
+    }
+
+    private boolean isLateDowngrade(LodTargetPlan.Target target) {
+        // Allow the ordinary scheduler to handle tiles just past the detail boundary.
+        return !this.current.view.refines(WorldEngine.getLevel(target.key()),
+                target.distanceSquared() / DOWNGRADE_DISTANCE_MARGIN_SQUARED)
+                && this.cover.hasFinerMesh(target.key());
+    }
+
+    private boolean restoreCachedDowngrades(long now) {
+        boolean restored = false;
+        while (!this.cachedDowngrades.isEmpty()) {
+            long key = this.cachedDowngrades.firstLong();
+            boolean outOfPriority = this.stage >= 0 && WorldEngine.getLevel(key) > this.stage;
+            if (outOfPriority && now - this.nextDowngrade < 0) break;
+            this.cachedDowngrades.removeFirstLong();
+            if (this.tiles.get(key) != Tile.DRAWABLE || !this.cover.publish(key, true)) continue;
+            restored = true;
+            LodWorkTrace.section("directCachedDowngrade", key, 0, this.viewId);
+            if (outOfPriority) {
+                this.nextDowngrade = now + DOWNGRADE_INTERVAL;
+                break;
+            }
+        }
+        this.masksDirty |= restored;
+        return restored;
     }
 
     private long[] connectedDemand(int capacity) {
@@ -300,10 +358,15 @@ public final class DirectLodTerrain {
                 && this.nearTerrain.fullySubmitsTile(x << 1, y << 1, z << 1, this.minY, this.maxY);
     }
 
-    private void publish(long key) {
+    private void publish(long key, boolean useCachedBudget) {
         var tile = this.tiles.get(key);
         if (tile == Tile.DRAWABLE) {
             if (this.current.keys.contains(key)) {
+                if (useCachedBudget && key != this.earlyDowngrade && this.cover.hasFinerMesh(key)) {
+                    this.cachedDowngrades.add(key);
+                    return;
+                }
+                this.cachedDowngrades.remove(key);
                 this.masksDirty |= this.cover.publish(key, true);
             } else if (!this.cover.draws(key)) {
                 this.masksDirty = true;
@@ -357,7 +420,11 @@ public final class DirectLodTerrain {
     }
 
     public void bind() {
-        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, MASK_BINDING, this.maskBuffer.id);
+        this.bind(MASK_BINDING);
+    }
+
+    public void bind(int binding) {
+        glBindBufferBase(GL_SHADER_STORAGE_BUFFER, binding, this.maskBuffer.id);
     }
 
     public void addDebug(List<String> debug) {

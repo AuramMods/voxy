@@ -101,4 +101,26 @@ class LodDrawCoverTest {
         assertEquals(LodDrawCover.NO_COVER, cover.at(0, 0, 0));
         assertEquals(fine, cover.at(1, 0, 0));
     }
+
+    @Test
+    void detectsFinerMeshesWithoutMistakingClippedParentsOrEmptyChildrenForFineDraws() {
+        var cover = new LodDrawCover();
+        long parent = WorldEngine.getWorldSectionId(2, -1, 0, 0);
+        long child = WorldEngine.getWorldSectionId(1, -2, 0, 0);
+        long fine = WorldEngine.getWorldSectionId(0, -4, 0, 0);
+
+        cover.publish(parent, true);
+        cover.publish(fine, false);
+        assertFalse(cover.hasFinerMesh(parent));
+        assertFalse(cover.hasFinerMesh(child));
+
+        cover.publish(fine, true);
+        assertTrue(cover.hasFinerMesh(parent));
+        assertTrue(cover.hasFinerMesh(child));
+
+        cover.publish(child, true);
+        assertFalse(cover.draws(fine));
+        assertFalse(cover.hasFinerMesh(child));
+        assertTrue(cover.hasFinerMesh(parent));
+    }
 }

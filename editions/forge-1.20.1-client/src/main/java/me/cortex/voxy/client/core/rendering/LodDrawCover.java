@@ -91,6 +91,20 @@ public final class LodDrawCover {
         return this.meshRegions.containsKey(mesh);
     }
 
+    boolean hasFinerMesh(long key) {
+        return this.hasFinerMesh(key, WorldEngine.getLevel(key));
+    }
+
+    private boolean hasFinerMesh(long key, int detail) {
+        long owner = this.regions.get(key);
+        if (owner != NO_COVER) return owner != NO_MESH && WorldEngine.getLevel(owner) < detail;
+        if (!this.descendants.containsKey(key)) return false;
+        for (int i = 0; i < 8; i++) {
+            if (this.hasFinerMesh(child(key, i), detail)) return true;
+        }
+        return false;
+    }
+
     /** Confirmed empty regions count as covered, including when children partition the region. */
     boolean covers(long key) {
         long ancestor = key;

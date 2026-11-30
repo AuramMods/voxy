@@ -33,22 +33,10 @@ layout(location = 2) out float boundaryDistanceSquared;
 layout(location = 3) out vec3 trackLocalPosition;
 
 #ifdef VOXY_DIRECT_TARGETS
-layout(binding = 7, std430) readonly buffer DirectCoverBuffer { uint coverWords[]; };
+#define DIRECT_COVER_BINDING 7
+#import <voxy:lod/gl46/direct_cover.glsl>
 layout(location = 4) out vec3 coverLocalPosition;
 layout(location = 5) flat out ivec2 coverMask;
-
-int lookupCoverMask(uvec2 pos) {
-    uint mask = coverWords[0];
-    uint slot = (pos.x * 73856093u ^ pos.y * 19349663u) & mask;
-    for (uint probes = 0u; probes <= mask; probes++) {
-        uint index = 4u + slot * 4u;
-        int offset = int(coverWords[index + 2u]);
-        if (offset == 0) return 0;
-        if (all(equal(uvec2(coverWords[index], coverWords[index + 1u]), pos))) return offset;
-        slot = (slot + 1u) & mask;
-    }
-    return 0;
-}
 #endif
 
 #ifdef USE_NV_JANK
