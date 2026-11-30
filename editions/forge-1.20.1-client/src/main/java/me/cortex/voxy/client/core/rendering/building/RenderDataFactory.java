@@ -1858,11 +1858,8 @@ public class RenderDataFactory {
         this.blockMesher.emitShapedFluidQuad(firstCoord, secondCoord, payload, quad);
     }
 
-    private void emitDirectFluidBoundary(int firstIndex, int secondIndex, int axis, int plane, int firstCoord, int secondCoord) {
-        boolean firstFluid = hasFluid(firstIndex);
-        boolean secondFluid = hasFluid(secondIndex);
-        if (!firstFluid && !secondFluid) return;
-
+    private void emitDirectFluidBoundary(int firstIndex, int secondIndex, boolean firstFluid, boolean secondFluid,
+                                         int axis, int plane, int firstCoord, int secondCoord) {
         int fluidIndex;
         int neighborIndex;
         int facingForward;
@@ -1870,18 +1867,17 @@ public class RenderDataFactory {
         int shapePayload;
 
         if (firstFluid && secondFluid) {
-            int firstDescriptor = fluidDescriptor(firstIndex);
-            int secondDescriptor = fluidDescriptor(secondIndex);
             int firstKind = fluidKind(firstIndex);
             int secondKind = fluidKind(secondIndex);
-            int firstHeight = firstKind != 0 ? effectiveFluidHeight(firstIndex) : firstDescriptor & 31;
-            int secondHeight = secondKind != 0 ? effectiveFluidHeight(secondIndex) : secondDescriptor & 31;
             if (firstKind != 0 && firstKind == secondKind) return;
+
+            int firstDescriptor = firstKind == 0 ? fluidDescriptor(firstIndex) : 0;
+            int secondDescriptor = firstKind == 0 ? fluidDescriptor(secondIndex) : 0;
             if (firstKind == 0 && firstDescriptor == secondDescriptor) return;
 
-            if ((firstKind != 0 && firstKind == secondKind)
-                    || (firstKind == 0 && secondKind == 0
-                    && (firstDescriptor & (1 << 5)) == (secondDescriptor & (1 << 5)))) {
+            if (firstKind == 0 && secondKind == 0 && (firstDescriptor & (1 << 5)) == (secondDescriptor & (1 << 5))) {
+                int firstHeight = firstDescriptor & 31;
+                int secondHeight = secondDescriptor & 31;
                 if (firstHeight == secondHeight) return;
                 boolean firstHigher = firstHeight > secondHeight;
                 fluidIndex = firstHigher ? firstIndex : secondIndex;
@@ -1921,13 +1917,26 @@ public class RenderDataFactory {
     private void generateDirectHorizontalFluidGeometry() {
         for (int y = 0; y < 32; y++) {
             for (int z = 0; z < 32; z++) {
-                for (int x = 0; x < 32; x++) {
-                    int index = x | (z << 5) | (y << 10);
-                    if (x < 31) {
-                        emitDirectFluidBoundary(index, index + 1, 2, x, z, y);
+                int row = (y << 5) | z;
+                int fluids = this.fluidMasks[row];
+                int next = z < 31 ? this.fluidMasks[row + 1] : 0;
+                // Include a face if either side is fluid. The outer faces are emitted separately.
+                int xCandidates = (fluids | (fluids >>> 1)) & Integer.MAX_VALUE;
+                int zCandidates = z < 31 ? fluids | next : 0;
+                int candidates = xCandidates | zCandidates;
+                while (candidates != 0) {
+                    int x = Integer.numberOfTrailingZeros(candidates);
+                    int bit = 1 << x;
+                    candidates &= candidates - 1;
+                    int index = (row << 5) | x;
+                    boolean firstFluid = (fluids & bit) != 0;
+                    if ((xCandidates & bit) != 0) {
+                        emitDirectFluidBoundary(index, index + 1, firstFluid, (fluids & (bit << 1)) != 0,
+                                2, x, z, y);
                     }
-                    if (z < 31) {
-                        emitDirectFluidBoundary(index, index + 32, 1, z, x, y);
+                    if ((zCandidates & bit) != 0) {
+                        emitDirectFluidBoundary(index, index + 32, firstFluid, (next & bit) != 0,
+                                1, z, x, y);
                     }
                 }
             }
