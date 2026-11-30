@@ -217,8 +217,7 @@ public class VoxyRenderSystem {
 
                 world.setDirtyCallback((section, flags, neighbors) -> {
                     this.nodeManager.worldEvent(section, flags, neighbors);
-                    var volume = this.lpvVolume;
-                    if (volume != null && section.lvl == 0) volume.invalidate();
+                    if (section.lvl == 0) this.invalidateLpv();
                 });
 
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
@@ -772,6 +771,11 @@ public class VoxyRenderSystem {
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    public void invalidateLpv() {
+        var volume = this.lpvVolume;
+        if (volume != null) volume.invalidate();
     }
 
     public VoxyLpvVolume getLpvVolume() {

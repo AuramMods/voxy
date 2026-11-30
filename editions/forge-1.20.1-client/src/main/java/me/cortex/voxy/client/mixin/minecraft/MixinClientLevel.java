@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.mixin.minecraft;
 
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.commonImpl.VoxyInstance;
@@ -13,6 +14,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.SectionPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.profiling.ProfilerFiller;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.level.block.state.BlockState;
@@ -49,9 +51,18 @@ public abstract class MixinClientLevel {
         this.bottomSectionY = ((Level)(Object)this).getMinBuildHeight()>>4;
     }
 
+    @Inject(method = "onChunkLoaded", at = @At("TAIL"))
+    private void voxy$invalidateLpvOnChunkData(ChunkPos chunk, CallbackInfo ci) {
+        var renderer = IGetVoxyRenderSystem.getNullable();
+        if (renderer != null) renderer.invalidateLpv();
+    }
+
     @Inject(method = "setBlocksDirty", at = @At("TAIL"))
     private void voxy$injectIngestOnStateChange(BlockPos pos, BlockState old, BlockState updated, CallbackInfo cir) {
         if (old == updated) return;
+
+        var renderer = IGetVoxyRenderSystem.getNullable();
+        if (renderer != null) renderer.invalidateLpv();
 
         //TODO: is this _really_ needed, we should have enough processing power to not need todo it if its only a
         // block removal

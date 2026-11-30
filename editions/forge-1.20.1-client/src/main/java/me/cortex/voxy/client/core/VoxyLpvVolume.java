@@ -2,6 +2,8 @@ package me.cortex.voxy.client.core;
 
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
+import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
@@ -12,16 +14,20 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.PalettedContainer;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ShortBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.LongPredicate;
 import java.util.function.IntUnaryOperator;
+import java.util.function.LongPredicate;
 
 import static org.lwjgl.opengl.GL11C.*;
 import static org.lwjgl.opengl.GL12C.*;
@@ -32,7 +38,7 @@ import static org.lwjgl.opengl.GL30C.GL_R16UI;
 import static org.lwjgl.opengl.GL30C.GL_RED_INTEGER;
 import static org.lwjgl.opengl.GL41C.glProgramUniform4i;
 
-/** Exact block material IDs from cached LOD 0 sections for shader-pack light propagation. */
+/** Exact block material IDs from client chunks and cached LOD 0 for light propagation. */
 public final class VoxyLpvVolume implements AutoCloseable {
     private static final long REFRESH_INTERVAL = TimeUnit.MILLISECONDS.toNanos(750);
     private static final int[] UNPACK_PARAMETERS = {
@@ -42,11 +48,13 @@ public final class VoxyLpvVolume implements AutoCloseable {
 
     private final WorldEngine world;
     private final int side;
-    private final Int2IntOpenHashMap materials = new Int2IntOpenHashMap();
+    private final Int2IntOpenHashMap cachedMaterials = new Int2IntOpenHashMap();
+    private final Reference2IntOpenHashMap<BlockState> liveMaterials = new Reference2IntOpenHashMap<>();
     private final AtomicLong changes = new AtomicLong();
     private ShortBuffer pixels;
     private CompletableFuture<Boolean> pending;
     private Request requested;
+    private List<LevelChunk> requestedClientChunks = List.of();
     private Request uploaded;
     private long lastRequest;
     private int texture;
@@ -101,15 +109,23 @@ public final class VoxyLpvVolume implements AutoCloseable {
         if (this.pending == null && (this.lastRequest == 0 || now - this.lastRequest >= REFRESH_INTERVAL)) {
             this.lastRequest = now;
             var level = minecraft.level;
-            var chunks = level.getChunkSource();
+            var chunks = (ICheekyClientChunkCache) level.getChunkSource();
+            var clientChunks = new ArrayList<LevelChunk>();
             var request = new Request(x, y, z, this.side, this.changes.get(), level.getMinBuildHeight(),
-                    level.getMaxBuildHeight(), key -> chunks.hasChunk(ChunkPos.getX(key), ChunkPos.getZ(key)));
-            if (!request.matches(this.requested)) {
+                    level.getMaxBuildHeight(), key -> {
+                        var chunk = chunks.voxy$cheekyGetChunk(ChunkPos.getX(key), ChunkPos.getZ(key));
+                        if (chunk == null) return false;
+                        clientChunks.add(chunk);
+                        return true;
+                    });
+            if (!request.matches(this.requested) || !clientChunks.equals(this.requestedClientChunks)) {
                 this.requested = request;
-                if (request.hasDistantChunks()) {
+                this.requestedClientChunks = clientChunks;
+                if (request.firstSectionY <= request.lastSectionY) {
                     if (this.pixels == null) this.pixels = MemoryUtil.memAllocShort(this.side * this.side * this.side);
                     var blockIds = WorldRenderingSettings.INSTANCE.getBlockStateIds();
-                    this.pending = CompletableFuture.supplyAsync(() -> this.read(request, blockIds));
+                    var liveSections = snapshotClientSections(clientChunks, request);
+                    this.pending = CompletableFuture.supplyAsync(() -> this.read(request, blockIds, liveSections));
                 } else {
                     this.uploaded = null;
                 }
@@ -125,20 +141,41 @@ public final class VoxyLpvVolume implements AutoCloseable {
         return this.texture;
     }
 
-    private boolean read(Request request, Object2IntMap<BlockState> blockIds) {
+    private static List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request) {
+        var sections = new ArrayList<ClientSection>();
+        for (var chunk : chunks) {
+            int firstY = Math.max(chunk.getMinSection(), request.y >> 4);
+            int lastY = Math.min(chunk.getMaxSection() - 1, (request.y + request.side - 1) >> 4);
+            for (int y = firstY; y <= lastY; y++) {
+                var section = chunk.getSection(y - chunk.getMinSection());
+                if (section.hasOnlyAir()) continue;
+                // Copy the packed palette on the client thread. The worker reads no mutable chunk state.
+                sections.add(new ClientSection(chunk.getPos().getMinBlockX(), y << 4,
+                        chunk.getPos().getMinBlockZ(), section.getStates().copy()));
+            }
+        }
+        return sections;
+    }
+
+    private record ClientSection(int x, int y, int z, PalettedContainer<BlockState> states) {}
+
+    private boolean read(Request request, Object2IntMap<BlockState> blockIds, List<ClientSection> liveSections) {
         MemoryUtil.memSet(this.pixels, 0);
         var mapper = this.world.getMapper();
-        IntUnaryOperator shaderMaterial = blockId -> this.materials.computeIfAbsent(blockId, (int id) -> {
-            var state = mapper.getBlockStateFromBlockId(id);
-            int mapped = blockIds == null ? -1 : blockIds.getOrDefault(state, -1);
-            return materialId(mapped, state.getLightEmission());
-        });
+        IntUnaryOperator shaderMaterial = blockId -> this.cachedMaterials.computeIfAbsent(blockId,
+                (int id) -> this.getMaterial(mapper.getBlockStateFromBlockId(id), blockIds));
         boolean nonEmpty = false;
+        for (var section : liveSections) {
+            if (this.closing) return false;
+            nonEmpty |= copyClientSection(section.x, section.y, section.z, request,
+                    index -> this.getMaterial(section.states.get(index & 15, index >> 8, (index >> 4) & 15), blockIds),
+                    this.pixels);
+        }
         for (int y = request.firstSectionY; y <= request.lastSectionY; y++) {
             for (int z = request.z >> 5; z <= (request.z + this.side - 1) >> 5; z++) {
                 for (int x = request.x >> 5; x <= (request.x + this.side - 1) >> 5; x++) {
                     if (this.closing) return false;
-                    if (!request.intersectsDistantChunks(x, z)) continue;
+                    if (!request.intersectsCachedChunks(x, z)) continue;
                     var section = this.world.acquireIfExists(0, x, y, z);
                     if (section == null) continue;
                     try {
@@ -169,7 +206,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
         boolean written = false;
         for (int chunkZ = minZ >> 4; chunkZ <= (maxZ - 1) >> 4; chunkZ++) {
             for (int chunkX = minX >> 4; chunkX <= (maxX - 1) >> 4; chunkX++) {
-                if (!request.isDistant(chunkX, chunkZ)) continue;
+                if (!request.needsCachedChunk(chunkX, chunkZ)) continue;
                 int firstX = Math.max(minX, chunkX << 4);
                 int lastX = Math.min(maxX, (chunkX + 1) << 4);
                 int firstZ = Math.max(minZ, chunkZ << 4);
@@ -191,10 +228,44 @@ public final class VoxyLpvVolume implements AutoCloseable {
         return written;
     }
 
-    static int materialId(int mapped, int emission) {
+    static boolean copyClientSection(int originX, int originY, int originZ, Request request,
+            IntUnaryOperator shaderMaterial, ShortBuffer pixels) {
+        int side = request.side;
+        int minX = Math.max(originX, request.x);
+        int minY = Math.max(originY, request.y);
+        int minZ = Math.max(originZ, request.z);
+        int maxX = Math.min(originX + 16, request.x + side);
+        int maxY = Math.min(originY + 16, request.y + side);
+        int maxZ = Math.min(originZ + 16, request.z + side);
+        boolean written = false;
+        for (int z = minZ; z < maxZ; z++) {
+            for (int y = minY; y < maxY; y++) {
+                int from = minX - originX + 16 * (z - originZ + 16 * (y - originY));
+                int to = minX - request.x + side * (y - request.y + side * (z - request.z));
+                for (int x = minX; x < maxX; x++, from++, to++) {
+                    int material = shaderMaterial.applyAsInt(from);
+                    if (material == 0) continue;
+                    pixels.put(to, (short) material);
+                    written = true;
+                }
+            }
+        }
+        return written;
+    }
+
+    private int getMaterial(BlockState state, Object2IntMap<BlockState> blockIds) {
+        int material = this.liveMaterials.getOrDefault(state, -1);
+        if (material >= 0) return material;
+        material = state.isAir() ? 0 : materialId(blockIds == null ? -1 : blockIds.getOrDefault(state, -1),
+                state.getLightEmission(), state.canOcclude());
+        this.liveMaterials.put(state, material);
+        return material;
+    }
+
+    static int materialId(int mapped, int emission, boolean occludes) {
         // AuramBliss reserves 1 for ordinary blocks and 200..214 for generic emitters.
         if (mapped > 0 && mapped < 2048) return mapped;
-        return emission > 0 ? 199 + Math.min(emission, 15) : 1;
+        return emission > 0 ? 199 + Math.min(emission, 15) : occludes ? 1 : 0;
     }
 
     private void upload() {
@@ -239,8 +310,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
         final int firstSectionY, lastSectionY;
         private final long revision;
         private final int firstChunkX, firstChunkZ, chunksX, chunksZ;
-        private final boolean[] distantChunks;
-        private final boolean hasDistantChunks;
+        private final boolean[] cachedChunks;
 
         Request(int x, int y, int z, int side, long revision, int minBuildHeight, int maxBuildHeight,
                 LongPredicate vanillaChunkLoaded) {
@@ -255,40 +325,33 @@ public final class VoxyLpvVolume implements AutoCloseable {
             this.firstChunkZ = z >> 4;
             this.chunksX = ((x + side - 1) >> 4) - this.firstChunkX + 1;
             this.chunksZ = ((z + side - 1) >> 4) - this.firstChunkZ + 1;
-            this.distantChunks = new boolean[this.chunksX * this.chunksZ];
-            boolean hasDistant = false;
+            this.cachedChunks = new boolean[this.chunksX * this.chunksZ];
             for (int dz = 0; dz < this.chunksZ; dz++) {
                 for (int dx = 0; dx < this.chunksX; dx++) {
-                    // Client chunk residency is captured on the render thread, before the worker reads Voxy.
-                    boolean distant = !vanillaChunkLoaded.test(ChunkPos.asLong(this.firstChunkX + dx, this.firstChunkZ + dz));
-                    this.distantChunks[dx + dz * this.chunksX] = distant;
-                    hasDistant |= distant;
+                    // Client data, including empty sections, takes priority over cached blocks.
+                    this.cachedChunks[dx + dz * this.chunksX] =
+                            !vanillaChunkLoaded.test(ChunkPos.asLong(this.firstChunkX + dx, this.firstChunkZ + dz));
                 }
             }
-            this.hasDistantChunks = hasDistant;
-        }
-
-        boolean hasDistantChunks() {
-            return this.hasDistantChunks && this.firstSectionY <= this.lastSectionY;
         }
 
         boolean matches(Request other) {
             return other != null && this.x == other.x && this.y == other.y && this.z == other.z
-                    && this.revision == other.revision && Arrays.equals(this.distantChunks, other.distantChunks);
+                    && this.revision == other.revision && Arrays.equals(this.cachedChunks, other.cachedChunks);
         }
 
-        boolean isDistant(int x, int z) {
+        boolean needsCachedChunk(int x, int z) {
             int dx = x - this.firstChunkX;
             int dz = z - this.firstChunkZ;
             return dx >= 0 && dx < this.chunksX && dz >= 0 && dz < this.chunksZ
-                    && this.distantChunks[dx + dz * this.chunksX];
+                    && this.cachedChunks[dx + dz * this.chunksX];
         }
 
-        boolean intersectsDistantChunks(int sectionX, int sectionZ) {
+        boolean intersectsCachedChunks(int sectionX, int sectionZ) {
             int x = sectionX << 1;
             int z = sectionZ << 1;
-            return this.isDistant(x, z) || this.isDistant(x + 1, z)
-                    || this.isDistant(x, z + 1) || this.isDistant(x + 1, z + 1);
+            return this.needsCachedChunk(x, z) || this.needsCachedChunk(x + 1, z)
+                    || this.needsCachedChunk(x, z + 1) || this.needsCachedChunk(x + 1, z + 1);
         }
     }
 }
