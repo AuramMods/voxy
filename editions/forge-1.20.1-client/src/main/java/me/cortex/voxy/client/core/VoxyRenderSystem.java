@@ -201,8 +201,9 @@ public class VoxyRenderSystem {
             {
                 this.modelService = new ModelBakerySubsystem(world.getMapper());
                 var sectionUpdates = new SectionUpdateRouter();
+                var level = Minecraft.getInstance().level;
                 this.renderGen = new RenderGenerationService(world, this.modelService, sm,
-                        IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()), sectionUpdates);
+                        IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()), sectionUpdates, level.getMinBuildHeight());
 
                 borrowedGeometry = RenderResourceReuse.getOrCreateGeometryBuffer();
                 this.geometryData = new BasicSectionGeometryData(1<<20, borrowedGeometry);
@@ -222,7 +223,6 @@ public class VoxyRenderSystem {
 
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
 
-                var level = Minecraft.getInstance().level;
                 var network = me.cortex.voxy.client.network.ClientLodStream.directSession(world);
                 this.directTerrain = me.cortex.voxy.client.network.ClientLodStream.DIRECT_TARGETS_ENABLED
                         && (network != null || Minecraft.getInstance().hasSingleplayerServer())

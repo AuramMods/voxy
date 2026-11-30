@@ -43,6 +43,8 @@ public class RenderDataFactory {
     private final WorldEngine world;
     private final ModelFactory modelMan;
     private final SectionUpdateRouter watcher;
+    private final int minBuildHeight;
+    private int worldFloorLayer;
     private final Lod0ModelView connectedView;
     private final IntArrayList connectedVoxels = new IntArrayList();
     private static final Set<Class<?>> LOGGED_CONNECTED_MODEL_ERRORS = ConcurrentHashMap.newKeySet();
@@ -135,8 +137,6 @@ public class RenderDataFactory {
                 }
             }
 
-            RenderDataFactory.this.quadCount++;
-
             x -= length-1;
             z -= width-1;
 
@@ -176,6 +176,9 @@ public class RenderDataFactory {
 
             final int axis = this.axis;
             int face = (axis<<1)|axisSide;
+            // Omit the underside against the void, even when the floor falls inside a coarse section.
+            if (face == 0 && auxPos == RenderDataFactory.this.worldFloorLayer) return;
+            RenderDataFactory.this.quadCount++;
 
             int encodedPosition = face;
             encodedPosition |= encodedSizeBits >= 0
@@ -234,18 +237,24 @@ public class RenderDataFactory {
         return (quad & ~QUAD_MODEL_MASK) | ((long) modelId << 26);
     }
 
+    static int worldFloorLayer(int minBuildHeight, int sectionY, int detail) {
+        return (minBuildHeight >> detail) - (sectionY << 5);
+    }
+
     private final Mesher blockMesher = new Mesher();
     private final Mesher secondaryBlockMesher = new Mesher();
 
-    public RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets, SectionUpdateRouter watcher) {
-        this(world, modelManager, emitMeshlets, false, watcher);
+    public RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets,
+                             SectionUpdateRouter watcher, int minBuildHeight) {
+        this(world, modelManager, emitMeshlets, false, watcher, minBuildHeight);
     }
     /** 创建并复用区段建面工作区；所有数组均属于当前构建线程。 */
     private RenderDataFactory(WorldEngine world, ModelFactory modelManager, boolean emitMeshlets, boolean generateOccupancy,
-                              SectionUpdateRouter watcher) {
+                              SectionUpdateRouter watcher, int minBuildHeight) {
         this.world = world;
         this.modelMan = modelManager;
         this.watcher = watcher;
+        this.minBuildHeight = minBuildHeight;
         this.connectedView = this.modelMan.createConnectedWorldView(this.surfaceView);
         if (generateOccupancy && BUILD_OCCUPANCY_SET) {
             this.occupancy = new OccupancySet();
@@ -2395,6 +2404,7 @@ public class RenderDataFactory {
 
     private BuiltSection generateMeshWithView(WorldSection section) {
         int modelRevision = this.modelMan.modelRevision();
+        this.worldFloorLayer = worldFloorLayer(this.minBuildHeight, section.y, section.lvl);
         this.modelInputs.clear();
         this.lastModelInput = 0;
         this.connectedVoxels.clear();

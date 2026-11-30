@@ -85,7 +85,7 @@ public class RenderGenerationService {
 
 
     public RenderGenerationService(WorldEngine world, ModelBakerySubsystem modelBakery, ServiceManager sm,
-                                   boolean emitMeshlets, SectionUpdateRouter watcher) {
+                                   boolean emitMeshlets, SectionUpdateRouter watcher, int minBuildHeight) {
         this.emitMeshlets = emitMeshlets;
         this.world = world;
         this.watcher = watcher;
@@ -93,7 +93,8 @@ public class RenderGenerationService {
 
         this.service = sm.createService(()->{
             //Thread local instance of the factory
-            var factory = new RenderDataFactory(this.world, this.modelBakery.factory, this.emitMeshlets, this.watcher);
+            var factory = new RenderDataFactory(this.world, this.modelBakery.factory, this.emitMeshlets,
+                    this.watcher, minBuildHeight);
             IntOpenHashSet seenMissed = new IntOpenHashSet(128);
             return new Pair<>(() -> {
                 this.processJob(factory, seenMissed);
