@@ -18,6 +18,7 @@ import me.cortex.voxy.common.world.WorldSection;
 import me.cortex.voxy.common.world.SurfaceWorldView;
 import me.cortex.voxy.common.world.other.Mapper;
 import me.cortex.voxy.commonImpl.VoxyCommon;
+import net.minecraft.world.level.block.Blocks;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
@@ -30,6 +31,7 @@ public class RenderDataFactory {
 
     private static final boolean CHECK_NEIGHBOR_FACE_OCCLUSION = true;
     private static final boolean DISABLE_CULL_SAME_OCCLUDES = false;//TODO: FIX TRANSLUCENTS (e.g. stained glass) breaking on chunk boarders with this set to false (it might be something else????)
+    private static final int BEDROCK_FLOOR_THICKNESS = 5;
 
     private static final boolean VERIFY_MESHING = VoxyCommon.isVerificationFlagOn("verifyMeshing");
 
@@ -45,6 +47,7 @@ public class RenderDataFactory {
     private final SectionUpdateRouter watcher;
     private final int minBuildHeight;
     private int worldFloorLayer;
+    private int bedrockFloorLayers;
     private final Lod0ModelView connectedView;
     private final IntArrayList connectedVoxels = new IntArrayList();
     private static final Set<Class<?>> LOGGED_CONNECTED_MODEL_ERRORS = ConcurrentHashMap.newKeySet();
@@ -93,6 +96,14 @@ public class RenderDataFactory {
         public int axis = 0;//Y,Z,X
 
         private void putBlock(int voxelIndex, int face, long data) {
+            // Keep natural floor bedrock in the occlusion masks but leave it out of the mesh.
+            if ((RenderDataFactory.this.bedrockFloorLayers & (1 << (voxelIndex >>> 10))) != 0) {
+                int blockId = Mapper.getBlockId(RenderDataFactory.this.rawSectionData[voxelIndex]);
+                if (RenderDataFactory.this.world.getMapper().getBlockStateFromBlockId(blockId).is(Blocks.BEDROCK)) {
+                    this.skip(1);
+                    return;
+                }
+            }
             if (RenderDataFactory.this.connectedFacesActive) {
                 int variant = Short.toUnsignedInt(RenderDataFactory.this.connectedFaces[voxelIndex * 6 + face]);
                 if (variant != 0) {
@@ -239,6 +250,12 @@ public class RenderDataFactory {
 
     static int worldFloorLayer(int minBuildHeight, int sectionY, int detail) {
         return (minBuildHeight >> detail) - (sectionY << 5);
+    }
+
+    static int bedrockFloorLayers(int minBuildHeight, int sectionY, int detail) {
+        int first = Math.max(0, worldFloorLayer(minBuildHeight, sectionY, detail));
+        int last = Math.min(31, worldFloorLayer(minBuildHeight + BEDROCK_FLOOR_THICKNESS - 1, sectionY, detail));
+        return first <= last ? (-1 << first) & (-1 >>> (31 - last)) : 0;
     }
 
     private final Mesher blockMesher = new Mesher();
@@ -2405,6 +2422,7 @@ public class RenderDataFactory {
     private BuiltSection generateMeshWithView(WorldSection section) {
         int modelRevision = this.modelMan.modelRevision();
         this.worldFloorLayer = worldFloorLayer(this.minBuildHeight, section.y, section.lvl);
+        this.bedrockFloorLayers = bedrockFloorLayers(this.minBuildHeight, section.y, section.lvl);
         this.modelInputs.clear();
         this.lastModelInput = 0;
         this.connectedVoxels.clear();
