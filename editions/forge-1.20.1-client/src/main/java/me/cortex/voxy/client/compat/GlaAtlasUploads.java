@@ -25,6 +25,7 @@ public final class GlaAtlasUploads {
     private static final UploadBatch BATCH = new UploadBatch();
 
     private static Boolean gla;
+    private static boolean directStaging;
     private static int animationAtlas;
     private static int cachedAtlas;
     private static Object frameSprite;
@@ -57,6 +58,7 @@ public final class GlaAtlasUploads {
         }
         int previous = animationAtlas;
         animationAtlas = atlas;
+        directStaging = !"false".equals(System.getProperty("voxy.atlas.directStaging"));
         try {
             tick.run();
         } finally {
@@ -108,7 +110,8 @@ public final class GlaAtlasUploads {
         // Cache hits can copy immediately. Group only uploads that need CPU pixel transfers.
         if (cached == null && !closesImage && pixels != 0 && width <= UploadBatch.SIZE && height <= UploadBatch.SIZE
                 && glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING) == 0) {
-            BATCH.add(level, x, y, width, height, pixels, imageWidth, skipX, skipY, key);
+            BATCH.add(level, x, y, width, height, pixels, imageWidth, skipX, skipY, key,
+                    directStaging && atlasFormat == GL_RGBA8);
             return true;
         }
 
@@ -123,7 +126,7 @@ public final class GlaAtlasUploads {
         int previousRead = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
         int previousDraw = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
         boolean scissored = glIsEnabled(GL_SCISSOR_TEST);
-        allocate();
+        allocateFramebuffers();
         int pendingTexture = 0;
         try {
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFramebuffer);
@@ -141,8 +144,8 @@ public final class GlaAtlasUploads {
                 glBindTexture(target, source);
                 defineTexture(width, height, pixels);
             } else {
-                source = stagingTexture;
                 uploadTransient(width, height, pixels);
+                source = stagingTexture;
             }
 
             glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
@@ -178,6 +181,7 @@ public final class GlaAtlasUploads {
     }
 
     private static void uploadTransient(int width, int height, long pixels) {
+        if (stagingTexture == 0) stagingTexture = glGenTextures();
         glBindTexture(GL_TEXTURE_2D, stagingTexture);
         if (width > stagingWidth || height > stagingHeight) {
             stagingWidth = Math.max(stagingWidth, width);
@@ -197,18 +201,19 @@ public final class GlaAtlasUploads {
         BATCH.flush();
         cachedAtlas = 0;
         if (FRAME_TEXTURES.isEmpty()) return;
-        int previousRead = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
-        glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-        glBindFramebuffer(GL_READ_FRAMEBUFFER, previousRead);
+        if (readFramebuffer != 0) {
+            int previousRead = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
+            glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, previousRead);
+        }
         FRAME_TEXTURES.values().forEach(texture -> glDeleteTextures(texture));
         FRAME_TEXTURES.clear();
         frameBytes = 0;
     }
 
-    private static void allocate() {
-        if (stagingTexture != 0) return;
-        stagingTexture = glGenTextures();
+    private static void allocateFramebuffers() {
+        if (readFramebuffer != 0) return;
         readFramebuffer = glGenFramebuffers();
         drawFramebuffer = glGenFramebuffers();
     }
@@ -216,10 +221,13 @@ public final class GlaAtlasUploads {
     public static void close() {
         invalidateAtlas();
         BATCH.close();
-        if (stagingTexture == 0) return;
-        glDeleteFramebuffers(readFramebuffer);
-        glDeleteFramebuffers(drawFramebuffer);
-        glDeleteTextures(stagingTexture);
+        if (readFramebuffer != 0) {
+            glDeleteFramebuffers(readFramebuffer);
+            glDeleteFramebuffers(drawFramebuffer);
+            readFramebuffer = 0;
+            drawFramebuffer = 0;
+        }
+        if (stagingTexture != 0) glDeleteTextures(stagingTexture);
         stagingTexture = 0;
         stagingWidth = 0;
         stagingHeight = 0;
@@ -235,9 +243,10 @@ public final class GlaAtlasUploads {
         private int nextX, nextY, rowHeight, usedWidth, usedHeight;
         private int attachedRead, attachedDraw, attachedLevel;
         private boolean readComplete, drawComplete;
+        private boolean needsFramebuffer;
 
         private record Copy(int level, int x, int y, int width, int height, FrameKey key,
-                            int stagingX, int stagingY) {}
+                            int stagingX, int stagingY, boolean direct) {}
 
         private static final class StagingPage {
             int texture;
@@ -260,7 +269,7 @@ public final class GlaAtlasUploads {
         }
 
         void add(int level, int x, int y, int width, int height, long source, int stride, int skipX, int skipY,
-                 FrameKey key) {
+                 FrameKey key, boolean direct) {
             if (this.copies.size() == MAX_COPIES) this.flush();
 
             if (this.nextX + width > SIZE) {
@@ -275,7 +284,8 @@ public final class GlaAtlasUploads {
             for (int row = 0; row < height; row++) {
                 MemoryUtil.memCopy(read + row * stride * 4L, write + row * STRIDE, width * 4L);
             }
-            this.copies.add(new Copy(level, x, y, width, height, key, this.nextX, this.nextY));
+            this.copies.add(new Copy(level, x, y, width, height, key, this.nextX, this.nextY, direct));
+            this.needsFramebuffer |= !direct;
             this.nextX += width;
             this.rowHeight = Math.max(this.rowHeight, height);
             this.usedWidth = Math.max(this.usedWidth, this.nextX);
@@ -284,36 +294,41 @@ public final class GlaAtlasUploads {
 
         void flush() {
             if (this.copies.isEmpty()) return;
-            allocate();
             int previousTexture = glGetInteger(GL_TEXTURE_BINDING_2D);
-            int previousRead = glGetInteger(GL_READ_FRAMEBUFFER_BINDING);
-            int previousDraw = glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING);
+            int previousRead = this.needsFramebuffer ? glGetInteger(GL_READ_FRAMEBUFFER_BINDING) : 0;
+            int previousDraw = this.needsFramebuffer ? glGetInteger(GL_DRAW_FRAMEBUFFER_BINDING) : 0;
             int previousUnpackBuffer = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
             int rowLength = glGetInteger(GL_UNPACK_ROW_LENGTH);
             int skipRows = glGetInteger(GL_UNPACK_SKIP_ROWS);
             int skipPixels = glGetInteger(GL_UNPACK_SKIP_PIXELS);
             int alignment = glGetInteger(GL_UNPACK_ALIGNMENT);
-            boolean scissored = glIsEnabled(GL_SCISSOR_TEST);
+            boolean scissored = this.needsFramebuffer && glIsEnabled(GL_SCISSOR_TEST);
             StagingPage page = null;
             try {
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFramebuffer);
-                if (scissored) glDisable(GL_SCISSOR_TEST);
+                if (this.needsFramebuffer) {
+                    allocateFramebuffers();
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, readFramebuffer);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, drawFramebuffer);
+                    if (scissored) glDisable(GL_SCISSOR_TEST);
+                }
                 this.attachedRead = this.attachedDraw = 0;
                 if (this.usedWidth > 0) page = this.stage();
                 for (Copy copy : this.copies) this.copyToAtlas(copy, page);
                 reportGpuCopies();
             } finally {
                 if (page != null) page.fence = new GlFence();
-                if (scissored) glEnable(GL_SCISSOR_TEST);
-                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDraw);
-                glBindFramebuffer(GL_READ_FRAMEBUFFER, previousRead);
+                if (this.needsFramebuffer) {
+                    if (scissored) glEnable(GL_SCISSOR_TEST);
+                    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, previousDraw);
+                    glBindFramebuffer(GL_READ_FRAMEBUFFER, previousRead);
+                }
                 glBindTexture(GL_TEXTURE_2D, previousTexture);
                 glBindBuffer(GL_PIXEL_UNPACK_BUFFER, previousUnpackBuffer);
                 setUnpack(rowLength, skipPixels, skipRows, alignment);
                 this.copies.clear();
+                this.needsFramebuffer = false;
                 this.nextX = this.nextY = this.rowHeight = this.usedWidth = this.usedHeight = 0;
             }
         }
@@ -349,7 +364,11 @@ public final class GlaAtlasUploads {
                 texture = stagingTexture;
             }
 
-            if (!this.blit(texture, sx, sy, animationAtlas, copy.level(), copy.x(), copy.y(), copy.width(), copy.height())) {
+            boolean direct = copy.direct();
+            if (direct) {
+                glCopyImageSubData(texture, GL_TEXTURE_2D, 0, sx, sy, 0, animationAtlas, GL_TEXTURE_2D,
+                        copy.level(), copy.x(), copy.y(), 0, copy.width(), copy.height(), 1);
+            } else if (!this.blit(texture, sx, sy, animationAtlas, copy.level(), copy.x(), copy.y(), copy.width(), copy.height())) {
                 glBindTexture(GL_TEXTURE_2D, animationAtlas);
                 setUnpack(SIZE, 0, 0, 4);
                 GlStateManager._texSubImage2D(GL_TEXTURE_2D, copy.level(), copy.x(), copy.y(), copy.width(), copy.height(),
@@ -363,7 +382,11 @@ public final class GlaAtlasUploads {
                 int cached = glGenTextures();
                 glBindTexture(GL_TEXTURE_2D, cached);
                 defineTexture(copy.width(), copy.height(), 0);
-                if (this.blit(texture, sx, sy, cached, 0, 0, 0, copy.width(), copy.height())) {
+                if (direct) {
+                    glCopyImageSubData(texture, GL_TEXTURE_2D, 0, sx, sy, 0, cached, GL_TEXTURE_2D,
+                            0, 0, 0, 0, copy.width(), copy.height(), 1);
+                }
+                if (direct || this.blit(texture, sx, sy, cached, 0, 0, 0, copy.width(), copy.height())) {
                     FRAME_TEXTURES.put(copy.key(), cached);
                     frameBytes += bytes;
                 } else {
