@@ -19,16 +19,22 @@ import java.util.concurrent.atomic.AtomicBoolean;
 /** Collects edits at column granularity and publishes them after their lighting has settled. */
 final class ServerLodEdits {
     private static final int MAX_WRITES = 4;
-    private static final int QUIET_TICKS = 5;
-    private static final int MAX_DELAY_TICKS = 20;
+    private static final int NEAR_RADIUS_CHUNKS = 8;
+    private static final int NEAR_QUIET_TICKS = 5;
+    private static final int NEAR_MAX_DELAY_TICKS = 20;
+    private static final int DISTANT_QUIET_TICKS = 60;
+    private static final int DISTANT_MAX_DELAY_TICKS = 200;
+    private static final int DISTANT_WRITE_INTERVAL_TICKS = 4;
+    private static final int RETRY_TICKS = 100;
 
     private record Column(ServerLevel level, long position) {}
 
-    private static final class Pending {
+    static final class Pending {
         final AtomicBoolean relit = new AtomicBoolean();
         volatile long stamp;
-        int readyAt;
         int firstAt;
+        int lastAt;
+        int retryAt;
         long writingStamp;
         CompletableFuture<long[]> write;
 
@@ -39,7 +45,16 @@ final class ServerLodEdits {
 
         void changed(int now) {
             this.stamp++;
-            this.readyAt = Math.min(now + QUIET_TICKS, this.firstAt + MAX_DELAY_TICKS);
+            this.lastAt = now;
+        }
+
+        boolean ready(int now, boolean near) {
+            return this.canRetry(now) && (now - this.lastAt >= (near ? NEAR_QUIET_TICKS : DISTANT_QUIET_TICKS)
+                    || now - this.firstAt >= (near ? NEAR_MAX_DELAY_TICKS : DISTANT_MAX_DELAY_TICKS));
+        }
+
+        boolean canRetry(int now) {
+            return this.retryAt == 0 || now - this.retryAt >= 0;
         }
     }
 
@@ -47,6 +62,7 @@ final class ServerLodEdits {
     private final Executor worker;
     private final Map<Column, Pending> pending = new ConcurrentHashMap<>();
     private int inFlight;
+    private int nextDistantWrite;
 
     ServerLodEdits(ServerLodService service, Executor worker) {
         this.service = service;
@@ -104,6 +120,12 @@ final class ServerLodEdits {
     }
 
     void tick(int now) {
+        this.tick(now, false);
+    }
+
+    private void tick(int now, boolean flushing) {
+        Map.Entry<Column, Pending> distant = null;
+        LevelChunk distantChunk = null;
         for (var entry : this.pending.entrySet()) {
             var column = entry.getKey();
             var edit = entry.getValue();
@@ -119,34 +141,48 @@ final class ServerLodEdits {
                         continue;
                     }
                 } catch (RuntimeException failure) {
-                    edit.readyAt = now + 100;
+                    edit.retryAt = now + RETRY_TICKS;
                     Logger.warn("Voxy could not refresh an edited column at " + new ChunkPos(column.position)
                             + " in " + column.level.dimension().location() + ": " + failure);
                 }
                 edit.write = null;
             }
-            if (now < edit.readyAt || this.inFlight >= MAX_WRITES) continue;
+            if (this.inFlight >= MAX_WRITES || !edit.canRetry(now) || (!flushing && !edit.ready(now, true))) continue;
+            boolean near = flushing || isNearPlayer(column);
+            // Keep one slot available for nearby edits and let them take precedence within this tick.
+            if (!near && (now < this.nextDistantWrite || this.inFlight >= MAX_WRITES - 1
+                    || !edit.ready(now, false) || (distant != null && edit.firstAt >= distant.getValue().firstAt))) continue;
             var position = new ChunkPos(column.position);
             var chunk = column.level.getChunkSource().getChunkNow(position.x, position.z);
             if (chunk != null && !chunk.isLightCorrect()) continue;
-            try {
-                this.schedule(column, edit, chunk);
-                edit.firstAt = now;
-            } catch (RuntimeException failure) {
-                edit.readyAt = now + 100;
-                Logger.warn("Voxy could not snapshot an edited column at " + position + ": " + failure);
+            if (near) {
+                this.trySchedule(column, edit, chunk, now);
+            } else {
+                distant = entry;
+                distantChunk = chunk;
             }
+        }
+        if (distant != null && this.inFlight < MAX_WRITES - 1
+                && this.trySchedule(distant.getKey(), distant.getValue(), distantChunk, now)) {
+            this.nextDistantWrite = now + DISTANT_WRITE_INTERVAL_TICKS;
         }
     }
 
+    private static boolean isNearPlayer(Column column) {
+        int x = ChunkPos.getX(column.position);
+        int z = ChunkPos.getZ(column.position);
+        for (var player : column.level.players()) {
+            var center = player.chunkPosition();
+            if (Math.abs(center.x - x) <= NEAR_RADIUS_CHUNKS && Math.abs(center.z - z) <= NEAR_RADIUS_CHUNKS) return true;
+        }
+        return false;
+    }
+
     void flush(int now) {
-        this.pending.values().forEach(edit -> {
-            if (edit.relit.getAndSet(false)) edit.changed(now);
-            edit.readyAt = now;
-        });
+        this.pending.values().forEach(edit -> edit.retryAt = 0);
         long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
         while (!this.pending.isEmpty() && System.nanoTime() < deadline) {
-            this.tick(now);
+            this.tick(now, true);
             var writes = this.pending.values().stream().map(edit -> edit.write)
                     .filter(java.util.Objects::nonNull).toArray(CompletableFuture[]::new);
             if (writes.length == 0) break;
@@ -168,8 +204,24 @@ final class ServerLodEdits {
     void unloading(ServerLevel level, LevelChunk chunk) {
         var column = new Column(level, chunk.getPos().toLong());
         var edit = this.pending.get(column);
-        if (edit != null && edit.write == null && this.inFlight < MAX_WRITES && chunk.isLightCorrect()) {
+        int now = level.getServer().getTickCount();
+        // Distant unloads use the saved-chunk path when their coalescing window expires.
+        if (edit != null && edit.write == null && this.inFlight < MAX_WRITES && edit.canRetry(now)
+                && chunk.isLightCorrect() && isNearPlayer(column)) {
+            this.trySchedule(column, edit, chunk, now);
+        }
+    }
+
+    private boolean trySchedule(Column column, Pending edit, LevelChunk chunk, int now) {
+        try {
             this.schedule(column, edit, chunk);
+            edit.firstAt = now;
+            edit.retryAt = 0;
+            return true;
+        } catch (RuntimeException failure) {
+            edit.retryAt = now + RETRY_TICKS;
+            Logger.warn("Voxy could not snapshot an edited column at " + new ChunkPos(column.position) + ": " + failure);
+            return false;
         }
     }
 
