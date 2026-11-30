@@ -116,6 +116,8 @@ public class HiZBuffer {
         glUniform1i(0, 0);
         int cw = this.width;
         int ch = this.height;
+        boolean resizedSeed = cw != width || ch != height;
+        glUniform2i(1, resizedSeed ? cw : 0, resizedSeed ? ch : 0);
         if (this.depthSeed != null) {
             glViewport(0, 0, cw, ch);
             glDrawArrays(GL_TRIANGLE_FAN, 0, 4);
@@ -133,6 +135,7 @@ public class HiZBuffer {
                 glTextureParameteri(this.texture.id, GL_TEXTURE_BASE_LEVEL, i);
                 glTextureParameteri(this.texture.id, GL_TEXTURE_MAX_LEVEL, i);
                 if (i==0) {
+                    glUniform2i(1, 0, 0);
                     glBindTextureUnit(0, this.texture.id);
                 }
             }

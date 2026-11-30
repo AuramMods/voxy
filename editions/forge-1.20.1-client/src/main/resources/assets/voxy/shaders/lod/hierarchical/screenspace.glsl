@@ -42,6 +42,7 @@ bool checkPointInView(vec4 point) {
 vec3 _minBB = vec3(0.0f);
 vec3 _maxBB = vec3(0.0f);
 bool _frustumCulled = false;
+bool _hizTestable = false;
 
 float _shadowScreenArea = 0.0f;
 
@@ -49,13 +50,22 @@ float _shadowScreenArea = 0.0f;
 vec2 getTAA();
 #endif
 
-UnpackedNode node22;
+float nearPlaneDistance(vec4 clip) {
+    #ifdef USE_REVERSE_Z
+    return clip.w - clip.z;
+    #elif defined(USE_ZERO_ONE_DEPTH)
+    return clip.z;
+    #else
+    return clip.z + clip.w;
+    #endif
+}
+
 //Sets up screenspace with the given node id, returns true on success false on failure/should not continue
 //Accesses data that is setup in the main traversal and is just shared to here
 void setupScreenspace(in UnpackedNode node) {
     //TODO: Need to do aabb size for the nodes, it must be an overesimate of all the children
 
-    node22 = node;
+    _hizTestable = false;
     /*
     Transform transform = transforms[getTransformIndex(node)];
 
@@ -76,6 +86,15 @@ void setupScreenspace(in UnpackedNode node) {
     //TODO: CHECK THIS IS AT ALL RIGHT
     vec4 P000 = MVP * vec4(basePos, 1);
     mat3x4 Axis = mat3x4(MVP)*float(32<<node.lodLevel);
+    if (!shadowPass) {
+        // A near-plane crossing needs clipping before perspective divide. Keep the
+        // frustum result and let the depth test handle these intersecting bounds.
+        float minNear = nearPlaneDistance(P000) + min(0.0, nearPlaneDistance(Axis[0]))
+                + min(0.0, nearPlaneDistance(Axis[1])) + min(0.0, nearPlaneDistance(Axis[2]));
+        float minW = P000.w + min(0.0, Axis[0].w) + min(0.0, Axis[1].w) + min(0.0, Axis[2].w);
+        if (minNear <= 1e-5 || minW <= 1e-5) return;
+        _hizTestable = true;
+    }
     vec4 P100 = Axis[0] + P000;
     vec4 P001 = Axis[2] + P000;
     vec4 P101 = Axis[2] + P100;
@@ -152,7 +171,7 @@ bool outsideFrustum() {
 }
 
 bool isCulledByHiz() {
-    //if (node22.lodLevel!=0) return false;
+    if (!_hizTestable) return false;
 
     //Things start breaking down if the area is the entire scree, no idea why, just abort if we hit this case
     //if ((maxBB.xy-minBB.xy)==vec2(1.0f)) return false;
@@ -169,7 +188,7 @@ bool isCulledByHiz() {
     int ml = int(miplevel);
     ssize = max(ivec2(1), ssize>>ml);
     ivec2 mxbb = min(ivec2(ceil(_maxBB.xy*ssize)),ssize-1);
-    ivec2 mnbb = ivec2(floor(_minBB.xy*ssize));
+    ivec2 mnbb = min(ivec2(floor(_minBB.xy*ssize)), ssize - 1);
 
     float pointSample = (NEAR*3.0f)-1.0f;
     //float pointSample2 = 0.0f;
@@ -188,6 +207,7 @@ bool isCulledByHiz() {
     #else
     depthTestAgainst = _minBB.z;
     #endif
-    return DEPTH_SCALAR_COMPARE_EQUAL(pointSample,depthTestAgainst);
+    // The terrain draw accepts equal depth. Allow a small margin for 24-bit quantization.
+    return DEPTH_SCALAR_COMPARE(pointSample, depthTestAgainst + CLOSER_SIGN * (2.0 / 16777215.0));
 }
 
