@@ -120,6 +120,8 @@ final class ServerLodGenerator {
     private boolean generationOn;
     private int imported;
     private int generated;
+    private int ticketTimeouts;
+    private String lastTicketTimeout;
 
     ServerLodGenerator(ServerLodService service, Executor worker) {
         this.service = service;
@@ -279,7 +281,8 @@ final class ServerLodGenerator {
             if (!job.needsTicket) break;
             var level = candidate.anchor().level();
             try {
-                job.ticket = new ServerChunkTicket(level.getChunkSource(), candidate.position());
+                job.ticket = new ServerChunkTicket(level.getChunkSource(), candidate.position(),
+                        level.getServer().getTickCount());
                 running++;
                 this.workedDimensions.add(level.dimension().location());
                 if (TRACE) Logger.info("Issued Voxy chunk ticket " + candidate.column()
@@ -294,9 +297,13 @@ final class ServerLodGenerator {
     private void failed(Column column, Job job, RuntimeException failure) {
         job.releaseTicket();
         int attempts = job.attempts + 1;
-        long delay = Math.min(60, 1L << Math.min(attempts, 6));
+        boolean timedOut = failure instanceof ServerChunkTicket.TimedOut;
+        long delay = timedOut ? Math.min(60, 10L << Math.min(attempts - 1, 3)) : Math.min(60, 1L << Math.min(attempts, 6));
         this.retries.put(column, new Retry(System.nanoTime() + TimeUnit.SECONDS.toNanos(delay), attempts));
-        if (attempts == 1 || attempts % 8 == 0) {
+        if (timedOut) {
+            this.ticketTimeouts++;
+            this.lastTicketTimeout = column.dimension().location() + " " + failure.getMessage();
+        } else if (attempts == 1 || attempts % 8 == 0) {
             Logger.warn("Voxy chunk job failed for " + column + ", retry " + attempts + ": " + failure);
         }
     }
@@ -386,7 +393,7 @@ final class ServerLodGenerator {
                 return true;
             }
             this.workedDimensions.add(level.dimension().location());
-            var chunk = job.ticket.poll();
+            var chunk = job.ticket.poll(level.getServer().getTickCount());
             if (chunk == null) return false;
             ServerChunkSnapshot snapshot;
             try {
@@ -519,6 +526,7 @@ final class ServerLodGenerator {
     }
 
     Report report() {
+        this.reportTicketTimeouts();
         int tickets = (int) this.active.values().stream().filter(job -> job.ticket != null).count();
         var result = new Report(this.imported, this.generated, Set.copyOf(this.workedDimensions), tickets);
         this.imported = 0;
@@ -540,6 +548,14 @@ final class ServerLodGenerator {
 
     void close() {
         this.active.values().forEach(Job::releaseTicket);
+        this.reportTicketTimeouts();
+    }
+
+    private void reportTicketTimeouts() {
+        if (this.ticketTimeouts == 0) return;
+        Logger.warn("Voxy deferred " + this.ticketTimeouts + " timed-out chunk tickets. Last: " + this.lastTicketTimeout);
+        this.ticketTimeouts = 0;
+        this.lastTicketTimeout = null;
     }
 
     void unload(ServerLevel level) {

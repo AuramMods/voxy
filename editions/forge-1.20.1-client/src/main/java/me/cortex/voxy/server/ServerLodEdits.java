@@ -8,6 +8,7 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
 
+import java.io.EOFException;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -44,6 +45,7 @@ final class ServerLodEdits {
         int retryAt;
         int unavailableDelay;
         boolean readingSaved;
+        boolean waitingForFreshChunk;
         long writingStamp;
         CompletableFuture<WriteResult> write;
 
@@ -63,7 +65,7 @@ final class ServerLodEdits {
         }
 
         boolean canRetry(int now) {
-            return this.retryAt == 0 || now - this.retryAt >= 0;
+            return !this.waitingForFreshChunk && (this.retryAt == 0 || now - this.retryAt >= 0);
         }
 
         void deferUnavailable(int now) {
@@ -75,11 +77,24 @@ final class ServerLodEdits {
 
         void chunkAvailable() {
             // A load or save during a disk read can make that read obsolete.
-            if (this.readingSaved || this.unavailableDelay != 0) this.stamp++;
-            if (this.unavailableDelay != 0) {
+            if (this.readingSaved || this.unavailableDelay != 0 || this.waitingForFreshChunk) this.stamp++;
+            if (this.unavailableDelay != 0 || this.waitingForFreshChunk) {
                 this.unavailableDelay = 0;
                 this.retryAt = 0;
+                this.waitingForFreshChunk = false;
             }
+        }
+
+        boolean deferTruncatedRead(Throwable failure) {
+            if (!this.readingSaved) return false;
+            // A newer load/save invalidates a failed read too.
+            for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+                if (cause instanceof EOFException) {
+                    if (this.writingStamp == this.stamp) this.waitingForFreshChunk = true;
+                    return true;
+                }
+            }
+            return false;
         }
 
         void retryAfterFailure(int now) {
@@ -178,9 +193,16 @@ final class ServerLodEdits {
                         continue;
                     }
                 } catch (RuntimeException failure) {
-                    edit.retryAfterFailure(now);
-                    Logger.warn("Voxy could not refresh an edited column at " + new ChunkPos(column.position)
-                            + " in " + column.level.dimension().location() + ": " + failure);
+                    if (edit.deferTruncatedRead(failure)) {
+                        if (edit.waitingForFreshChunk) {
+                            Logger.warn("Voxy is retaining cached LODs for " + new ChunkPos(column.position) + " in "
+                                    + column.level.dimension().location() + " until Minecraft reloads or saves the truncated chunk");
+                        }
+                    } else {
+                        edit.retryAfterFailure(now);
+                        Logger.warn("Voxy could not refresh an edited column at " + new ChunkPos(column.position)
+                                + " in " + column.level.dimension().location() + ": " + failure);
+                    }
                 }
                 edit.write = null;
                 edit.readingSaved = false;

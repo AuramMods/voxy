@@ -2,6 +2,9 @@ package me.cortex.voxy.server;
 
 import org.junit.jupiter.api.Test;
 
+import java.io.EOFException;
+import java.util.concurrent.CompletionException;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -84,5 +87,22 @@ class ServerLodEditsTest {
         edit.chunkAvailable();
         assertFalse(edit.canRetry(319));
         assertTrue(edit.canRetry(320));
+    }
+
+    @Test
+    void aTruncatedSavedChunkAwaitsANewSaveOrLoad() {
+        var edit = new ServerLodEdits.Pending(100);
+        var failure = new CompletionException(new EOFException());
+        edit.writingStamp = edit.stamp;
+
+        assertFalse(edit.deferTruncatedRead(failure));
+        edit.readingSaved = true;
+        assertTrue(edit.deferTruncatedRead(failure));
+        assertFalse(edit.canRetry(1500));
+
+        edit.chunkAvailable();
+        assertTrue(edit.canRetry(1500));
+        assertTrue(edit.deferTruncatedRead(failure));
+        assertTrue(edit.canRetry(1501));
     }
 }

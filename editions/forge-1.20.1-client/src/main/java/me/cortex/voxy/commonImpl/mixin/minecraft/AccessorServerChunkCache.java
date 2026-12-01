@@ -12,6 +12,9 @@ import java.util.concurrent.CompletableFuture;
 
 @Mixin(ServerChunkCache.class)
 public interface AccessorServerChunkCache {
+    @Invoker("getVisibleChunkIfPresent")
+    ChunkHolder voxy$visibleChunk(long position);
+
     @Invoker("getChunkFutureMainThread")
     CompletableFuture<Either<ChunkAccess, ChunkHolder.ChunkLoadingFailure>> voxy$pollChunk(
             int x, int z, ChunkStatus status, boolean addUnknownTicket);
