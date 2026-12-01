@@ -5,6 +5,7 @@ import me.cortex.voxy.common.world.LodSectionSnapshot;
 import me.cortex.voxy.common.world.SurfaceDataCoverage;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
+import org.sqlite.Function;
 import org.sqlite.SQLiteConfig;
 
 import java.io.ByteArrayInputStream;
@@ -17,6 +18,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.UUID;
 import java.util.function.LongConsumer;
@@ -49,6 +51,12 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
         Class.forName("org.sqlite.JDBC");
         Connection connection = DriverManager.getConnection("jdbc:sqlite:" + path.toAbsolutePath());
         try (var statement = connection.createStatement()) {
+            Function.create(connection, "voxy_same_section", new Function() {
+                @Override
+                protected void xFunc() throws SQLException {
+                    this.result(sameSectionContent(this.value_blob(0), this.value_blob(1)) ? 1 : 0);
+                }
+            }, 2, Function.FLAG_DETERMINISTIC);
             statement.execute("PRAGMA journal_mode=WAL");
             statement.execute("PRAGMA synchronous=FULL");
             statement.execute("CREATE TABLE IF NOT EXISTS mappings (id INTEGER PRIMARY KEY, data BLOB NOT NULL)");
@@ -337,7 +345,11 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
             try (var update = this.db.prepareStatement("""
                     INSERT INTO section_v1(id, level, revision, data) VALUES(?, ?, 1, ?)
                     ON CONFLICT(id) DO UPDATE SET revision=revision+1, data=excluded.data
-                    WHERE section_v1.data<>excluded.data
+                    WHERE CASE
+                        WHEN section_v1.data=excluded.data THEN 0
+                        WHEN substr(section_v1.data,-4)<>substr(excluded.data,-4) THEN 1
+                        ELSE NOT voxy_same_section(section_v1.data, excluded.data)
+                    END
                     """)) {
                 int index = 0;
                 for (var section : sections) {
@@ -436,7 +448,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
     private static final class SectionEncoder implements AutoCloseable {
         private final ByteBuffer words = ByteBuffer.allocate(SECTION_IO_BUFFER_SIZE);
         private final ByteArrayOutputStream encoded = new ByteArrayOutputStream();
-        private final Deflater deflater = new Deflater();
+        private final Deflater deflater = new Deflater(5);
 
         byte[] encode(LodSectionSnapshot section) throws IOException {
             encoded.reset();
@@ -464,7 +476,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
         }
 
         private void flushWords(DeflaterOutputStream output) throws IOException {
-            // Preserve the former buffer's write boundaries and the compressed revision key.
+            // Keep the existing binary section layout and zlib stream framing.
             output.write(words.array(), 0, words.position());
             words.clear();
         }
@@ -472,6 +484,23 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
         @Override
         public void close() {
             deflater.end();
+        }
+    }
+
+    /** The Adler-32 trailer can rule out equality. An identical trailer still requires an exact check. */
+    private static boolean sameSectionContent(byte[] previous, byte[] next) {
+        try (var before = new InflaterInputStream(new ByteArrayInputStream(previous));
+             var after = new InflaterInputStream(new ByteArrayInputStream(next))) {
+            byte[] a = new byte[SECTION_IO_BUFFER_SIZE];
+            byte[] b = new byte[SECTION_IO_BUFFER_SIZE];
+            while (true) {
+                int count = before.readNBytes(a, 0, a.length);
+                if (count != after.readNBytes(b, 0, b.length) || !Arrays.equals(a, 0, count, b, 0, count)) return false;
+                if (count == 0) return true;
+            }
+        } catch (IOException corruptSection) {
+            // A valid replacement can repair a row that can no longer be decoded.
+            return false;
         }
     }
 
