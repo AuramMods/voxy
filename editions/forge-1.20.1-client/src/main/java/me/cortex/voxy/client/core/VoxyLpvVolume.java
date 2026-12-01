@@ -4,6 +4,7 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import me.cortex.voxy.client.ICheekyClientChunkCache;
+import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
@@ -16,6 +17,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import org.lwjgl.opengl.GL;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ShortBuffer;
@@ -37,6 +39,7 @@ import static org.lwjgl.opengl.GL21C.GL_PIXEL_UNPACK_BUFFER_BINDING;
 import static org.lwjgl.opengl.GL30C.GL_R16UI;
 import static org.lwjgl.opengl.GL30C.GL_RED_INTEGER;
 import static org.lwjgl.opengl.GL41C.glProgramUniform4i;
+import static org.lwjgl.opengl.GL43C.glCopyImageSubData;
 
 /** Exact block material IDs from client chunks and cached LOD 0 for light propagation. */
 public final class VoxyLpvVolume implements AutoCloseable {
@@ -52,12 +55,14 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private final Reference2IntOpenHashMap<BlockState> liveMaterials = new Reference2IntOpenHashMap<>();
     private final AtomicLong changes = new AtomicLong();
     private ShortBuffer pixels;
-    private CompletableFuture<Boolean> pending;
+    private ShortBuffer uploadedPixels;
+    private CompletableFuture<LpvUploadPlan> pending;
     private Request requested;
     private List<LevelChunk> requestedClientChunks = List.of();
     private Request uploaded;
     private long lastRequest;
     private int texture;
+    private int spareTexture;
     private volatile boolean closing;
 
     VoxyLpvVolume(WorldEngine world) {
@@ -85,9 +90,13 @@ public final class VoxyLpvVolume implements AutoCloseable {
 
         if (this.pending != null && this.pending.isDone()) {
             try {
-                if (this.pending.join()) {
-                    this.upload();
+                var plan = this.pending.join();
+                if (plan != null) {
+                    this.upload(plan);
                     this.uploaded = this.requested;
+                    var reuse = this.uploadedPixels;
+                    this.uploadedPixels = this.pixels;
+                    this.pixels = reuse;
                 } else {
                     this.uploaded = null;
                 }
@@ -125,7 +134,19 @@ public final class VoxyLpvVolume implements AutoCloseable {
                     if (this.pixels == null) this.pixels = MemoryUtil.memAllocShort(this.side * this.side * this.side);
                     var blockIds = WorldRenderingSettings.INSTANCE.getBlockStateIds();
                     var liveSections = snapshotClientSections(clientChunks, request);
-                    this.pending = CompletableFuture.supplyAsync(() -> this.read(request, blockIds, liveSections));
+                    var previous = this.uploaded;
+                    var previousPixels = this.uploadedPixels;
+                    // For smaller volumes, a full shifted upload costs less than a copy and several uploads.
+                    boolean moveIncrementally = this.side >= 256 && GL.getCapabilities().glCopyImageSubData != 0;
+                    this.pending = CompletableFuture.supplyAsync(() -> {
+                        if (!this.read(request, blockIds, liveSections)) return null;
+                        if (previous == null || previousPixels == null) return LpvUploadPlan.FULL;
+                        int dx = request.x - previous.x;
+                        int dy = request.y - previous.y;
+                        int dz = request.z - previous.z;
+                        if (!moveIncrementally && (dx != 0 || dy != 0 || dz != 0)) return LpvUploadPlan.FULL;
+                        return LpvUploadPlan.compare(this.side, dx, dy, dz, previousPixels, this.pixels);
+                    });
                 } else {
                     this.uploaded = null;
                 }
@@ -268,10 +289,13 @@ public final class VoxyLpvVolume implements AutoCloseable {
         return emission > 0 ? 199 + Math.min(emission, 15) : occludes ? 1 : 0;
     }
 
-    private void upload() {
+    private void upload(LpvUploadPlan plan) {
+        if (!plan.full() && plan.uploads().isEmpty()) return;
+
         int previousTexture = glGetInteger(GL_TEXTURE_BINDING_3D);
         int previousUnpackBuffer = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
         int[] unpack = new int[UNPACK_PARAMETERS.length];
+        int written;
         try {
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
             for (int i = 0; i < UNPACK_PARAMETERS.length; i++) {
@@ -279,22 +303,60 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 glPixelStorei(UNPACK_PARAMETERS[i], i == 0 ? 2 : 0);
             }
             if (this.texture == 0) {
-                this.texture = glGenTextures();
-                glBindTexture(GL_TEXTURE_3D, this.texture);
-                glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-                glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-                glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, this.side, this.side, this.side, 0,
-                        GL_RED_INTEGER, GL_UNSIGNED_SHORT, this.pixels);
-            } else {
+                this.texture = this.allocateTexture(this.pixels);
+                written = this.side * this.side * this.side;
+            } else if (plan.full()) {
                 glBindTexture(GL_TEXTURE_3D, this.texture);
                 glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, 0, this.side, this.side, this.side,
                         GL_RED_INTEGER, GL_UNSIGNED_SHORT, this.pixels);
+                written = this.side * this.side * this.side;
+            } else {
+                int dx = this.requested.x - this.uploaded.x;
+                int dy = this.requested.y - this.uploaded.y;
+                int dz = this.requested.z - this.uploaded.z;
+                boolean shifted = dx != 0 || dy != 0 || dz != 0;
+                int target = this.texture;
+                if (shifted) {
+                    if (this.spareTexture == 0) this.spareTexture = this.allocateTexture(null);
+                    target = this.spareTexture;
+                    for (var area : plan.copies()) {
+                        glCopyImageSubData(this.texture, GL_TEXTURE_3D, 0, area.x() + dx, area.y() + dy, area.z() + dz,
+                                target, GL_TEXTURE_3D, 0, area.x(), area.y(), area.z(),
+                                area.width(), area.height(), area.depth());
+                    }
+                }
+                written = 0;
+                glBindTexture(GL_TEXTURE_3D, target);
+                glPixelStorei(GL_UNPACK_ROW_LENGTH, this.side);
+                glPixelStorei(GL_UNPACK_IMAGE_HEIGHT, this.side);
+                long base = MemoryUtil.memAddress(this.pixels);
+                for (var area : plan.uploads()) {
+                    long offset = area.x() + this.side * (area.y() + (long) area.z() * this.side);
+                    nglTexSubImage3D(GL_TEXTURE_3D, 0, area.x(), area.y(), area.z(), area.width(), area.height(),
+                            area.depth(), GL_RED_INTEGER, GL_UNSIGNED_SHORT, base + Short.BYTES * offset);
+                    written += area.volume();
+                }
+                if (shifted) {
+                    this.spareTexture = this.texture;
+                    this.texture = target;
+                }
             }
         } finally {
             glBindTexture(GL_TEXTURE_3D, previousTexture);
             glBindBuffer(GL_PIXEL_UNPACK_BUFFER, previousUnpackBuffer);
             for (int i = 0; i < UNPACK_PARAMETERS.length; i++) glPixelStorei(UNPACK_PARAMETERS[i], unpack[i]);
         }
+        if (LodWorkTrace.ENABLED) LodWorkTrace.section("lpvUpload", 0, (long) written * Short.BYTES, plan.uploads().size());
+    }
+
+    private int allocateTexture(ShortBuffer initial) {
+        int id = glGenTextures();
+        glBindTexture(GL_TEXTURE_3D, id);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, this.side, this.side, this.side, 0,
+                GL_RED_INTEGER, GL_UNSIGNED_SHORT, initial);
+        return id;
     }
 
     @Override
@@ -302,7 +364,9 @@ public final class VoxyLpvVolume implements AutoCloseable {
         this.closing = true;
         if (this.pending != null) this.pending.handle((result, failure) -> null).join();
         if (this.pixels != null) MemoryUtil.memFree(this.pixels);
+        if (this.uploadedPixels != null) MemoryUtil.memFree(this.uploadedPixels);
         if (this.texture != 0) glDeleteTextures(this.texture);
+        if (this.spareTexture != 0) glDeleteTextures(this.spareTexture);
     }
 
     static final class Request {
