@@ -12,6 +12,7 @@ import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
@@ -87,19 +88,25 @@ public final class DirectLodTerrain {
     }
 
     private void planLoop() {
+        var rejections = new LodTargetPlan.FrustumRejections();
         while (this.running) {
             var view = this.pending.getAndSet(null);
             if (view == null) {
                 LockSupport.park();
                 continue;
             }
-            var plan = LodTargetPlan.select(view, () -> this.pending.get() != null || !this.running);
-            if (plan == null) continue;
+            long started = LodWorkTrace.ENABLED ? System.nanoTime() : 0;
+            var plan = LodTargetPlan.select(view, () -> this.pending.get() != null || !this.running, rejections);
+            if (plan == null) {
+                if (LodWorkTrace.ENABLED) LodWorkTrace.section("directPlanSuperseded", 0, System.nanoTime() - started, -1);
+                continue;
+            }
             var keys = new LongOpenHashSet();
             for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
-                for (var target : plan.stage(detail)) keys.add(target.key());
+                for (var target : plan.unorderedStage(detail)) keys.add(target.key());
             }
             this.completed = new Selection(view, plan, keys);
+            if (LodWorkTrace.ENABLED) LodWorkTrace.section("directPlanCompleted", 0, System.nanoTime() - started, keys.size());
         }
     }
 
@@ -195,8 +202,16 @@ public final class DirectLodTerrain {
         }
         if (changedView) {
             this.cachedDowngrades.clear();
+            var downgrades = new ArrayList<LodTargetPlan.Target>();
             for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
-                for (var target : this.current.plan.stage(detail)) this.publish(target.key(), true);
+                for (var target : this.current.plan.unorderedStage(detail)) {
+                    this.publish(target.key(), true);
+                    if (this.cachedDowngrades.remove(target.key())) downgrades.add(target);
+                }
+                // Within a frontier tier the only order-dependent publication is the cached downgrade queue.
+                downgrades.sort(null);
+                for (var target : downgrades) this.cachedDowngrades.add(target.key());
+                downgrades.clear();
             }
         }
 

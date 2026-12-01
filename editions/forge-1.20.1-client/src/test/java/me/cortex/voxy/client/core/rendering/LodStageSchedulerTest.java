@@ -111,4 +111,43 @@ class LodStageSchedulerTest {
         assertEquals(LodStageScheduler.NO_DOWNGRADE, throttled.downgrade());
         assertArrayEquals(new long[] {uncovered}, throttled.build());
     }
+
+    @Test
+    void boundedAdmissionMatchesTheFullOrderWithMixedResidencyAndTies() {
+        var view = new LodDemandView(-16, 0, -32, -64, 128, 650, 16,
+                new FrustumIntersection(new Matrix4f().ortho(-1024, 1024, -1024, 1024, -1024, 1024)));
+        var plan = LodTargetPlan.select(view, () -> false);
+        var primary = plan.stage(0);
+        var adjacent = plan.stage(1);
+        var states = new HashMap<Long, LodStageScheduler.State>();
+        for (var target : primary) states.put(target.key(), DRAWABLE);
+        for (int i = 0; i < adjacent.size(); i++) {
+            states.put(adjacent.get(i).key(), switch (i % 5) {
+                case 0 -> NEEDS_MESH;
+                case 1, 4 -> NEEDS_DATA;
+                case 2 -> WAITING;
+                default -> UNAVAILABLE;
+            });
+        }
+        var uncovered = new HashSet<Long>();
+        for (int i = 0; i < adjacent.size(); i++) if (i % 4 != 0) uncovered.add(adjacent.get(i).key());
+        for (int limit = 1; limit <= LodStageScheduler.LOOKAHEAD_LIMIT; limit++) {
+            long covered = adjacent.stream().mapToLong(LodTargetPlan.Target::key)
+                    .filter(key -> !uncovered.contains(key) && states.get(key) == NEEDS_MESH)
+                    .findFirst().orElseThrow();
+            long[] build = adjacent.stream().mapToLong(LodTargetPlan.Target::key)
+                    .filter(key -> (key == covered || uncovered.contains(key)) && states.get(key) == NEEDS_MESH)
+                    .limit(limit).toArray();
+            long[] fetch = adjacent.stream().mapToLong(LodTargetPlan.Target::key)
+                    .filter(key -> uncovered.contains(key) && states.get(key) == NEEDS_DATA).limit(limit).toArray();
+            int occupied = LodStageScheduler.LOOKAHEAD_LIMIT - limit;
+            var preview = LodStageScheduler.lookahead(plan, 0, states::get, uncovered::contains,
+                    target -> true, occupied, occupied, limit);
+            assertEquals(1, preview.detail());
+            assertArrayEquals(fetch, preview.fetch());
+            assertArrayEquals(build, preview.build());
+            assertEquals(java.util.Arrays.stream(build).anyMatch(key -> key == covered)
+                    ? covered : LodStageScheduler.NO_DOWNGRADE, preview.downgrade());
+        }
+    }
 }

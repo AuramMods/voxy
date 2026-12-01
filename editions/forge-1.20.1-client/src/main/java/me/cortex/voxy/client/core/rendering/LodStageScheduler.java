@@ -1,9 +1,10 @@
 package me.cortex.voxy.client.core.rendering;
 
-import it.unimi.dsi.fastutil.longs.LongArrayList;
 import me.cortex.voxy.common.world.WorldEngine;
 
 import java.util.Arrays;
+import java.util.Comparator;
+import java.util.PriorityQueue;
 import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
@@ -64,34 +65,53 @@ public final class LodStageScheduler {
     private static Batch collect(LodTargetPlan plan, int detail, LongFunction<State> status, LongPredicate include,
                                  Predicate<LodTargetPlan.Target> lateDowngrade, int fetchLimit, int buildLimit) {
         boolean pending = false;
-        long downgrade = NO_DOWNGRADE;
-        LongArrayList fetch = null;
-        LongArrayList build = null;
-        for (var target : plan.stage(detail)) {
+        LodTargetPlan.Target downgrade = null;
+        var fetch = new Nearest(fetchLimit);
+        var build = new Nearest(buildLimit);
+        for (var target : plan.unorderedStage(detail)) {
             long key = target.key();
             State state = status.apply(key);
             if (state.settled()) continue;
-            if (!include.test(key)) {
-                // An already covered tile can borrow one build slot, using available data only.
-                if (state != State.NEEDS_MESH || buildLimit == 0 || downgrade != NO_DOWNGRADE
-                        || lateDowngrade == null || !lateDowngrade.test(target)) continue;
-                downgrade = key;
+            if (include.test(key)) {
+                pending = true;
+                if (state == State.NEEDS_DATA) fetch.offer(target);
+                if (state == State.NEEDS_MESH) build.offer(target);
+            } else if (state == State.NEEDS_MESH && buildLimit > 0 && lateDowngrade != null
+                    && (downgrade == null || target.compareTo(downgrade) < 0) && lateDowngrade.test(target)) {
+                downgrade = target;
             }
-            pending = true;
-
-            if (state == State.NEEDS_DATA && fetchLimit > 0) {
-                if (fetch == null) fetch = new LongArrayList();
-                fetch.add(key);
-                fetchLimit--;
-            } else if (state == State.NEEDS_MESH && buildLimit > 0) {
-                if (build == null) build = new LongArrayList();
-                build.add(key);
-                buildLimit--;
-            }
-            if (fetchLimit == 0 && buildLimit == 0) break;
         }
-        if (!pending) return Batch.SETTLED;
-        return new Batch(detail, fetch == null ? Batch.SETTLED.fetch() : fetch.toLongArray(),
-                build == null ? Batch.SETTLED.build() : build.toLongArray(), downgrade);
+        // A covered tile can use one build slot if it outranks the farthest uncovered candidate.
+        boolean admittedDowngrade = downgrade != null && build.offer(downgrade);
+        if (!pending && !admittedDowngrade) return Batch.SETTLED;
+        return new Batch(detail, fetch.orderedKeys(), build.orderedKeys(),
+                admittedDowngrade ? downgrade.key() : NO_DOWNGRADE);
+    }
+
+    private static final class Nearest {
+        private final int limit;
+        private PriorityQueue<LodTargetPlan.Target> targets;
+
+        private Nearest(int limit) {
+            this.limit = limit;
+        }
+
+        private boolean offer(LodTargetPlan.Target target) {
+            if (this.limit <= 0) return false;
+            if (this.targets == null) this.targets = new PriorityQueue<>(Comparator.reverseOrder());
+            if (this.targets.size() == this.limit) {
+                if (target.compareTo(this.targets.element()) >= 0) return false;
+                this.targets.remove();
+            }
+            this.targets.add(target);
+            return true;
+        }
+
+        private long[] orderedKeys() {
+            if (this.targets == null) return Batch.SETTLED.build();
+            long[] keys = new long[this.targets.size()];
+            for (int i = keys.length - 1; i >= 0; i--) keys[i] = this.targets.remove().key();
+            return keys;
+        }
     }
 }

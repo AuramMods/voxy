@@ -23,6 +23,11 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
 
     /** Matches the GPU's radial nearest-point detail test. Frustum and radius only decide membership. */
     public double visibleDistanceSquared(int detail, int sectionX, int sectionY, int sectionZ) {
+        return this.visibleDistanceSquared(detail, sectionX, sectionY, sectionZ, null);
+    }
+
+    double visibleDistanceSquared(int detail, int sectionX, int sectionY, int sectionZ,
+                                  LodTargetPlan.FrustumRejections rejections) {
         int size = sectionSize(detail);
         double bottom = sectionY * (double) size;
         double top = Math.min(this.maxY, bottom + size);
@@ -31,11 +36,17 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
         double dx = sectionX * (double) size - this.x;
         double dz = sectionZ * (double) size - this.z;
         double horizontal = axisDistanceSquared(dx, size) + axisDistanceSquared(dz, size);
-        if (horizontal > (double) this.radius * this.radius
-                || !this.frustum.testAab((float) dx, (float) (clippedBottom - this.y), (float) dz,
-                (float) (dx + size), (float) (top - this.y), (float) (dz + size))) {
-            return Double.POSITIVE_INFINITY;
-        }
+        if (horizontal > (double) this.radius * this.radius) return Double.POSITIVE_INFINITY;
+        float x0 = (float) dx;
+        float y0 = (float) (clippedBottom - this.y);
+        float z0 = (float) dz;
+        float x1 = (float) (dx + size);
+        float y1 = (float) (top - this.y);
+        float z1 = (float) (dz + size);
+        boolean visible = rejections == null ? this.frustum.testAab(x0, y0, z0, x1, y1, z1)
+                : rejections.intersects(this.frustum, WorldEngine.getWorldSectionId(detail, sectionX, sectionY, sectionZ),
+                x0, y0, z0, x1, y1, z1);
+        if (!visible) return Double.POSITIVE_INFINITY;
         return horizontal + axisDistanceSquared(bottom - this.y, size);
     }
 

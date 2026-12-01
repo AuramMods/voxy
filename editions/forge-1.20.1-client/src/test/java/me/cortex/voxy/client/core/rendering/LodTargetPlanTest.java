@@ -60,6 +60,24 @@ class LodTargetPlanTest {
         assertNull(LodTargetPlan.select(zoom, () -> true));
     }
 
+    @Test
+    void recheckingRejectingPlanesMatchesFreshSelectionThroughTurnsAndTeleports() {
+        var rejections = new LodTargetPlan.FrustumRejections();
+        for (int i = 0; i < 80; i++) {
+            double x = (i < 40 ? 3320.5 : -2070) + 0.85 * i;
+            double z = -2263.5 + 0.41 * i;
+            var frustum = new FrustumIntersection(new Matrix4f().perspective(1.33f, 1.95f, 0.1f, 2900)
+                    .rotateX(0.45f).rotateY(i * 0.069f));
+            var view = new LodDemandView(x, 95, z, -64, 576, 2600, 9, frustum);
+            var expected = LodTargetPlan.select(view, () -> false);
+            if (i == 16) assertNull(LodTargetPlan.select(view, () -> true, rejections));
+            var actual = LodTargetPlan.select(view, () -> false, rejections);
+            for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+                assertEquals(expected.stage(detail), actual.stage(detail), "view " + i + ", detail " + detail);
+            }
+        }
+    }
+
     private static Set<Long> keys(LodTargetPlan plan) {
         var keys = new HashSet<Long>();
         for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
