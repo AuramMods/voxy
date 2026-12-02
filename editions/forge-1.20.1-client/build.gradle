@@ -17,6 +17,11 @@ repositories {
     maven { url = 'https://maven.minecraftforge.net/' }
     maven { url = 'https://maven.blamejared.com/' }
     maven {
+        name = 'FTB'
+        url = 'https://maven.ftb.dev/releases'
+        content { includeGroup 'dev.ftb.mods' }
+    }
+    maven {
         name = 'Architectury'
         url = 'https://maven.architectury.dev/'
         content { includeGroup 'dev.architectury' }
@@ -108,6 +113,10 @@ dependencies {
     modImplementation "org.embeddedt:embeddium-${project.minecraft_version}:${project.embeddium_version}"
     modCompileOnly "maven.modrinth:oculus:${project.oculus_compile_version}"
     modCompileOnly("maven.modrinth:chunky:4FTDk9wv") { transitive = false }
+    modCompileOnly("dev.ftb.mods:ftb-chunks-forge:2001.3.6") { transitive = false }
+    modCompileOnly("dev.ftb.mods:ftb-teams-forge:2001.3.1") { transitive = false }
+    modCompileOnly("dev.ftb.mods:ftb-library-forge:2001.2.12") { transitive = false }
+    modCompileOnly("dev.architectury:architectury-forge:9.2.14") { transitive = false }
     modCompileOnly("maven.modrinth:worldedit:Wrlqaul6") { transitive = false }
     modCompileOnly("maven.modrinth:LNytGWDc:8amzvn9x") { transitive = false }
     modCompileOnly("net.createmod.ponder:Ponder-Forge-1.20.1:1.0.91") { transitive = false }

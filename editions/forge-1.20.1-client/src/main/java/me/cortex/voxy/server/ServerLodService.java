@@ -23,9 +23,11 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.level.ChunkDataEvent;
 import net.minecraftforge.event.level.ChunkEvent;
 import net.minecraftforge.event.level.LevelEvent;
+import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.event.server.ServerStartedEvent;
 import net.minecraftforge.event.server.ServerStoppingEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
 
 import java.io.IOException;
@@ -63,6 +65,7 @@ public final class ServerLodService implements AutoCloseable {
     private final ServerLodGenerator generator;
     private final ServerLodEdits edits;
     private final ServerLodStreams streams;
+    private FtbTeamBases teamBases;
     private CompletableFuture<Void> coverageReport;
     private long lastReport = System.nanoTime();
 
@@ -261,6 +264,9 @@ public final class ServerLodService implements AutoCloseable {
         var service = new ServerLodService(server);
         try {
             service.dimension(server.overworld());
+            if (ModList.get().isLoaded("ftbchunks") && ModList.get().isLoaded("ftbteams")) {
+                service.teamBases = new FtbTeamBases(server, service.root.resolve("voxy-server/team-bases.json"), service.worker);
+            }
         } catch (RuntimeException | Error ex) {
             service.close();
             throw ex;
@@ -272,10 +278,23 @@ public final class ServerLodService implements AutoCloseable {
     }
 
     @SubscribeEvent
+    public static void onPlayerLogout(PlayerEvent.PlayerLoggedOutEvent event) {
+        if (event.getEntity() instanceof ServerPlayer player) {
+            var service = forServer(player.serverLevel().getServer());
+            if (service != null && service.teamBases != null) service.teamBases.onLogout(player);
+        }
+    }
+
+    List<TeamBaseTracker.Base> teamBases() {
+        return this.teamBases == null ? List.of() : this.teamBases.cleanBases();
+    }
+
+    @SubscribeEvent
     public static void onTick(TickEvent.ServerTickEvent event) {
         var service = forServer(event.getServer());
         if (service == null || event.phase != TickEvent.Phase.END) return;
         service.edits.tick(event.getServer().getTickCount());
+        if (service.teamBases != null) service.teamBases.tick(System.nanoTime());
         var players = service.generationPlayers();
         int jobs = service.config.chunkJobs(!players.isEmpty());
         service.resizeWorkers(jobs);
@@ -367,6 +386,7 @@ public final class ServerLodService implements AutoCloseable {
 
     @Override
     public void close() {
+        if (this.teamBases != null) this.teamBases.close();
         this.generator.close();
         var terrain = this.localTerrain.get();
         if (terrain != null) terrain.stopUpdates();
