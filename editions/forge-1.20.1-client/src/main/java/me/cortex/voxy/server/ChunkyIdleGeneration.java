@@ -2,7 +2,7 @@ package me.cortex.voxy.server;
 
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.commonImpl.mixin.chunky.AccessorTaskLoader;
-import me.cortex.voxy.commonImpl.mixin.chunky.ChunkyTaskHooks;
+import me.cortex.voxy.commonImpl.ChunkyTaskHooks;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;

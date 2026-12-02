@@ -3,6 +3,7 @@ package me.cortex.voxy.commonImpl.mixin.chunky;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import me.cortex.voxy.commonImpl.ChunkyTaskHooks;
 import net.minecraft.world.level.ChunkPos;
 import org.popcraft.chunky.GenerationTask.Progress;
 import org.popcraft.chunky.platform.Sender;
