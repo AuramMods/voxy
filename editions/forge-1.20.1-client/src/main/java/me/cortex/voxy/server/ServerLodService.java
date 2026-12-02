@@ -317,6 +317,16 @@ public final class ServerLodService implements AutoCloseable {
         return counts;
     }
 
+    boolean hasPendingPlayerChunks() {
+        boolean pending = false;
+        for (var level : this.server.getAllLevels()) {
+            var cache = level.getChunkSource();
+            // Poll every dimension so completed requests don't accumulate behind the first busy world.
+            pending |= ((PlayerChunkDemand) cache.chunkMap.getDistanceManager()).voxy$hasPendingPlayerChunks(cache);
+        }
+        return pending;
+    }
+
     private void resizeWorkers(int jobs) {
         int current = this.worker.getMaximumPoolSize();
         if (current == jobs) return;

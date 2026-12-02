@@ -126,6 +126,8 @@ final class ServerLodGenerator {
     });
     private final Map<ResourceKey<Level>, Map<DistantGenerationReport.Mode, Integer>> generated = new LinkedHashMap<>();
     private boolean generationOn;
+    private boolean foregroundBusy;
+    private int ticketStartsPerTick = Integer.MAX_VALUE;
     private int imported;
     private int ticketTimeouts;
     private String lastTicketTimeout;
@@ -137,6 +139,7 @@ final class ServerLodGenerator {
     }
 
     void tick(boolean playersOnline, int limit) {
+        boolean foregroundBusy = playersOnline && this.service.hasPendingPlayerChunks();
         boolean enabled = this.service.config().get(ServerVoxyConfig.GENERATE);
         if (this.generationOn != enabled) {
             this.generationOn = enabled;
@@ -192,7 +195,19 @@ final class ServerLodGenerator {
             if (next == null) break;
             this.scheduleNext(next);
         }
-        this.issueTickets(ticketAnchors, visits, limit);
+        // Only new leases yield. Existing tickets and backfills still complete above.
+        if (TRACE && foregroundBusy != this.foregroundBusy) {
+            Logger.info(foregroundBusy ? "Paused new Voxy tickets for player chunk demand"
+                    : "Resuming Voxy tickets after player chunks are ready");
+        }
+        this.foregroundBusy = foregroundBusy;
+        if (foregroundBusy) {
+            this.ticketStartsPerTick = 0;
+        } else {
+            this.ticketStartsPerTick = playersOnline
+                    ? (int) Math.min(limit, Math.max(1L, this.ticketStartsPerTick * 2L)) : limit;
+            this.issueTickets(ticketAnchors, visits, limit, this.ticketStartsPerTick);
+        }
     }
 
     private GenerationChunkCursor cursor(Anchor anchor) {
@@ -260,7 +275,7 @@ final class ServerLodGenerator {
         this.schedule(candidate, retry == null ? 0 : retry.attempts(), false);
     }
 
-    private void issueTickets(Set<Anchor> anchors, int[] visits, int limit) {
+    private void issueTickets(Set<Anchor> anchors, int[] visits, int limit, int startsRemaining) {
         if (!this.generationOn || visits[0] < 0) return;
         long running = this.active.values().stream()
                 .filter(job -> !job.backfill && (job.ticket != null || job.write != null)).count();
@@ -274,7 +289,7 @@ final class ServerLodGenerator {
         var frontier = this.nextCandidate(anchors, visits);
         if (visits[0] < 0) return;
         for (var candidate : ready) {
-            if (running >= limit) break;
+            if (running >= limit || startsRemaining == 0) break;
             Job job = this.active.get(candidate.column());
             if (frontier != null && PRIORITY.compare(frontier, candidate) < 0) {
                 // A new anchor can expose closer work while all slots are occupied by saved-chunk lookups.
@@ -293,6 +308,7 @@ final class ServerLodGenerator {
                         level.getServer().getTickCount());
                 job.ticketTarget = candidate;
                 running++;
+                startsRemaining--;
                 if (TRACE) Logger.info("Issued Voxy chunk ticket " + candidate.column()
                         + " at distance squared " + candidate.distance());
             } catch (RuntimeException failure) {

@@ -12,6 +12,8 @@
     "minecraft.MixinServerLevel",
     "minecraft.MixinServerChunkCache",
     "minecraft.MixinChunkMapWorkers",
+    "minecraft.MixinDistanceManager",
+    "minecraft.MixinPlayerTicketTracker",
     "minecraft.MixinNoiseChunkWorkers",
     "minecraft.AccessorChunkMap",
     "minecraft.AccessorServerChunkCache"
