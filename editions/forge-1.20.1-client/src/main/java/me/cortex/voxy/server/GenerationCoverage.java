@@ -11,7 +11,6 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
-import java.util.Locale;
 import java.util.TreeMap;
 
 /** Counts persisted LOD coverage across the union of a dimension's generation circles. */
@@ -40,12 +39,6 @@ final class GenerationCoverage {
     record Count(long covered, long total, boolean sampled) {
         Count plus(Count other) {
             return new Count(this.covered + other.covered, this.total + other.total, this.sampled || other.sampled);
-        }
-
-        String format() {
-            double percent = this.covered == this.total ? 100.0 : Math.min(99.99, this.covered * 100.0 / this.total);
-            return String.format(Locale.ROOT, "%s%.2f%% (%,d/%,d chunks covered, %,d left)",
-                    this.sampled ? "~" : "", percent, this.covered, this.total, this.total - this.covered);
         }
     }
 

@@ -64,12 +64,10 @@ class GenerationCoverageTest {
     }
 
     @Test
-    void formatsCombinedCoverageAndIdentifiesSampledCounts() {
+    void combinesCoverageAndPropagatesSampling() {
         var first = new GenerationCoverage.Count(500, 1_000, false);
         var second = new GenerationCoverage.Count(750, 1_500, true);
 
-        assertEquals("~50.00% (1,250/2,500 chunks covered, 1,250 left)", first.plus(second).format());
-        assertEquals("99.99% (99,999/100,000 chunks covered, 1 left)",
-                new GenerationCoverage.Count(99_999, 100_000, false).format());
+        assertEquals(new GenerationCoverage.Count(1_250, 2_500, true), first.plus(second));
     }
 }

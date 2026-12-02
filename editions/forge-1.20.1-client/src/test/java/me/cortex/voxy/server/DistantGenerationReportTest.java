@@ -1,0 +1,66 @@
+package me.cortex.voxy.server;
+
+import net.minecraft.SharedConstants;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.Level;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+
+import java.time.Duration;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+
+import static me.cortex.voxy.server.DistantGenerationReport.Mode.IDLE;
+import static me.cortex.voxy.server.DistantGenerationReport.Mode.PLAYER;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+
+class DistantGenerationReportTest {
+    private static final long MINUTE = Duration.ofMinutes(1).toNanos();
+    private static final GenerationCoverage.Target TARGET =
+            new GenerationCoverage.Target(new GenerationCoverage.Bounds(0, 0, 0, 0), List.of());
+    private static ResourceKey<Level> aether;
+
+    @BeforeAll
+    static void bootstrapRegistries() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        aether = ResourceKey.create(Registries.DIMENSION, new ResourceLocation("aether", "the_aether"));
+    }
+
+    @Test
+    void keepsSchedulerOrderAndDisplaysEachDimensionsOwnRate() {
+        var report = new DistantGenerationReport(true, 12, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(IDLE, 480), Set.of(IDLE)),
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET,
+                        Map.of(PLAYER, 180), Set.of(PLAYER)),
+                new DistantGenerationReport.Dimension(Level.NETHER, TARGET, Map.of(), Set.of())));
+        var coverage = Map.of(
+                aether, new GenerationCoverage.Count(15_000, 204_000, false),
+                Level.OVERWORLD, new GenerationCoverage.Count(59_000, 82_000, false),
+                Level.NETHER, new GenerationCoverage.Count(0, 1_400_000, false));
+
+        assertEquals("""
+                Voxy Distant Gen 4%, 11 chunks/s (1.6M chunks left), 12 reused
+                - 7% aether: 189k chunks left (gen:d 8 chunks/s)
+                - 72% overworld: 23k chunks left (gen:p 3 chunks/s)
+                - 0% nether: 1.4M chunks left""", report.format(MINUTE, coverage, false));
+    }
+
+    @Test
+    void showsBothModesAcrossASwitchAndMarksSampledCoverage() {
+        var report = new DistantGenerationReport(true, 0, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PLAYER, 10), Set.of(IDLE))));
+        assertEquals("""
+                Voxy Distant Gen ~99.99%, 0.17 chunks/s (~1 chunk left)
+                - ~99.99% aether: ~1 chunk left (gen:p 0.17 chunks/s, gen:d 0 chunks/s)""",
+                report.format(MINUTE, Map.of(aether, new GenerationCoverage.Count(99_999, 100_000, true)), false));
+        assertEquals("""
+                Voxy Distant Gen coverage pending, 0.17 chunks/s
+                - aether: coverage pending (gen:p 0.17 chunks/s, gen:d 0 chunks/s)""",
+                report.format(MINUTE, Map.of(), true));
+    }
+}

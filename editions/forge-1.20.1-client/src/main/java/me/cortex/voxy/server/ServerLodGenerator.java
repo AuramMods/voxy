@@ -15,10 +15,13 @@ import net.minecraft.world.level.Level;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -28,12 +31,15 @@ import java.util.function.Supplier;
 
 /** Owns job and ticket lifetimes on the server tick thread. */
 final class ServerLodGenerator {
-    record Report(int imported, int generated, Set<ResourceLocation> generating, int tickets) {}
-
     private record Anchor(ServerLevel level, ChunkPos center, int radius, ServerPlayer player, boolean onlineSpawn) {
         GenerationChunkCursor.View view() {
             if (this.player != null) return GenerationChunkCursor.View.fromYaw(this.player.getYRot());
             return this.onlineSpawn ? GenerationChunkCursor.View.ONLINE_SPAWN : GenerationChunkCursor.View.OMNIDIRECTIONAL;
+        }
+
+        DistantGenerationReport.Mode mode() {
+            return this.player != null || this.onlineSpawn
+                    ? DistantGenerationReport.Mode.PLAYER : DistantGenerationReport.Mode.IDLE;
         }
 
         Anchor scanKey() {
@@ -72,6 +78,7 @@ final class ServerLodGenerator {
         final CompletableFuture<Lookup> lookup;
         final int attempts;
         ServerChunkTicket ticket;
+        Candidate ticketTarget;
         CompletableFuture<long[]> write;
         boolean backfill;
         boolean generated;
@@ -109,6 +116,7 @@ final class ServerLodGenerator {
     private final Map<Column, Retry> retries = new HashMap<>();
     private final Set<Anchor> finishedSpawnScans = new HashSet<>();
     private Set<Anchor> previousEligible = Set.of();
+    private Set<Anchor> ticketAnchors = Set.of();
     private final Set<ServerLevel> unloaded = Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private final Set<Column> examined = Collections.newSetFromMap(new LinkedHashMap<>() {
         @Override
@@ -116,10 +124,9 @@ final class ServerLodGenerator {
             return this.size() > 65_536;
         }
     });
-    private final Set<ResourceLocation> workedDimensions = new LinkedHashSet<>();
+    private final Map<ResourceKey<Level>, Map<DistantGenerationReport.Mode, Integer>> generated = new LinkedHashMap<>();
     private boolean generationOn;
     private int imported;
-    private int generated;
     private int ticketTimeouts;
     private String lastTicketTimeout;
 
@@ -173,6 +180,7 @@ final class ServerLodGenerator {
         }
 
         Set<Anchor> ticketAnchors = idle == null ? foreground : Set.of(idle);
+        this.ticketAnchors = ticketAnchors;
         this.parkUnissuedTickets(ticketAnchors);
         this.scheduleBackfills(foreground, backfillLimit - this.activeBackfills());
         if (idle != null) this.scheduleBackfills(ticketAnchors, backfillLimit - this.activeBackfills());
@@ -283,8 +291,8 @@ final class ServerLodGenerator {
             try {
                 job.ticket = new ServerChunkTicket(level.getChunkSource(), candidate.position(),
                         level.getServer().getTickCount());
+                job.ticketTarget = candidate;
                 running++;
-                this.workedDimensions.add(level.dimension().location());
                 if (TRACE) Logger.info("Issued Voxy chunk ticket " + candidate.column()
                         + " at distance squared " + candidate.distance());
             } catch (RuntimeException failure) {
@@ -323,10 +331,8 @@ final class ServerLodGenerator {
         while (visits[0]-- > 0) {
             Candidate nearest = null;
             for (var anchor : anchors) {
-                var view = anchor.view();
-                var candidate = this.cursor(anchor).peek(view);
-                if (candidate == null) continue;
-                var current = new Candidate(anchor, candidate.position(), candidate.distanceSquared(), view);
+                var current = this.peek(anchor);
+                if (current == null) continue;
                 if (nearest == null || PRIORITY.compare(current, nearest) < 0) nearest = current;
             }
             if (nearest == null) return null;
@@ -339,6 +345,12 @@ final class ServerLodGenerator {
             this.cursor(nearest.anchor()).advance(nearest.position());
         }
         return null;
+    }
+
+    private Candidate peek(Anchor anchor) {
+        var view = anchor.view();
+        var candidate = this.cursor(anchor).peek(view);
+        return candidate == null ? null : new Candidate(anchor, candidate.position(), candidate.distanceSquared(), view);
     }
 
     private Candidate nextRetry(Set<Anchor> anchors, long now) {
@@ -375,8 +387,13 @@ final class ServerLodGenerator {
             var changed = job.write.join();
             if (changed != null) {
                 this.service.publish(job.target.anchor.level(), changed);
-                if (job.generated) this.generated++;
-                else this.imported++;
+                if (job.generated && job.ticketTarget != null) {
+                    this.generated.computeIfAbsent(job.target.column().dimension(),
+                                    key -> new EnumMap<>(DistantGenerationReport.Mode.class))
+                            .merge(job.ticketTarget.anchor().mode(), 1, Integer::sum);
+                } else {
+                    this.imported++;
+                }
             }
             return true;
         }
@@ -392,7 +409,6 @@ final class ServerLodGenerator {
                 job.releaseTicket();
                 return true;
             }
-            this.workedDimensions.add(level.dimension().location());
             var chunk = job.ticket.poll(level.getServer().getTickCount());
             if (chunk == null) return false;
             ServerChunkSnapshot snapshot;
@@ -525,17 +541,59 @@ final class ServerLodGenerator {
         return new Anchor(level, new ChunkPos(spawn), radius, null, online);
     }
 
-    Report report() {
+    DistantGenerationReport report() {
         this.reportTicketTimeouts();
-        int tickets = (int) this.active.values().stream().filter(job -> job.ticket != null).count();
-        var result = new Report(this.imported, this.generated, Set.copyOf(this.workedDimensions), tickets);
+        var targets = this.generationTargets();
+        var focused = new ArrayList<Candidate>();
+        if (this.generationOn) {
+            for (var anchor : this.ticketAnchors) {
+                var next = this.peek(anchor);
+                if (next != null) focused.add(next);
+            }
+            var retry = this.nextRetry(this.ticketAnchors, System.nanoTime());
+            if (retry != null) focused.add(retry);
+        }
+        var inFlight = new ArrayList<Candidate>();
+        var modes = new HashMap<ResourceKey<Level>, Set<DistantGenerationReport.Mode>>();
+        for (var job : this.active.values()) {
+            if (job.ticketTarget == null || (job.ticket == null && job.write == null)) continue;
+            var key = job.target.column().dimension();
+            modes.computeIfAbsent(key, ignored -> EnumSet.noneOf(DistantGenerationReport.Mode.class))
+                    .add(job.ticketTarget.anchor().mode());
+            inFlight.add(job.ticketTarget);
+            if (this.generationOn) {
+                var current = priorityAt(this.ticketAnchors, job.target.column());
+                if (current != null) focused.add(current);
+            }
+        }
+        focused.sort(PRIORITY);
+        inFlight.sort(PRIORITY);
+        var order = new LinkedHashSet<ResourceKey<Level>>();
+        for (var candidate : focused) order.add(candidate.column().dimension());
+        if (this.generationOn) {
+            for (var anchor : this.ticketAnchors) order.add(anchor.level().dimension());
+        }
+        for (var candidate : inFlight) order.add(candidate.column().dimension());
+        for (var anchor : this.previousEligible) {
+            var key = anchor.level().dimension();
+            if (!targets.containsKey(key) || this.finishedSpawnScans.contains(anchor)) continue;
+            var cursor = this.cursors.get(anchor.scanKey());
+            if (cursor == null || !cursor.isExhausted()) order.add(key);
+        }
+        order.addAll(targets.keySet());
+        order.addAll(this.generated.keySet());
+        var dimensions = new ArrayList<DistantGenerationReport.Dimension>(order.size());
+        for (var key : order) {
+            dimensions.add(new DistantGenerationReport.Dimension(key, targets.get(key),
+                    Map.copyOf(this.generated.getOrDefault(key, Map.of())), Set.copyOf(modes.getOrDefault(key, Set.of()))));
+        }
+        var result = new DistantGenerationReport(this.generationOn, this.imported, List.copyOf(dimensions));
         this.imported = 0;
-        this.generated = 0;
-        this.workedDimensions.clear();
+        this.generated.clear();
         return result;
     }
 
-    Map<ResourceKey<Level>, GenerationCoverage.Target> generationTargets() {
+    private Map<ResourceKey<Level>, GenerationCoverage.Target> generationTargets() {
         if (!this.generationOn) return Map.of();
         var targets = new LinkedHashMap<ResourceKey<Level>, GenerationCoverage.Target>();
         for (var anchor : this.previousEligible) {

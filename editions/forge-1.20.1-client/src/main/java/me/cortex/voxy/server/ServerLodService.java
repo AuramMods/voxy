@@ -31,9 +31,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
-import java.util.Locale;
+import java.util.HashMap;
 import java.util.Map;
-import java.util.StringJoiner;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -293,40 +292,29 @@ public final class ServerLodService implements AutoCloseable {
 
     private void reportProgress(long elapsed) {
         var progress = this.generator.report();
-        double perSecond = (progress.generated() + progress.imported()) * 1_000_000_000.0 / elapsed;
-        String status = String.format(Locale.ROOT,
-                "Voxy LODs %,.2f chunks/s (%,d generated, %,d reused), generating %s, %,d active tickets",
-                perSecond, progress.generated(), progress.imported(),
-                progress.generating().isEmpty() ? "idle" : progress.generating(), progress.tickets());
-        var targets = this.generator.generationTargets();
-        if (targets.isEmpty()) {
-            Logger.info(status);
+        if (!progress.enabled() || progress.dimensions().isEmpty()) {
+            Logger.info(progress.format(elapsed, Map.of(), false));
         } else if (this.coverageReport != null && !this.coverageReport.isDone()) {
-            Logger.info(status + " | coverage estimate pending");
+            Logger.info(progress.format(elapsed, Map.of(), true));
         } else {
-            this.coverageReport = CompletableFuture.runAsync(() -> Logger.info(status + this.formatCoverage(targets)), this.worker);
+            this.coverageReport = CompletableFuture.runAsync(
+                    () -> Logger.info(progress.format(elapsed, this.readCoverage(progress), false)), this.worker);
         }
     }
 
-    private String formatCoverage(Map<ResourceKey<Level>, GenerationCoverage.Target> targets) {
-        var dimensions = new StringJoiner(", ", "[", "]");
-        var total = new GenerationCoverage.Count(0, 0, false);
-        boolean allAvailable = true;
-        for (var entry : targets.entrySet()) {
-            var key = entry.getKey();
-            var target = entry.getValue();
+    private Map<ResourceKey<Level>, GenerationCoverage.Count> readCoverage(DistantGenerationReport progress) {
+        var counts = new HashMap<ResourceKey<Level>, GenerationCoverage.Count>();
+        for (var dimension : progress.dimensions()) {
+            var key = dimension.key();
+            var target = dimension.target();
+            if (target == null) continue;
             try {
-                var count = GenerationCoverage.read(this.storagePath(key), target.bounds(), target.areas());
-                dimensions.add(key.location() + " " + count.format());
-                total = total.plus(count);
+                counts.put(key, GenerationCoverage.read(this.storagePath(key), target.bounds(), target.areas()));
             } catch (SQLException | RuntimeException failure) {
                 Logger.warn("Could not read Voxy generation coverage for " + key.location(), failure);
-                dimensions.add(key.location() + " unavailable");
-                allAvailable = false;
             }
         }
-        String combined = targets.size() > 1 && allAvailable ? "total " + total.format() + " " : "";
-        return " | coverage " + combined + dimensions;
+        return counts;
     }
 
     private void resizeWorkers(int jobs) {

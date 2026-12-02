@@ -1,0 +1,114 @@
+package me.cortex.voxy.server;
+
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.world.level.Level;
+
+import java.text.NumberFormat;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.StringJoiner;
+
+/** A tick-thread snapshot of generation activity, in scheduler priority order. */
+record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dimensions) {
+    enum Mode {
+        PLAYER("gen:p"), IDLE("gen:d");
+
+        private final String label;
+
+        Mode(String label) {
+            this.label = label;
+        }
+    }
+
+    record Dimension(ResourceKey<Level> key, GenerationCoverage.Target target,
+                     Map<Mode, Integer> completed, Set<Mode> active) {}
+
+    String format(long elapsed, Map<ResourceKey<Level>, GenerationCoverage.Count> coverage, boolean pending) {
+        var compact = NumberFormat.getCompactNumberInstance(Locale.US, NumberFormat.Style.SHORT);
+        compact.setMaximumFractionDigits(1);
+        var names = new HashMap<String, Integer>();
+        for (var dimension : this.dimensions) names.merge(shortName(dimension.key()), 1, Integer::sum);
+
+        var total = new GenerationCoverage.Count(0, 0, false);
+        boolean hasTargets = false;
+        boolean allAvailable = true;
+        long generated = 0;
+        var rows = new StringBuilder();
+        for (var dimension : this.dimensions) {
+            var count = coverage.get(dimension.key());
+            hasTargets |= dimension.target() != null;
+            allAvailable &= dimension.target() == null || count != null;
+            if (count != null) total = total.plus(count);
+
+            String name = shortName(dimension.key());
+            if (names.get(name) > 1) name = dimension.key().location().toString();
+            rows.append("\n- ");
+            if (count != null) rows.append(percent(count)).append(' ');
+            rows.append(name);
+            if (count != null) {
+                rows.append(": ").append(remaining(count, compact));
+            } else if (dimension.target() != null) {
+                rows.append(pending ? ": coverage pending" : ": coverage unavailable");
+            }
+
+            var activity = new StringJoiner(", ", " (", ")");
+            for (var mode : Mode.values()) {
+                int completed = dimension.completed().getOrDefault(mode, 0);
+                generated += completed;
+                if (completed != 0 || dimension.active().contains(mode)) {
+                    activity.add(mode.label + " " + rate(completed, elapsed));
+                }
+            }
+            if (activity.length() != 0) rows.append(activity);
+        }
+
+        var header = new StringBuilder("Voxy Distant Gen ");
+        if (!this.enabled) {
+            header.append("disabled");
+        } else if (hasTargets && allAvailable) {
+            header.append(percent(total));
+        } else if (hasTargets) {
+            header.append(pending ? "coverage pending" : "coverage unavailable");
+        } else {
+            header.append("idle");
+        }
+        header.append(", ").append(rate(generated, elapsed));
+        if (hasTargets && allAvailable) header.append(" (").append(remaining(total, compact)).append(')');
+        if (this.reused != 0) header.append(", ").append(compactNumber(this.reused, compact)).append(" reused");
+        return header.append(rows).toString();
+    }
+
+    private static String shortName(ResourceKey<Level> key) {
+        String path = key.location().getPath();
+        return path.length() > 4 && path.startsWith("the_") ? path.substring(4) : path;
+    }
+
+    private static String percent(GenerationCoverage.Count count) {
+        String prefix = count.sampled() ? "~" : "";
+        if (count.covered() == count.total()) return prefix + "100%";
+        if (count.covered() == 0) return prefix + "0%";
+        double percent = count.covered() * 100.0 / count.total();
+        if (percent < 0.01) return prefix + "<0.01%";
+        if (percent < 1) return prefix + String.format(Locale.ROOT, "%.2f%%", percent);
+        long rounded = Math.round(percent);
+        return prefix + (rounded < 100 ? rounded + "%"
+                : String.format(Locale.ROOT, "%.2f%%", Math.min(99.99, percent)));
+    }
+
+    private static String remaining(GenerationCoverage.Count count, NumberFormat compact) {
+        long left = count.total() - count.covered();
+        return (count.sampled() ? "~" : "") + compactNumber(left, compact) + (left == 1 ? " chunk left" : " chunks left");
+    }
+
+    private static String compactNumber(long count, NumberFormat compact) {
+        return compact.format(count).replace('K', 'k');
+    }
+
+    private static String rate(long chunks, long elapsed) {
+        double perSecond = chunks * 1_000_000_000.0 / elapsed;
+        return String.format(Locale.ROOT, perSecond > 0 && perSecond < 1 ? "%.2f chunks/s" : "%.0f chunks/s", perSecond);
+    }
+}
