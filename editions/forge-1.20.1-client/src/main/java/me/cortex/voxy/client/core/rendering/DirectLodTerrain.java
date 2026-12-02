@@ -56,11 +56,13 @@ public final class DirectLodTerrain {
     private volatile LongOpenHashSet wanted = new LongOpenHashSet();
     private LodDemandView requested;
     private Selection current;
+    private LodVisibilityOrder.Center revealCenter;
     private ViewSignature signature;
     private long nextView;
 
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
     private final LodDrawCover cover = new LodDrawCover();
+    private final LodVisibilityOrder revealOrder = new LodVisibilityOrder();
     private final LongLinkedOpenHashSet cachedDowngrades = new LongLinkedOpenHashSet();
     private long nextDowngrade = System.nanoTime();
     private long earlyDowngrade = LodStageScheduler.NO_DOWNGRADE;
@@ -136,6 +138,7 @@ public final class DirectLodTerrain {
         if (publication == AsyncNodeManager.Publication.REMOVED) {
             this.tiles.remove(key);
             this.unavailable.remove(key);
+            this.revealOrder.remove(key);
             LodWorkTrace.section("directRemoved", key, 0, this.viewId);
             this.masksDirty |= previous == Tile.REMOVING;
             return;
@@ -150,6 +153,8 @@ public final class DirectLodTerrain {
             case UNAVAILABLE -> Tile.UNAVAILABLE;
             case REMOVED -> throw new IllegalStateException();
         });
+        // A newly uploaded mesh needs a hide mask until it joins the draw cover.
+        if (publication == AsyncNodeManager.Publication.MESH && !this.cover.draws(key)) this.masksDirty = true;
         LodWorkTrace.section(switch (publication) {
             case MESH -> "directDrawable";
             case EMPTY -> "directEmpty";
@@ -171,6 +176,7 @@ public final class DirectLodTerrain {
                 }
             }
             this.current = selected;
+            this.revealCenter = LodVisibilityOrder.Center.from(selected.view);
             this.wanted = selected.keys;
             if (LodWorkTrace.ENABLED) {
                 int revision = ++this.viewId;
@@ -196,16 +202,17 @@ public final class DirectLodTerrain {
             this.masksDirty |= this.cover.retain(region -> Double.isFinite(this.current.view.visibleDistanceSquared(region)));
         }
 
+        long now = System.nanoTime();
         for (int i = 0; i < this.changedTiles.size(); i++) {
             long key = this.changedTiles.getLong(i);
-            if (!changedView || !this.current.keys.contains(key)) this.publish(key, false);
+            if (!changedView || !this.current.keys.contains(key)) this.publish(key, false, now);
         }
         if (changedView) {
             this.cachedDowngrades.clear();
             var downgrades = new ArrayList<LodTargetPlan.Target>();
             for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
                 for (var target : this.current.plan.unorderedStage(detail)) {
-                    this.publish(target.key(), true);
+                    this.publish(target.key(), true, now);
                     if (this.cachedDowngrades.remove(target.key())) downgrades.add(target);
                 }
                 // Within a frontier tier the only order-dependent publication is the cached downgrade queue.
@@ -214,10 +221,8 @@ public final class DirectLodTerrain {
                 downgrades.clear();
             }
         }
-
         LodStageScheduler.Batch primary = null;
         int capacity = 0;
-        long now = System.nanoTime();
         if (this.earlyDowngrade != LodStageScheduler.NO_DOWNGRADE) {
             var tile = this.tiles.get(this.earlyDowngrade);
             if (tile != Tile.WAITING) {
@@ -240,6 +245,8 @@ public final class DirectLodTerrain {
             restored = this.restoreCachedDowngrades(now);
         }
 
+        this.revealOrder.release(now, changedView || !this.changedTiles.isEmpty() || restored, this.revealCenter,
+                this::readyToReveal, this::revealIfWanted);
         if (changedView || !this.changedTiles.isEmpty() || restored) {
             int cached = 0;
             var entries = this.tiles.long2ObjectEntrySet().fastIterator();
@@ -382,22 +389,45 @@ public final class DirectLodTerrain {
                 && this.nearTerrain.fullySubmitsTile(x << 1, y << 1, z << 1, this.minY, this.maxY);
     }
 
-    private void publish(long key, boolean useCachedBudget) {
+    private void publish(long key, boolean useCachedBudget, long now) {
         var tile = this.tiles.get(key);
-        if (tile == Tile.DRAWABLE) {
-            if (this.current.keys.contains(key)) {
-                if (useCachedBudget && key != this.earlyDowngrade && this.cover.hasFinerMesh(key)) {
-                    this.cachedDowngrades.add(key);
-                    return;
-                }
-                this.cachedDowngrades.remove(key);
-                this.masksDirty |= this.cover.publish(key, true);
-            } else if (!this.cover.draws(key)) {
-                this.masksDirty = true;
+        if (tile == Tile.DRAWABLE && this.current.keys.contains(key)) {
+            if (useCachedBudget && key != this.earlyDowngrade && this.cover.hasFinerMesh(key)) {
+                this.revealOrder.remove(key);
+                this.cachedDowngrades.add(key);
+                return;
             }
+            this.cachedDowngrades.remove(key);
+            if (this.needsInwardNeighbor(key) && this.revealOrder.defer(key, now)) return;
+            this.revealOrder.remove(key);
+            this.masksDirty |= this.cover.publish(key, true);
         } else if (tile == Tile.EMPTY) {
+            this.revealOrder.remove(key);
             if (this.current.keys.contains(key)) this.masksDirty |= this.cover.publish(key, false);
             else this.masksDirty |= this.cover.clearMesh(key);
+        }
+    }
+
+    private boolean needsInwardNeighbor(long key) {
+        return !this.cover.draws(key) && !this.cover.covers(key)
+                && this.revealCenter.hasPendingInwardNeighbor(key, this.cover, this.current.keys::contains,
+                this::isUnavailable);
+    }
+
+    private boolean isUnavailable(long key) {
+        var tile = this.tiles.get(key);
+        if (tile != null) return tile == Tile.EMPTY || tile == Tile.UNAVAILABLE;
+        return this.network != null && this.network.state(key) == ClientLodStream.DirectSession.Data.UNAVAILABLE;
+    }
+
+    private boolean readyToReveal(long key) {
+        return !this.current.keys.contains(key) || this.tiles.get(key) != Tile.DRAWABLE
+                || !this.needsInwardNeighbor(key);
+    }
+
+    private void revealIfWanted(long key) {
+        if (this.current.keys.contains(key) && this.tiles.get(key) == Tile.DRAWABLE) {
+            this.masksDirty |= this.cover.publish(key, true);
         }
     }
 
