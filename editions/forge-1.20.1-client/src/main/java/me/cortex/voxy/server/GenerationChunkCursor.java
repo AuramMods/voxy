@@ -12,7 +12,7 @@ final class GenerationChunkCursor {
 
     record View(float x, float z, int distanceOffset) {
         static final View OMNIDIRECTIONAL = new View(0, 0, 0);
-        static final View ONLINE_SPAWN = new View(0, 0, 16);
+        static final View ONLINE_BASE = new View(0, 0, 16);
 
         static View fromYaw(float degrees) {
             float yaw = degrees * Mth.DEG_TO_RAD;

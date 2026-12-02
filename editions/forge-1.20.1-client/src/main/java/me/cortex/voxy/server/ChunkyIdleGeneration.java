@@ -18,12 +18,19 @@ import org.popcraft.chunky.util.Parameter;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 /** Owns Chunky tasks for this server. All scheduling happens on the server tick thread. */
 final class ChunkyIdleGeneration {
+    private static final boolean TRACE = Boolean.getBoolean("voxy.traceServerLodJobs");
+
+    private record Checkpoint(long count, long elapsed) {}
     record Target(ServerLevel level, int x, int z, int radius, GenerationCoverage.Bounds bounds) {
         ResourceKey<Level> dimension() {
             return this.level.dimension();
@@ -52,6 +59,7 @@ final class ChunkyIdleGeneration {
         final GenerationTask task;
         volatile boolean returned;
         boolean failed;
+        long elapsed;
 
         Run(GenerationTask task) {
             this.task = task;
@@ -66,6 +74,7 @@ final class ChunkyIdleGeneration {
             } finally {
                 var active = this.task.getChunky().getGenerationTasks();
                 active.remove(this.task.getSelection().world().getName(), this.task);
+                this.elapsed = this.task.getTotalTime();
                 this.returned = true;
             }
         }
@@ -76,11 +85,12 @@ final class ChunkyIdleGeneration {
     }
 
     private final Chunky chunky = ChunkyProvider.get();
+    private final Map<Target, Checkpoint> checkpoints = new HashMap<>();
+    private final Set<Target> finished = new HashSet<>();
     private CompletedChunks completedChunks;
     private Target target;
     private Run run;
     private boolean paused;
-    private boolean fallback;
     private boolean resetting;
     private boolean resetFailed;
 
@@ -122,10 +132,15 @@ final class ChunkyIdleGeneration {
 
         if (!enabled) {
             this.discard();
-        } else if (playersOnline && this.run != null && !this.run.returned && !this.paused) {
-            this.paused = true;
-            this.run.task.stop(false);
+        } else if (playersOnline) {
+            this.pause();
         }
+    }
+
+    void pause() {
+        if (this.run == null || this.paused || this.run.complete()) return;
+        this.paused = true;
+        this.run.task.stop(false);
     }
 
     /** True while Chunky owns generation for the requested area. False hands it to Voxy's coverage scan. */
@@ -133,13 +148,23 @@ final class ChunkyIdleGeneration {
         if (this.resetting) return true;
         if (this.resetFailed) return false;
         if (!next.equals(this.target)) {
-            this.discard();
+            // Wait for the old task to save and leave Chunky's active map before starting another one.
+            if (this.run != null) {
+                this.pause();
+                if (!this.run.returned) return true;
+                this.rememberProgress();
+            }
+            this.clearActive();
             this.target = next;
             this.completedChunks = new CompletedChunks();
         }
-        if (this.fallback) return false;
+        if (this.finished.contains(next)) return false;
         if (this.run != null) {
-            if (this.run.complete()) return false;
+            if (this.run.complete()) {
+                this.rememberProgress();
+                this.clearActive();
+                return false;
+            }
             if (!this.run.returned) return true;
             if (!this.paused || this.run.failed) {
                 // The iterator can finish submitting requests before its last world futures finish.
@@ -147,9 +172,13 @@ final class ChunkyIdleGeneration {
                         && this.run.task.getChunkIterator().total() > 0) return true;
                 Logger.warn("Chunky stopped before completing " + next.dimension().location()
                         + "; using native Voxy distant generation for this area");
-                this.fallback = true;
+                this.finished.add(next);
+                this.checkpoints.remove(next);
+                this.clearActive();
                 return false;
             }
+            this.rememberProgress();
+            this.run = null;
         }
         if (!this.chunky.getGenerationTasks().isEmpty()) return true;
         var id = next.dimension().location().toString();
@@ -163,33 +192,67 @@ final class ChunkyIdleGeneration {
                 .radius(radius)
                 .pattern(Parameter.of(PatternType.CONCENTRIC))
                 .build();
-        var previous = this.run;
+        var previous = this.checkpoints.get(next);
         var task = previous == null ? new GenerationTask(this.chunky, selection)
-                : new GenerationTask(this.chunky, selection, previous.task.getCount(), previous.task.getTotalTime(), false);
+                : new GenerationTask(this.chunky, selection, previous.count(), previous.elapsed(), false);
         var running = new Run(task);
         ((ChunkyTaskHooks) task).voxy$ownTask(next::contains, this.completedChunks::add);
         if (this.chunky.getGenerationTasks().putIfAbsent(world.getName(), task) == null) {
             this.run = running;
             this.paused = false;
             this.chunky.getScheduler().runTask(running::run);
+            if (TRACE) {
+                Logger.info("Voxy Chunky " + (previous == null ? "started" : "resumed")
+                        + " in " + next.dimension().location() + " at blocks " + next.x() + ", " + next.z()
+                        + " from " + (previous == null ? 0 : previous.count()) + " processed positions");
+            }
         }
         return true;
     }
 
-    Long pollCompletedChunk() {
-        return this.completedChunks == null ? null : this.completedChunks.positions.poll();
+    private void rememberProgress() {
+        if (this.run.complete()) {
+            this.finished.add(this.target);
+            this.checkpoints.remove(this.target);
+        } else if (!this.run.failed) {
+            this.checkpoints.put(this.target, new Checkpoint(this.run.task.getCount(), this.run.elapsed));
+        }
+    }
+
+    Long pollCompletedChunk(Target requested) {
+        return requested.equals(this.target) && this.completedChunks != null ? this.completedChunks.positions.poll() : null;
     }
 
     ResourceKey<Level> activeDimension() {
         return this.run != null && !this.paused && !this.run.complete() ? this.target.dimension() : null;
     }
 
+    void forget(Target target) {
+        this.checkpoints.remove(target);
+        this.finished.remove(target);
+        if (target.equals(this.target)) {
+            if (this.run != null) this.run.task.stop(true);
+            this.clearActive();
+        }
+    }
+
+    void unload(ServerLevel level) {
+        if (this.target != null && this.target.level() == level) this.forget(this.target);
+        this.checkpoints.keySet().removeIf(target -> target.level() == level);
+        this.finished.removeIf(target -> target.level() == level);
+    }
+
     void discard() {
-        if (this.run != null && !this.run.complete()) this.run.task.stop(true);
+        if (this.run != null) this.run.task.stop(true);
+        this.clearActive();
+        this.checkpoints.clear();
+        this.finished.clear();
+    }
+
+    private void clearActive() {
         this.run = null;
         this.target = null;
         this.paused = false;
-        this.fallback = false;
         this.completedChunks = null;
     }
 }

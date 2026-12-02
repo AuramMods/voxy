@@ -92,10 +92,10 @@ class NearChunkCursorTest {
     }
 
     @Test
-    void nearbyPlayersHavePriorityOverTheOnlineSpawnAnchor() {
+    void nearbyPlayersHavePriorityOverAnOnlineBaseAnchor() {
         var center = new ChunkPos(0, 0);
         var view = GenerationChunkCursor.View.fromYaw(90);
         assertTrue(view.priority(center, new ChunkPos(12, 0), 144)
-                < GenerationChunkCursor.View.ONLINE_SPAWN.priority(center, center, 0));
+                < GenerationChunkCursor.View.ONLINE_BASE.priority(center, center, 0));
     }
 }

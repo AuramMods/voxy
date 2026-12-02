@@ -25,6 +25,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -32,21 +33,33 @@ import java.util.function.Supplier;
 
 /** Owns job and ticket lifetimes on the server tick thread. */
 final class ServerLodGenerator {
-    private record Anchor(ServerLevel level, ChunkPos center, int radius, ServerPlayer player, boolean onlineSpawn,
-                          BlockPos spawn) {
+    private enum PointKind { PLAYER, SPAWN, TEAM_BASE }
+
+    private record Area(ServerLevel level, ChunkPos center, int radius) {}
+
+    private record Anchor(ServerLevel level, ChunkPos center, int radius, ServerPlayer player,
+                          PointKind kind, boolean foreground, BlockPos blockCenter) {
         GenerationChunkCursor.View view() {
             if (this.player != null) return GenerationChunkCursor.View.fromYaw(this.player.getYRot());
-            return this.onlineSpawn ? GenerationChunkCursor.View.ONLINE_SPAWN : GenerationChunkCursor.View.OMNIDIRECTIONAL;
+            return this.foreground ? GenerationChunkCursor.View.ONLINE_BASE : GenerationChunkCursor.View.OMNIDIRECTIONAL;
         }
 
         DistantGenerationReport.Mode mode() {
-            return this.player != null || this.onlineSpawn
-                    ? DistantGenerationReport.Mode.PLAYER : DistantGenerationReport.Mode.IDLE;
+            return this.foreground ? DistantGenerationReport.Mode.PLAYER : DistantGenerationReport.Mode.IDLE;
         }
 
-        Anchor scanKey() {
+        Area scanKey() {
             // Share progress for identical terrain areas even when the scheduling priority changes.
-            return new Anchor(this.level, this.center, this.radius, null, false, null);
+            return new Area(this.level, this.center, this.radius);
+        }
+
+        ChunkyIdleGeneration.Target chunkyTarget() {
+            return new ChunkyIdleGeneration.Target(this.level, this.blockCenter.getX(), this.blockCenter.getZ(), this.radius,
+                    GenerationCoverage.Bounds.of(this.level.getWorldBorder()));
+        }
+
+        Anchor asForeground() {
+            return new Anchor(this.level, this.center, this.radius, this.player, this.kind, true, this.blockCenter);
         }
 
         long distance(ChunkPos position) {
@@ -56,6 +69,7 @@ final class ServerLodGenerator {
             return distance <= (long) this.radius * this.radius ? distance : Long.MAX_VALUE;
         }
     }
+    private record BaseAnchor(UUID teamId, boolean online, Anchor anchor) {}
     private record Column(ResourceKey<Level> dimension, long position) {}
     private record Candidate(Anchor anchor, ChunkPos position, long distance, double priority) {
         Candidate(Anchor anchor, ChunkPos position, long distance, GenerationChunkCursor.View view) {
@@ -114,12 +128,15 @@ final class ServerLodGenerator {
     private final ServerLodService service;
     private final ChunkyIdleGeneration chunky;
     private final Executor worker;
-    private final Map<Anchor, GenerationChunkCursor> cursors = new LinkedHashMap<>();
+    private final Map<Area, GenerationChunkCursor> cursors = new LinkedHashMap<>();
     private final Map<Column, Job> active = new LinkedHashMap<>();
     private final Map<Column, Integer> deferredBackfills = new LinkedHashMap<>();
     private final Map<Column, Retry> retries = new HashMap<>();
-    private final Set<Anchor> finishedSpawnScans = new HashSet<>();
+    private final Set<Area> finishedBackgroundScans = new HashSet<>();
     private Set<Anchor> previousEligible = Set.of();
+    private List<TeamBaseTracker.Base> baseSnapshot;
+    private int baseRadius;
+    private Map<ResourceKey<Level>, List<BaseAnchor>> baseAnchors = Map.of();
     private Set<Anchor> ticketAnchors = Set.of();
     private final Set<ServerLevel> unloaded = Collections.newSetFromMap(new java.util.WeakHashMap<>());
     private final Set<Column> examined = Collections.newSetFromMap(new LinkedHashMap<>() {
@@ -149,22 +166,22 @@ final class ServerLodGenerator {
         boolean enabled = this.service.config().get(ServerVoxyConfig.GENERATE);
         if (this.generationOn != enabled) {
             this.generationOn = enabled;
-            this.finishedSpawnScans.clear();
+            this.finishedBackgroundScans.clear();
             this.cursors.clear();
             this.examined.clear();
         }
 
         Set<Anchor> foreground = new LinkedHashSet<>();
-        Set<Anchor> spawnAnchors = new LinkedHashSet<>();
-        this.collectAnchors(players, foreground, spawnAnchors);
+        Set<Anchor> background = new LinkedHashSet<>();
+        this.collectAnchors(players, foreground, background);
         Set<Anchor> eligible = new LinkedHashSet<>(foreground);
-        if (!playersOnline || this.generationOn) eligible.addAll(spawnAnchors);
+        if (!playersOnline || this.generationOn) eligible.addAll(background);
 
         if (!this.previousEligible.equals(eligible)) {
-            var retained = new HashSet<Anchor>();
+            var retained = new HashSet<Area>();
             for (var anchor : eligible) retained.add(anchor.scanKey());
             this.cursors.keySet().retainAll(retained);
-            this.finishedSpawnScans.removeIf(anchor -> !retained.contains(anchor.scanKey()));
+            this.finishedBackgroundScans.retainAll(retained);
             this.deferredBackfills.keySet().removeIf(key -> !inScope(eligible, key));
             this.examined.clear();
             this.previousEligible = eligible;
@@ -189,18 +206,17 @@ final class ServerLodGenerator {
                     .computeIfAbsent(key, ignored -> new EnumMap<>(DistantGenerationReport.Mode.class))
                     .merge(DistantGenerationReport.Mode.CHUNKY, count, Integer::sum));
         }
-        Anchor idle = null;
-        if (!playersOnline || (!useChunky && this.generationOn && this.hasFullForegroundCoverage(foreground))) {
-            idle = this.nextIdleAnchor(spawnAnchors);
-        }
+        Anchor idle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground))
+                ? this.nextIdleAnchor(background) : null;
         if (!playersOnline && useChunky) {
             if (idle == null) {
-                this.chunky.discard();
-            } else if (this.chunky.generate(new ChunkyIdleGeneration.Target(
-                    idle.level(), idle.spawn().getX(), idle.spawn().getZ(), idle.radius(),
-                    GenerationCoverage.Bounds.of(idle.level().getWorldBorder())))) {
-                this.importChunkyColumns(idle, backfillLimit - this.activeBackfills());
-                idle = null;
+                this.chunky.pause();
+            } else {
+                var target = idle.chunkyTarget();
+                if (this.chunky.generate(target)) {
+                    this.importChunkyColumns(idle, target, backfillLimit - this.activeBackfills());
+                    idle = null;
+                }
             }
         }
 
@@ -232,9 +248,9 @@ final class ServerLodGenerator {
         }
     }
 
-    private void importChunkyColumns(Anchor anchor, int slots) {
+    private void importChunkyColumns(Anchor anchor, ChunkyIdleGeneration.Target target, int slots) {
         for (int visits = 0; slots > 0 && visits < 128; visits++) {
-            Long packed = this.chunky.pollCompletedChunk();
+            Long packed = this.chunky.pollCompletedChunk(target);
             if (packed == null) return;
             var position = new ChunkPos(packed);
             long distance = anchor.distance(position);
@@ -527,35 +543,67 @@ final class ServerLodGenerator {
         }, this.worker);
     }
 
-    private void collectAnchors(List<ServerPlayer> players, Set<Anchor> foreground, Set<Anchor> idle) {
+    private void collectAnchors(List<ServerPlayer> players, Set<Anchor> foreground, Set<Anchor> background) {
         var config = this.service.config();
         int radius = config.get(ServerVoxyConfig.RADIUS);
         var server = this.service.server();
-        var occupied = new HashSet<ResourceKey<Level>>();
         for (var player : players) {
             var level = player.serverLevel();
-            if (this.unloaded.contains(level)) continue;
-            occupied.add(level.dimension());
-            foreground.add(new Anchor(level, player.chunkPosition(), radius, player, false, null));
+            if (!this.unloaded.contains(level)) {
+                foreground.add(new Anchor(level, player.chunkPosition(), radius, player, PointKind.PLAYER, true, null));
+            }
+        }
+
+        this.refreshBaseAnchors(radius);
+        Set<UUID> onlineTeams = this.service.onlineGenerationTeams(players);
+        if (!onlineTeams.isEmpty()) {
+            for (var bases : this.baseAnchors.values()) {
+                for (var base : bases) {
+                    if (base.online() && onlineTeams.contains(base.teamId())) foreground.add(base.anchor().asForeground());
+                }
+            }
         }
 
         for (String configured : config.get(ServerVoxyConfig.SPAWN_DIMENSIONS)) {
             var key = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(configured));
             var level = server.getLevel(key);
             if (level == null || this.unloaded.contains(level)) continue;
-            if (occupied.contains(key)) foreground.add(spawnAnchor(level, radius, config, true));
-            else idle.add(spawnAnchor(level, radius, config, false));
+            background.add(spawnAnchor(level, radius, config));
+            for (var base : this.baseAnchors.getOrDefault(key, List.of())) background.add(base.anchor());
         }
+    }
+
+    private void refreshBaseAnchors(int radius) {
+        var snapshot = this.service.teamBases();
+        if (snapshot == this.baseSnapshot && radius == this.baseRadius) return;
+        this.baseSnapshot = snapshot;
+        this.baseRadius = radius;
+        var bases = new LinkedHashMap<ResourceKey<Level>, List<BaseAnchor>>();
+        for (var base : snapshot) {
+            var center = base.center();
+            var key = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(center.dimension()));
+            var level = this.service.server().getLevel(key);
+            if (level == null || this.unloaded.contains(level)) continue;
+            var position = new ChunkPos(center.x(), center.z());
+            var blockCenter = new BlockPos(position.getMiddleBlockX(), 0, position.getMiddleBlockZ());
+            var anchor = new Anchor(level, position, radius, null, PointKind.TEAM_BASE, false, blockCenter);
+            bases.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new BaseAnchor(base.teamId(), base.anyMemberOnline(), anchor));
+        }
+        this.baseAnchors = bases;
     }
 
     private Anchor nextIdleAnchor(Set<Anchor> anchors) {
         for (var anchor : anchors) {
-            if (this.finishedSpawnScans.contains(anchor)) continue;
+            var area = anchor.scanKey();
+            if (this.finishedBackgroundScans.contains(area)) continue;
             if (!this.cursor(anchor).isExhausted() || this.isUnfinished(anchor)) return anchor;
 
-            this.finishedSpawnScans.add(anchor);
-            String finished = this.generationOn ? "finished idle spawn coverage" : "finished idle saved-column scan";
-            Logger.info("Voxy " + finished + " in " + anchor.level().dimension().location() + " at radius " + anchor.radius());
+            this.finishedBackgroundScans.add(area);
+            if (this.chunky != null) this.chunky.forget(anchor.chunkyTarget());
+            String point = anchor.kind() == PointKind.SPAWN ? "spawn" : "team base";
+            String finished = this.generationOn ? " coverage" : " saved-column scan";
+            Logger.info("Voxy finished idle " + point + finished + " in " + anchor.level().dimension().location()
+                    + " at chunk " + anchor.center() + " and radius " + anchor.radius());
         }
         return null;
     }
@@ -579,7 +627,7 @@ final class ServerLodGenerator {
         return anchor.distance(position) != Long.MAX_VALUE && anchor.level().getWorldBorder().isWithinBounds(position);
     }
 
-    private static Anchor spawnAnchor(ServerLevel level, int radius, ServerVoxyConfig config, boolean online) {
+    private static Anchor spawnAnchor(ServerLevel level, int radius, ServerVoxyConfig config) {
         var id = level.dimension().location();
         BlockPos spawn = BlockPos.ZERO;
         if (level == level.getServer().overworld()) {
@@ -595,7 +643,7 @@ final class ServerLodGenerator {
                 break;
             }
         }
-        return new Anchor(level, new ChunkPos(spawn), radius, null, online, spawn);
+        return new Anchor(level, new ChunkPos(spawn), radius, null, PointKind.SPAWN, false, spawn);
     }
 
     DistantGenerationReport report() {
@@ -639,7 +687,7 @@ final class ServerLodGenerator {
         for (var candidate : inFlight) order.add(candidate.column().dimension());
         for (var anchor : this.previousEligible) {
             var key = anchor.level().dimension();
-            if (!targets.containsKey(key) || this.finishedSpawnScans.contains(anchor)) continue;
+            if (!targets.containsKey(key) || this.finishedBackgroundScans.contains(anchor.scanKey())) continue;
             var cursor = this.cursors.get(anchor.scanKey());
             if (cursor == null || !cursor.isExhausted()) order.add(key);
         }
@@ -667,7 +715,8 @@ final class ServerLodGenerator {
         return targets;
     }
 
-    void resetChunky() {
+    void levelLoaded() {
+        this.baseSnapshot = null;
         if (this.chunky != null) this.chunky.reset();
     }
 
@@ -685,6 +734,8 @@ final class ServerLodGenerator {
     }
 
     void unload(ServerLevel level) {
+        this.baseSnapshot = null;
+        if (this.chunky != null) this.chunky.unload(level);
         this.unloaded.add(level);
         this.active.values().stream().filter(job -> job.target.anchor().level() == level).forEach(Job::releaseTicket);
     }

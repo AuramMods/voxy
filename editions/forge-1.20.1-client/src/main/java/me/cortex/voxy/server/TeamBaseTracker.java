@@ -10,6 +10,7 @@ import java.nio.file.StandardCopyOption;
 import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -119,6 +120,7 @@ final class TeamBaseTracker {
                     bases.add(new Base(id, entry.center(), entry.anyMemberOnline()));
                 }
             });
+            bases.sort(Comparator.comparing(Base::teamId));
             this.cleanBases = List.copyOf(bases);
         }
         return this.cleanBases;

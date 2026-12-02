@@ -37,6 +37,7 @@ import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
@@ -246,7 +247,7 @@ public final class ServerLodService implements AutoCloseable {
     public static void onLevelLoad(LevelEvent.Load event) {
         if (event.getLevel() instanceof ServerLevel level) {
             var service = forServer(level.getServer());
-            if (service != null) service.generator.resetChunky();
+            if (service != null) service.generator.levelLoaded();
         }
     }
 
@@ -283,6 +284,10 @@ public final class ServerLodService implements AutoCloseable {
             var service = forServer(player.serverLevel().getServer());
             if (service != null && service.teamBases != null) service.teamBases.onLogout(player);
         }
+    }
+
+    Set<UUID> onlineGenerationTeams(List<ServerPlayer> players) {
+        return this.teamBases == null || players.isEmpty() ? Set.of() : this.teamBases.teamsOf(players);
     }
 
     List<TeamBaseTracker.Base> teamBases() {

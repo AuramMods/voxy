@@ -15,8 +15,10 @@ import net.minecraft.server.level.ServerPlayer;
 
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.function.Consumer;
@@ -79,6 +81,12 @@ final class FtbTeamBases implements AutoCloseable {
 
     void tick(long now) {
         this.tracker.tick(now);
+    }
+
+    Set<UUID> teamsOf(List<ServerPlayer> players) {
+        var ids = new HashSet<UUID>();
+        for (var player : players) this.teams.getTeamForPlayer(player).ifPresent(team -> ids.add(team.getId()));
+        return ids;
     }
 
     List<TeamBaseTracker.Base> cleanBases() {
