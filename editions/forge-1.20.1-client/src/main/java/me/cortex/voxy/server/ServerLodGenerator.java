@@ -160,8 +160,8 @@ final class ServerLodGenerator {
         this.generationOn = service.config().get(ServerVoxyConfig.GENERATE);
     }
 
-    void tick(List<ServerPlayer> players, int limit) {
-        boolean playersOnline = !players.isEmpty();
+    void tick(boolean playersOnline, int limit) {
+        List<ServerPlayer> players = playersOnline ? this.service.generationPlayers() : List.of();
         boolean foregroundBusy = playersOnline && this.service.hasPendingPlayerChunks();
         boolean enabled = this.service.config().get(ServerVoxyConfig.GENERATE);
         if (this.generationOn != enabled) {
@@ -202,13 +202,13 @@ final class ServerLodGenerator {
 
         boolean useChunky = this.chunky != null && this.generationOn && this.service.config().get(ServerVoxyConfig.USE_CHUNKY);
         if (this.chunky != null) {
-            this.chunky.tick(useChunky, playersOnline, (key, count) -> this.generated
+            this.chunky.tick(useChunky, playersOnline || limit == 0, (key, count) -> this.generated
                     .computeIfAbsent(key, ignored -> new EnumMap<>(DistantGenerationReport.Mode.class))
                     .merge(DistantGenerationReport.Mode.CHUNKY, count, Integer::sum));
         }
         Anchor idle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground))
                 ? this.nextIdleAnchor(background) : null;
-        if (!playersOnline && useChunky) {
+        if (!playersOnline && useChunky && limit > 0) {
             if (idle == null) {
                 this.chunky.pause();
             } else {
@@ -559,7 +559,10 @@ final class ServerLodGenerator {
         if (!onlineTeams.isEmpty()) {
             for (var bases : this.baseAnchors.values()) {
                 for (var base : bases) {
-                    if (base.online() && onlineTeams.contains(base.teamId())) foreground.add(base.anchor().asForeground());
+                    if (base.online() && onlineTeams.contains(base.teamId())
+                            && !this.unloaded.contains(base.anchor().level())) {
+                        foreground.add(base.anchor().asForeground());
+                    }
                 }
             }
         }

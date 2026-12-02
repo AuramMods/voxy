@@ -300,10 +300,11 @@ public final class ServerLodService implements AutoCloseable {
         if (service == null || event.phase != TickEvent.Phase.END) return;
         service.edits.tick(event.getServer().getTickCount());
         if (service.teamBases != null) service.teamBases.tick(System.nanoTime());
-        var players = service.generationPlayers();
-        int jobs = service.config.chunkJobs(!players.isEmpty());
+        boolean playersOnline = !service.generationPlayers().isEmpty();
+        int jobs = service.config.chunkJobs(playersOnline);
         service.resizeWorkers(jobs);
-        service.generator.tick(players, jobs);
+        // AuramCore wraps this call to yield the generation budget during landing chunk delivery.
+        service.generator.tick(playersOnline, jobs);
         service.streams.tick();
         if (event.getServer().getTickCount() % 200 == 0) {
             for (var dimension : service.worlds.values()) dimension.world().trimIdleSectionCache();
@@ -351,7 +352,7 @@ public final class ServerLodService implements AutoCloseable {
         return counts;
     }
 
-    private List<ServerPlayer> generationPlayers() {
+    List<ServerPlayer> generationPlayers() {
         var players = this.server.getPlayerList().getPlayers();
         if (this.server.isDedicatedServer() || !this.config.get(ServerVoxyConfig.SINGLEPLAYER_IDLE_GENERATION)) {
             return players;
