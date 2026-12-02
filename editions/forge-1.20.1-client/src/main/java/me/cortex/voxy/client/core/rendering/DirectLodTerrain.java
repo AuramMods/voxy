@@ -33,6 +33,7 @@ public final class DirectLodTerrain {
     private static final int RETENTION_LIMIT = 32_768;
     private static final int CACHED_PARENT_LIMIT = 64;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
+    private static final long MESH_DEMAND_INTERVAL = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long DOWNGRADE_INTERVAL = TimeUnit.SECONDS.toNanos(1);
     private static final double DOWNGRADE_DISTANCE_MARGIN_SQUARED = 1.2 * 1.2;
     private static final int MASK_BINDING = 7;
@@ -73,6 +74,8 @@ public final class DirectLodTerrain {
     private final int[] waiting = new int[WorldEngine.MAX_LOD_LAYER + 1];
     private int viewId;
     private int stage = -1;
+    private int meshDemand;
+    private long nextMeshDemandSample = System.nanoTime();
     private boolean masksDirty;
 
     public DirectLodTerrain(AsyncNodeManager nodes, ClientLodStream.DirectSession network,
@@ -276,6 +279,9 @@ public final class DirectLodTerrain {
         }
         if (primary == null) return;
         if (this.stage < 0) {
+            this.meshDemand = 0;
+            this.nextMeshDemandSample = now;
+            this.nodes.setPlannedMeshDemand(0);
             this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
             long[] connected = this.connectedDemand(capacity);
             if (connected.length != 0) this.network.fetch(connected, connected);
@@ -292,9 +298,15 @@ public final class DirectLodTerrain {
                 key -> !this.cover.covers(key), allowDowngrade ? this::isLateDowngrade : null,
                 adjacentFetches, adjacentBuilds, previewFetchCapacity);
 
+        if (now - this.nextMeshDemandSample >= 0) {
+            // The full frontier can be much larger than the current stage, so cap how often it is scanned.
+            this.meshDemand = LodStageScheduler.countMeshDemand(this.current.plan, this.tiles::containsKey, this::unadmittedStatus);
+            this.nextMeshDemandSample = now + MESH_DEMAND_INTERVAL;
+        }
         this.nodes.setAdmittedDetail(this.stage, adjacent < this.waiting.length);
-        this.enqueueBuilds(primary, BUILD_LIMIT - this.waiting[this.stage]);
-        this.enqueueBuilds(preview, preview.build().length);
+        this.meshDemand = Math.max(0, this.meshDemand - this.enqueueBuilds(primary, BUILD_LIMIT - this.waiting[this.stage])
+                - this.enqueueBuilds(preview, preview.build().length));
+        this.nodes.setPlannedMeshDemand(this.meshDemand);
         if (preview.downgrade() != LodStageScheduler.NO_DOWNGRADE) {
             this.earlyDowngrade = preview.downgrade();
             this.nextDowngrade = now + DOWNGRADE_INTERVAL;
@@ -348,28 +360,31 @@ public final class DirectLodTerrain {
                 !this.current.keys.contains(key) && this.network.state(key) == ClientLodStream.DirectSession.Data.NEEDS_REQUEST);
     }
 
-    private void enqueueBuilds(LodStageScheduler.Batch batch, int available) {
-        int buildCount = Math.min(batch.build().length, available);
+    private int enqueueBuilds(LodStageScheduler.Batch batch, int available) {
+        int buildCount = Math.max(0, Math.min(batch.build().length, available));
         for (int i = 0; i < buildCount; i++) {
             long key = batch.build()[i];
             this.tiles.put(key, Tile.WAITING);
             this.waiting[batch.detail()]++;
             this.nodes.addTopLevel(key);
         }
+        return buildCount;
     }
 
     private LodStageScheduler.State status(long key) {
         var tile = this.tiles.get(key);
-        if (tile == null && WorldEngine.getLevel(key) == 0 && this.hasVanillaCoverageWithFallback(key)) {
+        if (tile == null) return this.unadmittedStatus(key);
+        return switch (tile) {
+            case DRAWABLE -> LodStageScheduler.State.DRAWABLE;
+            case EMPTY -> LodStageScheduler.State.EMPTY;
+            case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
+            case WAITING, REMOVING -> LodStageScheduler.State.WAITING;
+        };
+    }
+
+    private LodStageScheduler.State unadmittedStatus(long key) {
+        if (WorldEngine.getLevel(key) == 0 && this.hasVanillaCoverageWithFallback(key)) {
             return LodStageScheduler.State.VANILLA;
-        }
-        if (tile != null) {
-            return switch (tile) {
-                case DRAWABLE -> LodStageScheduler.State.DRAWABLE;
-                case EMPTY -> LodStageScheduler.State.EMPTY;
-                case UNAVAILABLE -> LodStageScheduler.State.UNAVAILABLE;
-                case WAITING, REMOVING -> LodStageScheduler.State.WAITING;
-            };
         }
         if (this.network == null) return LodStageScheduler.State.NEEDS_MESH;
         return switch (this.network.state(key)) {

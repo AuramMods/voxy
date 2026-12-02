@@ -140,6 +140,10 @@ public class AsyncNodeManager {
         this.renderService.setAdmittedDetail(detail, lookahead);
     }
 
+    public void setPlannedMeshDemand(int count) {
+        this.renderService.setPlannedMeshDemand(count);
+    }
+
     public boolean usesDirectTargets() {
         return this.directPublication != null;
     }
@@ -348,6 +352,7 @@ public class AsyncNodeManager {
                 }
             }
             this.refreshWaiting = !this.refreshBacklog.isEmpty();
+            this.renderService.setPendingMeshRefreshes(this.refreshBacklog.size());
         }
         var refreshCenter = this.refreshPermit.getAndSet(null);
         if (refreshCenter != null) this.enqueueRefreshes(refreshCenter);
@@ -909,6 +914,7 @@ public class AsyncNodeManager {
             allowance--;
         }
         this.refreshWaiting = !this.refreshBacklog.isEmpty();
+        this.renderService.setPendingMeshRefreshes(this.refreshBacklog.size());
     }
 
     private boolean hasStaleModels(BuiltSection.ModelDependencies inputs) {

@@ -9,20 +9,21 @@ import java.util.function.LongSupplier;
 /** Paces starts from the mesh priority queue without occupying a worker while it waits. */
 final class MeshJobScheduler {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
-    private static final long TELEPORT_BOOST = TimeUnit.SECONDS.toNanos(5);
+    private static final long TELEPORT_BOOST = TimeUnit.SECONDS.toNanos(30);
     private static final int QUEUE_SCALE = 512;
     private static final ScheduledThreadPoolExecutor TIMER = createTimer();
 
     private final Runnable submitJob;
     private final LongSupplier clock;
-    private final IntSupplier queueSize;
+    private final IntSupplier runnableJobs;
+    private final IntSupplier queuedJobs;
     private int baseRate;
     private long gracePeriod;
     private int scheduledRate;
     private boolean submitted;
     private boolean waitingForFrame = true;
     private boolean clientUncapped;
-    private boolean zooming;
+    private boolean interactiveBypass;
     private boolean closed;
     private long firstFrame;
     private long lastStart;
@@ -30,9 +31,11 @@ final class MeshJobScheduler {
     private long wakeupGeneration;
     private ScheduledFuture<?> wakeup;
 
-    MeshJobScheduler(Runnable submitJob, IntSupplier queueSize, int baseRate, int graceSeconds, LongSupplier clock) {
+    MeshJobScheduler(Runnable submitJob, IntSupplier runnableJobs, IntSupplier queuedJobs, int baseRate,
+                     int graceSeconds, LongSupplier clock) {
         this.submitJob = submitJob;
-        this.queueSize = queueSize;
+        this.runnableJobs = runnableJobs;
+        this.queuedJobs = queuedJobs;
         this.clock = clock;
         this.baseRate = baseRate;
         this.gracePeriod = TimeUnit.SECONDS.toNanos(graceSeconds);
@@ -67,9 +70,9 @@ final class MeshJobScheduler {
         this.queueChanged();
     }
 
-    synchronized void setZooming(boolean zooming) {
-        if (this.zooming == zooming) return;
-        this.zooming = zooming;
+    synchronized void setInteractiveBypass(boolean active) {
+        if (this.interactiveBypass == active) return;
+        this.interactiveBypass = active;
         this.queueChanged();
     }
 
@@ -78,13 +81,13 @@ final class MeshJobScheduler {
     }
 
     private boolean isUncapped(long now) {
-        return this.baseRate == 0 || this.clientUncapped || this.zooming || now - this.teleportUntil < 0
+        return this.baseRate == 0 || this.clientUncapped || this.interactiveBypass || now - this.teleportUntil < 0
                 || (this.gracePeriod > 0 && (this.waitingForFrame || now - this.firstFrame < this.gracePeriod));
     }
 
     private int currentRate(long now) {
-        int queued = this.queueSize.getAsInt();
-        return queued == 0 || this.isUncapped(now) ? 0 : scaledRate(this.baseRate, queued);
+        return this.runnableJobs.getAsInt() == 0 || this.isUncapped(now)
+                ? 0 : scaledRate(this.baseRate, this.queuedJobs.getAsInt());
     }
 
     static int scaledRate(int baseRate, int queued) {
@@ -112,7 +115,7 @@ final class MeshJobScheduler {
     private void dispatch() {
         // Keep at most one permit ahead of the workers so a bypass cannot leave a
         // backlog of already-admitted jobs when the cap comes back on.
-        if (this.closed || this.queueSize.getAsInt() == 0 || this.submitted || this.wakeup != null) return;
+        if (this.closed || this.runnableJobs.getAsInt() == 0 || this.submitted || this.wakeup != null) return;
 
         long now = this.clock.getAsLong();
         int rate = this.currentRate(now);

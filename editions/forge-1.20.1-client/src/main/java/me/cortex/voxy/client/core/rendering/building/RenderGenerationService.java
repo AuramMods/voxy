@@ -63,6 +63,9 @@ public class RenderGenerationService {
 
     private volatile int taskQueueCount;
     private volatile int schedulableTaskCount;
+    private volatile int modelWaitingCount;
+    private volatile int plannedMeshDemand;
+    private volatile int pendingMeshRefreshes;
     private boolean directTargets;
     private int admittedDetail;
     private boolean lookahead;
@@ -108,7 +111,7 @@ public class RenderGenerationService {
                 this.processJob(factory, seenMissed);
             }, factory::free);
         }, 10, "Section mesh generation service");
-        this.scheduler = new MeshJobScheduler(this.service::execute, this::getSchedulableTaskCount,
+        this.scheduler = new MeshJobScheduler(this.service::execute, this::getSchedulableTaskCount, this::getQueuedMeshJobs,
                 VoxyConfig.CONFIG.meshJobsPerSecond, VoxyConfig.CONFIG.meshWarmupSeconds, System::nanoTime);
     }
 
@@ -132,6 +135,23 @@ public class RenderGenerationService {
 
     public int getSchedulableTaskCount() {
         return this.schedulableTaskCount;
+    }
+
+    public void setPlannedMeshDemand(int count) {
+        if (this.plannedMeshDemand == count) return;
+        this.plannedMeshDemand = count;
+        this.scheduler.queueChanged();
+    }
+
+    public void setPendingMeshRefreshes(int count) {
+        if (this.pendingMeshRefreshes == count) return;
+        this.pendingMeshRefreshes = count;
+        this.scheduler.queueChanged();
+    }
+
+    /** Pending mesh work before and after admission. Runnable queues still gate worker permits. */
+    public int getQueuedMeshJobs() {
+        return this.taskQueueCount + this.modelWaitingCount + this.plannedMeshDemand + this.pendingMeshRefreshes;
     }
 
     /** Wake only meshes whose missing model data is now published. */
@@ -164,8 +184,8 @@ public class RenderGenerationService {
         this.scheduler.boostAfterTeleport();
     }
 
-    public void setZooming(boolean zooming) {
-        this.scheduler.setZooming(zooming);
+    public void setInteractiveBypass(boolean active) {
+        this.scheduler.setInteractiveBypass(active);
     }
 
     public boolean isMeshPacingBypassed() {
@@ -340,6 +360,8 @@ public class RenderGenerationService {
             } else {
                 task.waitingForModel = model.connectedFace != null ? model : new IdNotYetComputedException(model.id, model.isIdBlockId);
                 this.waitingForModels.put(task.position, task);
+                this.updateQueueState();
+                this.scheduler.queueChanged();
             }
         }
     }
@@ -404,6 +426,7 @@ public class RenderGenerationService {
     }
 
     private void updateQueueState() {
+        this.modelWaitingCount = this.waitingForModels.size();
         if (!this.directTargets) {
             this.taskQueueCount = this.taskQueue.size();
             this.schedulableTaskCount = this.taskQueueCount;
@@ -427,14 +450,15 @@ public class RenderGenerationService {
 
     public void pruneUnwatchedTasks() {
         synchronized (this.taskLock) {
+            boolean changed = false;
             var waiting = this.waitingForModels.keySet().iterator();
             while (waiting.hasNext()) {
                 long key = waiting.nextLong();
                 if (this.isWatched(key)) continue;
                 this.taskMap.remove(key);
                 waiting.remove();
+                changed = true;
             }
-            boolean changed = false;
             for (var queue : this.directTargets ? this.directQueues : List.of(this.taskQueue)) {
                 changed |= queue.removeIf(task -> {
                     if (this.isWatched(task.position)) return false;
@@ -488,7 +512,7 @@ public class RenderGenerationService {
             MESH_FAILED_COUNTER.set(0);
             this.lastChangedTime = System.currentTimeMillis();
         }
-        debug.add("RSSQ/TFC: " + this.taskQueueCount + "/" + MESH_FAILED_COUNTER.get());//render section service queue, Task Fail Counter
+        debug.add("RSSQ/TFC: " + this.getQueuedMeshJobs() + "/" + MESH_FAILED_COUNTER.get());//render section service queue, Task Fail Counter
 
     }
 

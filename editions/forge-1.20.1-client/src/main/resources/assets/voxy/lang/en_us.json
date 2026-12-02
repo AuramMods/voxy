@@ -62,7 +62,7 @@
   "voxy.config.general.renderPressure.3": "Fast catch-up",
   "voxy.config.general.renderPressure.4": "Maximum catch-up",
   "voxy.config.rendering.meshJobsPerSecond": "Mesh jobs per second",
-  "voxy.config.rendering.meshJobsPerSecond.tooltip": "Base rate for starting terrain mesh jobs. Above 512 queued jobs the rate rises in proportion to the queue size. Cursor-focused menus (including chat), sleeping, Just Zoom, and Dynamic FPS idle throttling lift the limit. Same-world teleports lift it for five seconds.",
+  "voxy.config.rendering.meshJobsPerSecond.tooltip": "Base rate for starting terrain mesh jobs. Above 512 pending mesh targets the rate rises in proportion to the backlog. Cursor-focused menus, sleeping, Just Zoom, the LOD colors shortcut, and Dynamic FPS idle throttling lift the limit. Same-world teleports lift it for 30 seconds.",
   "voxy.config.rendering.meshJobsPerSecond.unlimited": "Unlimited",
   "voxy.config.rendering.meshJobsPerSecond.rate": "%s jobs/s",
   "voxy.config.rendering.meshWarmupSeconds": "Uncapped mesh warm-up",

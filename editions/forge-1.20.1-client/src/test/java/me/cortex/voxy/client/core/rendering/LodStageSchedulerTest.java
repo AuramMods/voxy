@@ -1,16 +1,39 @@
 package me.cortex.voxy.client.core.rendering;
 
+import me.cortex.voxy.common.world.WorldEngine;
 import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Map;
 
 import static me.cortex.voxy.client.core.rendering.LodStageScheduler.State.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class LodStageSchedulerTest {
+    @Test
+    void countsMissingMeshesBeyondTheAdmissionWindowAndAcrossStages() {
+        var view = new LodDemandView(-16, 0, -32, -64, 224, 1_024, 16,
+                new FrustumIntersection(new Matrix4f().ortho(-2_048, 2_048, -2_048, 2_048, -2_048, 2_048)));
+        var plan = LodTargetPlan.select(view, () -> false);
+        long vanilla = plan.stage(0).get(0).key();
+        long admitted = plan.stage(0).get(1).key();
+        long unavailable = plan.stage(1).get(0).key();
+        long networkWaiting = plan.stage(1).get(1).key();
+        var exceptions = Map.of(vanilla, VANILLA, unavailable, UNAVAILABLE, networkWaiting, WAITING);
+        int targets = 0;
+        for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            targets += plan.unorderedStage(detail).size();
+        }
+        assertTrue(targets > 1_024);
+        assertEquals(64, LodStageScheduler.next(plan, key -> NEEDS_MESH, 0, 64).build().length);
+        assertEquals(targets - 3, LodStageScheduler.countMeshDemand(plan, key -> key == admitted,
+                key -> exceptions.getOrDefault(key, NEEDS_DATA)));
+        assertEquals(0, LodStageScheduler.countMeshDemand(plan, key -> false, key -> DRAWABLE));
+    }
+
     @Test
     void waitsForPublicationAndReopensFineWorkAfterCoarserWorkBegins() {
         var view = new LodDemandView(-15, 20, -37, -64, 120, 352, 4,

@@ -11,6 +11,7 @@ import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.compat.MenuTerrainVisibility;
 import me.cortex.voxy.client.compat.DynamicFpsCompat;
+import me.cortex.voxy.client.VoxyKeyBindings;
 import me.cortex.voxy.client.compat.JustZoomCompat;
 import me.cortex.voxy.client.core.rendering.DirectLodTerrain;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
@@ -447,7 +448,7 @@ public class VoxyRenderSystem {
             return;//Only render on valid viewport
         }
         boolean zooming = JustZoomCompat.isZooming();
-        this.renderGen.setZooming(zooming);
+        this.renderGen.setInteractiveBypass(zooming || VoxyKeyBindings.isLodTintHeld());
         if (this.directTerrain == null) {
             this.traversal.updateRefinementView(viewport, zooming);
             me.cortex.voxy.client.network.ClientLodStream.prioritize(viewport);
@@ -693,14 +694,14 @@ public class VoxyRenderSystem {
     }
 
     public int getQueuedMeshJobs() {
-        return this.renderGen.getTaskCount();
+        return this.renderGen.getQueuedMeshJobs();
     }
 
     public void updateMeshJobLimit() {
         var client = Minecraft.getInstance();
         boolean cursorInScreen = client.screen != null && !client.mouseHandler.isMouseGrabbed();
         boolean sleeping = client.player != null && client.player.isSleeping();
-        this.renderGen.setZooming(JustZoomCompat.isZooming());
+        this.renderGen.setInteractiveBypass(JustZoomCompat.isZooming() || VoxyKeyBindings.isLodTintHeld());
         this.renderGen.updateMeshJobLimit(VoxyConfig.CONFIG.meshJobsPerSecond, VoxyConfig.CONFIG.meshWarmupSeconds,
                 cursorInScreen || sleeping || DynamicFpsCompat.isIdleLimited(client.options.framerateLimit().get()));
     }

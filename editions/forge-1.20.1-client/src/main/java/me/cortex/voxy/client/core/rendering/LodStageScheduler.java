@@ -43,6 +43,18 @@ public final class LodStageScheduler {
         return Batch.SETTLED;
     }
 
+    /** Counts the full frontier before the bounded stage queues admit their next batches. */
+    static int countMeshDemand(LodTargetPlan plan, LongPredicate admitted, LongFunction<State> unadmittedStatus) {
+        int count = 0;
+        for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            for (var target : plan.unorderedStage(detail)) {
+                long key = target.key();
+                if (!admitted.test(key) && !unadmittedStatus.apply(key).settled()) count++;
+            }
+        }
+        return count;
+    }
+
     static Batch lookahead(LodTargetPlan plan, int primary, LongFunction<State> status, LongPredicate uncovered,
                            Predicate<LodTargetPlan.Target> lateDowngrade,
                            int fetchInFlight, int buildInFlight, int fetchCapacity) {

@@ -17,7 +17,7 @@ class MeshJobSchedulerTest {
         var clock = new AtomicLong();
         var starts = new Semaphore(0);
         var queued = new AtomicInteger();
-        var scheduler = new MeshJobScheduler(starts::release, queued::get, 50, 10, clock::get);
+        var scheduler = new MeshJobScheduler(starts::release, queued::get, queued::get, 50, 10, clock::get);
         try {
             scheduler.frameRendered();
             clock.set(TimeUnit.SECONDS.toNanos(11));
@@ -42,7 +42,7 @@ class MeshJobSchedulerTest {
         var clock = new AtomicLong();
         var starts = new AtomicInteger();
         var queued = new AtomicInteger();
-        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 10, clock::get);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, queued::get, 50, 10, clock::get);
         try {
             clock.set(TimeUnit.SECONDS.toNanos(30));
             queued.incrementAndGet();
@@ -80,7 +80,7 @@ class MeshJobSchedulerTest {
         var clock = new AtomicLong();
         var starts = new AtomicInteger();
         var queued = new AtomicInteger();
-        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 10, clock::get);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, queued::get, 50, 10, clock::get);
         try {
             scheduler.frameRendered();
             clock.set(TimeUnit.SECONDS.toNanos(11));
@@ -119,7 +119,7 @@ class MeshJobSchedulerTest {
         var clock = new AtomicLong();
         var starts = new AtomicInteger();
         var queued = new AtomicInteger(1_024);
-        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 0, clock::get);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, queued::get, 50, 0, clock::get);
         try {
             clock.set(TimeUnit.MILLISECONDS.toNanos(10));
             scheduler.queueChanged();
@@ -145,7 +145,7 @@ class MeshJobSchedulerTest {
         var clock = new AtomicLong();
         var starts = new AtomicInteger();
         var queued = new AtomicInteger(2);
-        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 0, clock::get);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, queued::get, 50, 0, clock::get);
         try {
             scheduler.queueChanged();
             assertEquals(0, starts.get());
@@ -156,10 +156,10 @@ class MeshJobSchedulerTest {
             scheduler.restartGracePeriod();
             assertFalse(scheduler.isUncapped());
 
-            scheduler.setZooming(true);
+            scheduler.setInteractiveBypass(true);
             assertTrue(scheduler.isUncapped());
             assertEquals(1, starts.get());
-            scheduler.setZooming(false);
+            scheduler.setInteractiveBypass(false);
             queued.decrementAndGet();
             scheduler.jobStarted(true);
             assertFalse(scheduler.isUncapped());
@@ -178,11 +178,11 @@ class MeshJobSchedulerTest {
     }
 
     @Test
-    void teleportImmediatelyReleasesQueuedWorkForFiveSecondsAndRepeatedTeleportsRefreshIt() {
+    void teleportImmediatelyReleasesQueuedWorkForThirtySecondsAndRepeatedTeleportsRefreshIt() {
         var clock = new AtomicLong(-TimeUnit.SECONDS.toNanos(10));
         var starts = new AtomicInteger();
         var queued = new AtomicInteger(2);
-        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, 50, 0, clock::get);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, queued::get, queued::get, 50, 0, clock::get);
         try {
             scheduler.queueChanged();
             assertFalse(scheduler.isUncapped());
@@ -191,10 +191,10 @@ class MeshJobSchedulerTest {
             scheduler.boostAfterTeleport();
             assertTrue(scheduler.isUncapped());
             assertEquals(1, starts.get());
-            clock.addAndGet(TimeUnit.SECONDS.toNanos(5) - 1);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(30) - 1);
             assertTrue(scheduler.isUncapped());
             scheduler.boostAfterTeleport();
-            clock.addAndGet(TimeUnit.SECONDS.toNanos(5) - 1);
+            clock.addAndGet(TimeUnit.SECONDS.toNanos(30) - 1);
             assertTrue(scheduler.isUncapped());
             clock.incrementAndGet();
             assertFalse(scheduler.isUncapped());
@@ -208,9 +208,65 @@ class MeshJobSchedulerTest {
     }
 
     @Test
+    void backlogRampsPacingEvenWhenOnlyOneJobIsRunnable() {
+        var clock = new AtomicLong();
+        var starts = new AtomicInteger();
+        var runnable = new AtomicInteger();
+        var backlog = new AtomicInteger(1_024);
+        var scheduler = new MeshJobScheduler(starts::incrementAndGet, runnable::get, backlog::get, 50, 0, clock::get);
+        try {
+            clock.set(TimeUnit.MILLISECONDS.toNanos(10));
+            scheduler.queueChanged();
+            assertEquals(0, starts.get());
+
+            runnable.set(1);
+            scheduler.queueChanged();
+            assertEquals(1, starts.get());
+
+            runnable.set(0);
+            scheduler.jobStarted(true);
+            assertEquals(1, starts.get());
+
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(10));
+            runnable.set(1);
+            backlog.set(64);
+            scheduler.queueChanged();
+            assertEquals(1, starts.get());
+
+            backlog.set(1_024);
+            scheduler.queueChanged();
+            assertEquals(2, starts.get());
+        } finally {
+            scheduler.close();
+        }
+    }
+
+    @Test
+    void releasingTheHeldShortcutRespectsTheOriginalTeleportDeadline() {
+        var clock = new AtomicLong();
+        var scheduler = new MeshJobScheduler(() -> {}, () -> 0, () -> 0, 50, 0, clock::get);
+        try {
+            scheduler.boostAfterTeleport();
+            clock.set(TimeUnit.SECONDS.toNanos(20));
+            scheduler.setInteractiveBypass(true);
+            scheduler.setInteractiveBypass(false);
+            assertTrue(scheduler.isUncapped());
+
+            clock.set(TimeUnit.SECONDS.toNanos(30));
+            assertFalse(scheduler.isUncapped());
+            scheduler.setInteractiveBypass(true);
+            assertTrue(scheduler.isUncapped());
+            scheduler.setInteractiveBypass(false);
+            assertFalse(scheduler.isUncapped());
+        } finally {
+            scheduler.close();
+        }
+    }
+
+    @Test
     void leavingTheGuiOrBedRestoresPacingOnlyWhenTheTeleportBoostHasExpired() {
         var clock = new AtomicLong();
-        var scheduler = new MeshJobScheduler(() -> {}, () -> 0, 50, 0, clock::get);
+        var scheduler = new MeshJobScheduler(() -> {}, () -> 0, () -> 0, 50, 0, clock::get);
         try {
             scheduler.updateLimit(50, 0, true);
             assertTrue(scheduler.isUncapped());
@@ -219,7 +275,7 @@ class MeshJobSchedulerTest {
             assertTrue(scheduler.isUncapped());
 
             scheduler.updateLimit(50, 0, true);
-            clock.set(TimeUnit.SECONDS.toNanos(6));
+            clock.set(TimeUnit.SECONDS.toNanos(30));
             assertTrue(scheduler.isUncapped());
             scheduler.updateLimit(50, 0, false);
             assertFalse(scheduler.isUncapped());
