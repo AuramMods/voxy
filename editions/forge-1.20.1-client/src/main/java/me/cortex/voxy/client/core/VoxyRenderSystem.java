@@ -203,7 +203,8 @@ public class VoxyRenderSystem {
                 var sectionUpdates = new SectionUpdateRouter();
                 var level = Minecraft.getInstance().level;
                 this.renderGen = new RenderGenerationService(world, this.modelService, sm,
-                        IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()), sectionUpdates, level.getMinBuildHeight());
+                        IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()), sectionUpdates,
+                        level.getMinBuildHeight(), level.getMaxBuildHeight());
 
                 borrowedGeometry = RenderResourceReuse.getOrCreateGeometryBuffer();
                 this.geometryData = new BasicSectionGeometryData(1<<20, borrowedGeometry);

@@ -7,6 +7,7 @@ import me.cortex.voxy.common.world.LodSectionSnapshot;
 import me.cortex.voxy.common.world.SurfaceDataCoverage;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
+import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.world.level.Level;
@@ -29,6 +30,50 @@ import java.util.zip.DeflaterOutputStream;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ServerSectionStorageTest {
+    @Test
+    void commitsTheLastTerrainColumnBeforeAnLodTileIsReady(@TempDir Path temp) throws Exception {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+        var path = temp.resolve("local.sqlite");
+        int detail = 3;
+        long key = WorldEngine.getWorldSectionId(detail, -2, -1, 1);
+        // The section spans -256 to 0, but only its top four input slices are in the dimension.
+        var coverage = SurfaceDataCoverage.legacy(detail);
+        for (int y = -4; y < 0; y++) {
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) {
+                    if (x != 15 || z != 15) coverage = coverage.withKnownInput(x, y, z);
+                }
+            }
+        }
+        var voxels = new long[WorldSection.SECTION_VOLUME];
+        try (var writer = new LodSectionStorage(path);
+             var local = new LocalLodTerrain(Level.OVERWORLD, LodSectionStorage.openReadOnly(path), null,
+                     new AtomicReference<>(), Runnable::run)) {
+            writer.commitColumn(1, List.of(new LodSectionSnapshot(key, (byte) 1, coverage, voxels)));
+            var ready = new ArrayList<Boolean>();
+            var meshInputs = new SectionUpdateRouter();
+            java.util.function.LongConsumer attemptMesh = position -> {
+                var section = local.world().acquireIfExists(position);
+                assertNotNull(section);
+                try {
+                    ready.add(!section.getSurfaceData().hasMissingTerrainInputs(section.y, -64, 320));
+                } finally {
+                    section.release();
+                }
+            };
+            meshInputs.setCallbacks(attemptMesh, attemptMesh, section -> {});
+            local.world().setDirtyCallback((section, flags, neighbors) -> meshInputs.forwardEvent(section, flags));
+            meshInputs.watch(key, WorldEngine.UPDATE_TYPE_BLOCK_BIT);
+            assertEquals(List.of(false), ready);
+
+            for (int y = -4; y < 0; y++) coverage = coverage.withKnownInput(15, y, 15);
+            writer.commitColumn(2, List.of(new LodSectionSnapshot(key, (byte) 1, coverage, voxels)));
+            local.queueRefresh(new long[]{key});
+            assertEquals(List.of(false, true), ready);
+        }
+    }
+
     @Test
     void coalescesLocalSectionRefreshesAndStopsQueuedWorkOnClose(@TempDir Path temp) throws Exception {
         SharedConstants.tryDetectVersion();

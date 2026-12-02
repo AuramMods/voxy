@@ -10,6 +10,7 @@ import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
 import me.cortex.voxy.client.core.model.ModelFactory;
 import me.cortex.voxy.client.core.rendering.LodStageScheduler;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
+import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.thread.Service;
 import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.util.Pair;
@@ -75,6 +76,9 @@ public class RenderGenerationService {
     private final Long2ObjectOpenHashMap<BuildTask> taskMap = new Long2ObjectOpenHashMap<>(5000);
 
     private final WorldEngine world;
+    private final boolean serverBacked;
+    private final int minBuildHeight;
+    private final int maxBuildHeight;
     private final SectionUpdateRouter watcher;
     private final ModelBakerySubsystem modelBakery;
     private Consumer<BuiltSection> resultConsumer;
@@ -85,11 +89,15 @@ public class RenderGenerationService {
 
 
     public RenderGenerationService(WorldEngine world, ModelBakerySubsystem modelBakery, ServiceManager sm,
-                                   boolean emitMeshlets, SectionUpdateRouter watcher, int minBuildHeight) {
+                                   boolean emitMeshlets, SectionUpdateRouter watcher,
+                                   int minBuildHeight, int maxBuildHeight) {
         this.emitMeshlets = emitMeshlets;
         this.world = world;
         this.watcher = watcher;
         this.modelBakery = modelBakery;
+        this.serverBacked = world.storage instanceof LodSectionStorage;
+        this.minBuildHeight = minBuildHeight;
+        this.maxBuildHeight = maxBuildHeight;
 
         this.service = sm.createService(()->{
             //Thread local instance of the factory
@@ -230,28 +238,31 @@ public class RenderGenerationService {
         LodWorkTrace.section("meshStart", task.position, 0, -1);
 
         WorldSection section = task.section == null ? this.acquireSection(task.position) : task.section;
-        if (section == null) {
-            LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
-            if ((!this.directTargets || this.finishDirectTask(task)) && this.resultConsumer != null) {
-                this.resultConsumer.accept(BuiltSection.unavailable(task.position).withInputRevision(revision));
-            }
-            return;
-        }
-        section.assertNotFree();
         BuiltSection mesh = null;
-
-
         boolean requeued = false;
         try {
-            mesh = factory.generateMesh(section);
-            LodWorkTrace.section(mesh.isEmpty() ? "meshEmpty" : "meshBuilt", task.position,
-                    mesh.isEmpty() ? 0 : mesh.geometryBuffer.size, -1);
+            if (section == null) {
+                mesh = BuiltSection.unavailable(task.position);
+                LodWorkTrace.section("meshUnavailable", task.position, 0, -1);
+            } else {
+                section.assertNotFree();
+                if (this.directTargets && this.serverBacked && section.getSurfaceData()
+                        .hasMissingTerrainInputs(section.y, this.minBuildHeight, this.maxBuildHeight)) {
+                    // The section watch retries on the next storage update. Keep any published fallback.
+                    mesh = BuiltSection.unavailable(task.position);
+                    LodWorkTrace.section("meshIncomplete", task.position, 0, -1);
+                } else {
+                    mesh = factory.generateMesh(section);
+                    LodWorkTrace.section(mesh.isEmpty() ? "meshEmpty" : "meshBuilt", task.position,
+                            mesh.isEmpty() ? 0 : mesh.geometryBuffer.size, -1);
+                }
+            }
         } catch (IdNotYetComputedException e) {
             if (e.connectedFace == null) this.requestMissingModels(task, section, seenMissedIds, e);
             if (this.directTargets || e.connectedFace != null) this.waitForModel(task, e);
             else requeued = this.requeueTask(task, section);
         } finally {
-            if (!requeued) {
+            if (!requeued && section != null) {
                 if (task.section == null) section.release();
                 else this.releaseHeldSection(task);
             }

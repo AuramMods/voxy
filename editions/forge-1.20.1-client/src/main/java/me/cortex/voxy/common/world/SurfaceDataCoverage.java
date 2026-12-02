@@ -55,6 +55,30 @@ public final class SurfaceDataCoverage {
     public int mode() { return this.full ? 1 : this.known == null ? 0 : 2; }
     public int knownInputCount() { return this.count; }
 
+    /** Reports missing inputs inside the build height. Legacy tiles carry no coverage bitmap. */
+    public boolean hasMissingTerrainInputs(int sectionY, int minBuildHeight, int maxBuildHeight) {
+        if (this.known == null) return false;
+        int side = 2 << this.level;
+        int baseY = sectionY * side;
+        int firstY = Math.max(0, (minBuildHeight >> 4) - baseY);
+        int lastY = Math.min(side, ((maxBuildHeight - 1) >> 4) - baseY + 1);
+        if (firstY >= lastY) return false;
+
+        int firstBit = firstY * side * side;
+        int endBit = lastY * side * side;
+        if (this.count < endBit - firstBit) return true;
+        // Each vertical slice occupies a contiguous range of coverage bits.
+        int firstWord = firstBit >>> 6;
+        int lastWord = (endBit - 1) >>> 6;
+        for (int index = firstWord; index <= lastWord; index++) {
+            long required = -1L;
+            if (index == firstWord) required <<= firstBit & 63;
+            if (index == lastWord) required &= -1L >>> ((-endBit) & 63);
+            if ((this.word(index) & required) != required) return true;
+        }
+        return false;
+    }
+
     /** 写方须持有所属 WorldSection 的锁；重复输入复用原状态和数组。 */
     public SurfaceDataCoverage withKnownInput(int x, int y, int z) {
         if (this.full) return this;
