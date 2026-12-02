@@ -20,6 +20,8 @@ public final class ServerVoxyConfig {
     public static final ForgeConfigSpec.IntValue RADIUS;
     public static final ForgeConfigSpec.IntValue ONLINE_CHUNK_JOBS;
     public static final ForgeConfigSpec.IntValue IDLE_CHUNK_JOBS;
+    public static final ForgeConfigSpec.BooleanValue USE_CHUNKY;
+    public static final ForgeConfigSpec.BooleanValue SINGLEPLAYER_IDLE_GENERATION;
     public static final ForgeConfigSpec.IntValue PLAYER_STREAM_RATE;
     public static final ForgeConfigSpec.IntValue SERVER_STREAM_RATE;
     public static final ForgeConfigSpec.ConfigValue<List<? extends String>> SPAWN_DIMENSIONS;
@@ -37,6 +39,10 @@ public final class ServerVoxyConfig {
                 .defineInRange("chunkJobs", 4, 1, MAX_CHUNK_JOBS);
         IDLE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs when no players are online.")
                 .defineInRange("idleChunkJobs", 4, 1, MAX_CHUNK_JOBS);
+        USE_CHUNKY = builder.comment("Use Chunky to generate Minecraft terrain while idle, if installed.")
+                .define("useChunky", true);
+        SINGLEPLAYER_IDLE_GENERATION = builder.comment("Ignore the local host for distant generation in singleplayer. LAN guests still count.")
+                .define("singleplayerIdleGeneration", false);
         PLAYER_STREAM_RATE = builder.comment("Voxy terrain bandwidth per remote player in KiB/s at 20 TPS.")
                 .defineInRange("playerStreamKiBPerSecond", 512, 1, MAX_STREAM_KIB_PER_SECOND);
         SERVER_STREAM_RATE = builder.comment("Total Voxy terrain bandwidth for remote players in KiB/s at 20 TPS.")
@@ -49,8 +55,8 @@ public final class ServerVoxyConfig {
                 .defineListAllowEmpty("spawnAnchors", List.<String>of(),
                         value -> value instanceof String entry && isSpawnAnchor(entry));
         SPEC = builder.build();
-        OPTIONS = List.of(GENERATE, RADIUS, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, PLAYER_STREAM_RATE,
-                SERVER_STREAM_RATE, SPAWN_DIMENSIONS, SPAWN_ANCHORS);
+        OPTIONS = List.of(GENERATE, RADIUS, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, USE_CHUNKY,
+                SINGLEPLAYER_IDLE_GENERATION, PLAYER_STREAM_RATE, SERVER_STREAM_RATE, SPAWN_DIMENSIONS, SPAWN_ANCHORS);
     }
 
     ServerVoxyConfig(CommentedConfig data) {

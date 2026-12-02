@@ -16,7 +16,9 @@
     "minecraft.MixinPlayerTicketTracker",
     "minecraft.MixinNoiseChunkWorkers",
     "minecraft.AccessorChunkMap",
-    "minecraft.AccessorServerChunkCache"
+    "minecraft.AccessorServerChunkCache",
+    "chunky.MixinGenerationTask",
+    "chunky.AccessorTaskLoader"
   ],
   "overwrites": {
     "requireAnnotations": true

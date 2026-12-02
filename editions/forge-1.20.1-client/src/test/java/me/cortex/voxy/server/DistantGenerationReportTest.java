@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static me.cortex.voxy.server.DistantGenerationReport.Mode.CHUNKY;
 import static me.cortex.voxy.server.DistantGenerationReport.Mode.IDLE;
 import static me.cortex.voxy.server.DistantGenerationReport.Mode.PLAYER;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -48,6 +49,20 @@ class DistantGenerationReportTest {
                 - 7% aether: 189k chunks left (gen:d 8 chunks/s)
                 - 72% overworld: 23k chunks left (gen:p 3 chunks/s)
                 - 0% nether: 1.4M chunks left""", report.format(MINUTE, coverage, false));
+    }
+
+    @Test
+    void reportsChunkyThroughTheNormalDistantGenerationLog() {
+        var report = new DistantGenerationReport(true, 0, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(CHUNKY, 660), Set.of(CHUNKY)),
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(), Set.of())));
+        var coverage = Map.of(aether, new GenerationCoverage.Count(720, 1_000, false),
+                Level.OVERWORLD, new GenerationCoverage.Count(230, 1_000, false));
+
+        assertEquals("""
+                Voxy Distant Gen 48%, 11 chunks/s (1.1k chunks left)
+                - 72% aether: 280 chunks left (gen:c 11 chunks/s)
+                - 23% overworld: 770 chunks left""", report.format(MINUTE, coverage, false));
     }
 
     @Test

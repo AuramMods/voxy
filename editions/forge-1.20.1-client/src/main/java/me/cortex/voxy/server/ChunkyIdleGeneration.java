@@ -1,0 +1,195 @@
+package me.cortex.voxy.server;
+
+import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.commonImpl.mixin.chunky.AccessorTaskLoader;
+import me.cortex.voxy.commonImpl.mixin.chunky.ChunkyTaskHooks;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import org.popcraft.chunky.Chunky;
+import org.popcraft.chunky.ChunkyProvider;
+import org.popcraft.chunky.GenerationTask;
+import org.popcraft.chunky.Selection;
+import org.popcraft.chunky.iterator.PatternType;
+import org.popcraft.chunky.shape.ShapeType;
+import org.popcraft.chunky.util.Parameter;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiConsumer;
+
+/** Owns Chunky tasks for this server. All scheduling happens on the server tick thread. */
+final class ChunkyIdleGeneration {
+    record Target(ServerLevel level, int x, int z, int radius, GenerationCoverage.Bounds bounds) {
+        ResourceKey<Level> dimension() {
+            return this.level.dimension();
+        }
+
+        boolean contains(long position) {
+            int x = ChunkPos.getX(position);
+            int z = ChunkPos.getZ(position);
+            return x >= this.bounds.minX() && x <= this.bounds.maxX()
+                    && z >= this.bounds.minZ() && z <= this.bounds.maxZ();
+        }
+    }
+
+    private static final class CompletedChunks {
+        final ArrayBlockingQueue<Long> positions = new ArrayBlockingQueue<>(512);
+        final AtomicInteger count = new AtomicInteger();
+
+        void add(long position) {
+            this.count.incrementAndGet();
+            // The final scan covers saved columns and work that outruns this bounded handoff.
+            this.positions.offer(position);
+        }
+    }
+
+    private static final class Run {
+        final GenerationTask task;
+        volatile boolean returned;
+        boolean failed;
+
+        Run(GenerationTask task) {
+            this.task = task;
+        }
+
+        void run() {
+            try {
+                this.task.run();
+            } catch (RuntimeException failure) {
+                this.failed = true;
+                Logger.warn("Chunky generation failed", failure);
+            } finally {
+                var active = this.task.getChunky().getGenerationTasks();
+                active.remove(this.task.getSelection().world().getName(), this.task);
+                this.returned = true;
+            }
+        }
+
+        boolean complete() {
+            return this.returned && this.task.getCount() >= this.task.getChunkIterator().total();
+        }
+    }
+
+    private final Chunky chunky = ChunkyProvider.get();
+    private CompletedChunks completedChunks;
+    private Target target;
+    private Run run;
+    private boolean paused;
+    private boolean fallback;
+    private boolean resetting;
+    private boolean resetFailed;
+
+    ChunkyIdleGeneration() {
+        this.reset();
+    }
+
+    void reset() {
+        this.resetting = true;
+        this.resetFailed = false;
+        this.chunky.getGenerationTasks().values().forEach(task -> task.stop(true));
+        this.discard();
+        this.finishReset();
+    }
+
+    private void finishReset() {
+        if (!this.resetting || !this.chunky.getGenerationTasks().isEmpty()) return;
+        this.resetting = false;
+        var loader = (AccessorTaskLoader) this.chunky.getTaskLoader();
+        loader.voxy$getSavedTasks().clear();
+        // Match the task loader's file format, including saved jobs for dimensions absent from this server.
+        try (var files = Files.walk(loader.voxy$getSavePath())) {
+            for (Path file : files.filter(Files::isRegularFile)
+                    .filter(path -> path.getFileName().toString().endsWith(".properties")).toList()) {
+                Files.deleteIfExists(file);
+            }
+        } catch (IOException failure) {
+            this.resetFailed = true;
+            Logger.warn("Could not clear saved Chunky jobs; using native Voxy distant generation", failure);
+        }
+    }
+
+    void tick(boolean enabled, boolean playersOnline, BiConsumer<ResourceKey<Level>, Integer> report) {
+        this.finishReset();
+        if (this.completedChunks != null) {
+            int completed = this.completedChunks.count.getAndSet(0);
+            if (completed != 0) report.accept(this.target.dimension(), completed);
+        }
+
+        if (!enabled) {
+            this.discard();
+        } else if (playersOnline && this.run != null && !this.run.returned && !this.paused) {
+            this.paused = true;
+            this.run.task.stop(false);
+        }
+    }
+
+    /** True while Chunky owns generation for the requested area. False hands it to Voxy's coverage scan. */
+    boolean generate(Target next) {
+        if (this.resetting) return true;
+        if (this.resetFailed) return false;
+        if (!next.equals(this.target)) {
+            this.discard();
+            this.target = next;
+            this.completedChunks = new CompletedChunks();
+        }
+        if (this.fallback) return false;
+        if (this.run != null) {
+            if (this.run.complete()) return false;
+            if (!this.run.returned) return true;
+            if (!this.paused || this.run.failed) {
+                // The iterator can finish submitting requests before its last world futures finish.
+                if (!this.run.failed && !this.run.task.getChunkIterator().hasNext()
+                        && this.run.task.getChunkIterator().total() > 0) return true;
+                Logger.warn("Chunky stopped before completing " + next.dimension().location()
+                        + "; using native Voxy distant generation for this area");
+                this.fallback = true;
+                return false;
+            }
+        }
+        if (!this.chunky.getGenerationTasks().isEmpty()) return true;
+        var id = next.dimension().location().toString();
+        var world = this.chunky.getServer().getWorld(id).orElse(null);
+        if (world == null) return false;
+
+        double radius = next.radius() * 16.0;
+        var selection = Selection.builder(this.chunky, world)
+                .center(next.x(), next.z())
+                .shape(ShapeType.CIRCLE)
+                .radius(radius)
+                .pattern(Parameter.of(PatternType.CONCENTRIC))
+                .build();
+        var previous = this.run;
+        var task = previous == null ? new GenerationTask(this.chunky, selection)
+                : new GenerationTask(this.chunky, selection, previous.task.getCount(), previous.task.getTotalTime(), false);
+        var running = new Run(task);
+        ((ChunkyTaskHooks) task).voxy$ownTask(next::contains, this.completedChunks::add);
+        if (this.chunky.getGenerationTasks().putIfAbsent(world.getName(), task) == null) {
+            this.run = running;
+            this.paused = false;
+            this.chunky.getScheduler().runTask(running::run);
+        }
+        return true;
+    }
+
+    Long pollCompletedChunk() {
+        return this.completedChunks == null ? null : this.completedChunks.positions.poll();
+    }
+
+    ResourceKey<Level> activeDimension() {
+        return this.run != null && !this.paused && !this.run.complete() ? this.target.dimension() : null;
+    }
+
+    void discard() {
+        if (this.run != null && !this.run.complete()) this.run.task.stop(true);
+        this.run = null;
+        this.target = null;
+        this.paused = false;
+        this.fallback = false;
+        this.completedChunks = null;
+    }
+}

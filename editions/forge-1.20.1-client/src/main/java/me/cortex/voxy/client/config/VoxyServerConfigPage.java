@@ -18,6 +18,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.common.ForgeConfigSpec.ConfigValue;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.loading.FMLConfig;
 import net.minecraftforge.fml.loading.FMLPaths;
 
@@ -40,17 +41,14 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
     static OptionPage create() {
         var storage = new VoxyServerConfigPage();
         var generation = OptionGroup.createBuilder()
-                .add(OptionImpl.createBuilder(boolean.class, storage)
-                        .setName(Component.translatable(KEY + ".generation"))
-                        .setTooltip(Component.translatable(KEY + ".generation.tooltip"))
-                        .setControl(TickBoxControl::new)
-                        .setBinding((config, value) -> config.set(ServerVoxyConfig.GENERATE.getPath(), value),
-                                config -> config.get(ServerVoxyConfig.GENERATE.getPath()))
-                        .build())
+                .add(storage.checkbox("generation", ServerVoxyConfig.GENERATE))
                 .add(storage.slider("radius", ServerVoxyConfig.RADIUS, ServerVoxyConfig.MAX_RADIUS))
                 .add(storage.slider("onlineJobs", ServerVoxyConfig.ONLINE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
-                .add(storage.slider("idleJobs", ServerVoxyConfig.IDLE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
-                .build();
+                .add(storage.slider("idleJobs", ServerVoxyConfig.IDLE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS));
+        if (ModList.get().isLoaded("chunky")) {
+            generation.add(storage.checkbox("useChunky", ServerVoxyConfig.USE_CHUNKY));
+        }
+        generation.add(storage.checkbox("singleplayerIdle", ServerVoxyConfig.SINGLEPLAYER_IDLE_GENERATION));
         var spawn = OptionGroup.createBuilder()
                 .add(storage.list("dimensions", ServerVoxyConfig.SPAWN_DIMENSIONS, ServerVoxyConfig::isDimensionId))
                 .add(storage.list("anchors", ServerVoxyConfig.SPAWN_ANCHORS, ServerVoxyConfig::isSpawnAnchor))
@@ -62,7 +60,17 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
                 .add(storage.slider("serverStreamRate", ServerVoxyConfig.SERVER_STREAM_RATE,
                         ServerVoxyConfig.MAX_STREAM_KIB_PER_SECOND, bandwidth))
                 .build();
-        return new OptionPage(Component.translatable(KEY), ImmutableList.of(generation, spawn, streaming));
+        return new OptionPage(Component.translatable(KEY), ImmutableList.of(generation.build(), spawn, streaming));
+    }
+
+    private Option<Boolean> checkbox(String key, ConfigValue<Boolean> setting) {
+        return OptionImpl.createBuilder(boolean.class, this)
+                .setName(Component.translatable(KEY + "." + key))
+                .setTooltip(Component.translatable(KEY + "." + key + ".tooltip"))
+                .setControl(TickBoxControl::new)
+                .setBinding((config, value) -> config.set(setting.getPath(), value),
+                        config -> config.get(setting.getPath()))
+                .build();
     }
 
     private Option<Integer> slider(String key, ConfigValue<Integer> setting, int max) {

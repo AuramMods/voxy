@@ -6,6 +6,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ServerVoxyConfigTest {
@@ -16,6 +17,23 @@ class ServerVoxyConfigTest {
 
         assertEquals(7, config.getInt("chunkJobs"));
         assertEquals(4, config.getInt("idleChunkJobs"));
+    }
+
+    @Test
+    void addsOptionalChunkyAndOptInSingleplayerIdleSettingsToExistingConfigs() {
+        var config = TomlFormat.newConfig();
+        ServerVoxyConfig.SPEC.correct(config);
+        var server = new ServerVoxyConfig(config);
+
+        assertTrue(server.get(ServerVoxyConfig.USE_CHUNKY));
+        assertFalse(server.get(ServerVoxyConfig.SINGLEPLAYER_IDLE_GENERATION));
+
+        var snapshot = server.snapshot();
+        snapshot.set("useChunky", false);
+        snapshot.set("singleplayerIdleGeneration", true);
+        server.apply(snapshot);
+        assertFalse(server.get(ServerVoxyConfig.USE_CHUNKY));
+        assertTrue(server.get(ServerVoxyConfig.SINGLEPLAYER_IDLE_GENERATION));
     }
 
     @Test

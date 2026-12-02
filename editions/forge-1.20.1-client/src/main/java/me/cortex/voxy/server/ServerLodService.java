@@ -12,6 +12,7 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.chunk.ChunkStatus;
@@ -32,6 +33,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
@@ -238,6 +240,14 @@ public final class ServerLodService implements AutoCloseable {
     }
 
     @SubscribeEvent
+    public static void onLevelLoad(LevelEvent.Load event) {
+        if (event.getLevel() instanceof ServerLevel level) {
+            var service = forServer(level.getServer());
+            if (service != null) service.generator.resetChunky();
+        }
+    }
+
+    @SubscribeEvent
     public static void onLevelUnload(LevelEvent.Unload event) {
         if (event.getLevel() instanceof ServerLevel level) {
             var service = forServer(level.getServer());
@@ -266,10 +276,10 @@ public final class ServerLodService implements AutoCloseable {
         var service = forServer(event.getServer());
         if (service == null || event.phase != TickEvent.Phase.END) return;
         service.edits.tick(event.getServer().getTickCount());
-        boolean playersOnline = !event.getServer().getPlayerList().getPlayers().isEmpty();
-        int jobs = service.config.chunkJobs(playersOnline);
+        var players = service.generationPlayers();
+        int jobs = service.config.chunkJobs(!players.isEmpty());
         service.resizeWorkers(jobs);
-        service.generator.tick(playersOnline, jobs);
+        service.generator.tick(players, jobs);
         service.streams.tick();
         if (event.getServer().getTickCount() % 200 == 0) {
             for (var dimension : service.worlds.values()) dimension.world().trimIdleSectionCache();
@@ -315,6 +325,14 @@ public final class ServerLodService implements AutoCloseable {
             }
         }
         return counts;
+    }
+
+    private List<ServerPlayer> generationPlayers() {
+        var players = this.server.getPlayerList().getPlayers();
+        if (this.server.isDedicatedServer() || !this.config.get(ServerVoxyConfig.SINGLEPLAYER_IDLE_GENERATION)) {
+            return players;
+        }
+        return players.stream().filter(player -> !this.server.isSingleplayerOwner(player.getGameProfile())).toList();
     }
 
     boolean hasPendingPlayerChunks() {

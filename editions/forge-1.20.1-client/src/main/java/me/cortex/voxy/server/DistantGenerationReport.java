@@ -14,7 +14,7 @@ import java.util.StringJoiner;
 /** A tick-thread snapshot of generation activity, in scheduler priority order. */
 record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dimensions) {
     enum Mode {
-        PLAYER("gen:p"), IDLE("gen:d");
+        PLAYER("gen:p"), IDLE("gen:d"), CHUNKY("gen:c");
 
         private final String label;
 
