@@ -54,7 +54,7 @@ record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dime
                 rows.append(pending ? ": coverage pending" : ": coverage unavailable");
             }
 
-            var activity = new StringJoiner(", ", " (", ")");
+            var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
             for (var mode : Mode.values()) {
                 int completed = dimension.completed().getOrDefault(mode, 0);
                 generated += completed;
@@ -62,7 +62,7 @@ record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dime
                     activity.add(mode.label + " " + rate(completed, elapsed));
                 }
             }
-            if (activity.length() != 0) rows.append(activity);
+            rows.append(activity);
         }
 
         var header = new StringBuilder("Voxy Distant Gen ");
