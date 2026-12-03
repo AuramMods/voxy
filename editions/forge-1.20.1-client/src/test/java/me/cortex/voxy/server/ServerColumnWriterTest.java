@@ -1,0 +1,212 @@
+package me.cortex.voxy.server;
+
+import me.cortex.voxy.common.config.section.LodSectionStorage;
+import me.cortex.voxy.common.voxelization.VoxelizedSection;
+import me.cortex.voxy.common.world.WorldEngine;
+import net.minecraft.SharedConstants;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderOwner;
+import net.minecraft.core.IdMapper;
+import net.minecraft.server.Bootstrap;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BooleanSupplier;
+
+import static org.junit.jupiter.api.Assertions.*;
+
+class ServerColumnWriterTest {
+    @BeforeAll
+    static void bootstrap() {
+        SharedConstants.tryDetectVersion();
+        Bootstrap.bootStrap();
+    }
+
+    @Test
+    void mergesSharedSectionsAndSkipsCoveredColumns(@TempDir Path temp) throws Exception {
+        try (var fixture = new Fixture(temp.resolve("voxy.sqlite"))) {
+            var first = fixture.prepare(0, 0, 1);
+            var second = fixture.prepare(1, 0, 1);
+            long[] expected = {first.sections()[0].get(0, 3, 7, 9), second.sections()[0].get(0, 3, 7, 9)};
+            var results = queuedTogether(fixture, first, () -> true, second, () -> true);
+            long base = WorldEngine.getWorldSectionId(0, 0, 0, 0);
+            long parent = WorldEngine.getWorldSectionId(4, 0, 0, 0);
+            for (int chunkX = 0; chunkX < 2; chunkX++) {
+                assertTrue(Arrays.stream(results[chunkX]).anyMatch(key -> key == parent));
+                assertTrue(fixture.storage.hasColumn(ChunkPos.asLong(chunkX, 0)));
+            }
+            var stored = fixture.storage.read(base);
+            assertEquals(1, stored.number());
+            assertEquals(1, fixture.storage.revision(parent));
+            assertTrue(stored.section().coverage().isKnownVoxel(0));
+            assertTrue(stored.section().coverage().isKnownVoxel(16));
+            for (int chunkX = 0; chunkX < 2; chunkX++) {
+                assertEquals(expected[chunkX], stored.section().voxels()[(7 << 10) | (9 << 5) | (3 + chunkX * 16)]);
+            }
+            var duplicate = new CompletableFuture<long[]>();
+            fixture.writer.premesh(fixture.prepare(1, 0, 1), () -> true, duplicate);
+            assertNull(duplicate.join());
+            assertEquals(1, fixture.storage.revision(parent));
+            assertEquals(3, fixture.buffers.size());
+        }
+    }
+
+    @Test
+    void discardsSupersededMutationAndStillCommitsItsNeighbor(@TempDir Path temp) throws Exception {
+        try (var fixture = new Fixture(temp.resolve("voxy.sqlite"))) {
+            var checks = new AtomicInteger();
+            var results = queuedTogether(fixture, fixture.prepare(0, 0, 1), () -> checks.getAndIncrement() == 0,
+                    fixture.prepare(1, 0, 1), () -> true);
+            assertNull(results[0]);
+            assertNotNull(results[1]);
+            assertFalse(fixture.storage.hasColumn(ChunkPos.asLong(0, 0)));
+            assertTrue(fixture.storage.hasColumn(ChunkPos.asLong(1, 0)));
+            var stored = fixture.storage.read(WorldEngine.getWorldSectionId(0, 0, 0, 0));
+            assertFalse(stored.section().coverage().isKnownVoxel(0));
+            assertTrue(stored.section().coverage().isKnownVoxel(16));
+            try (var replacement = fixture.prepare(0, 0, 1)) {
+                assertNotNull(fixture.writer.commit(replacement, false, () -> true));
+            }
+            assertTrue(fixture.storage.hasColumn(ChunkPos.asLong(0, 0)));
+        }
+    }
+
+    @Test
+    @EnabledIfEnvironmentVariable(named = "VOXY_BENCH_PREMESH", matches = "1")
+    void benchmarkAdjacentColumnWrites(@TempDir Path temp) throws Exception {
+        for (int run = 0; run < 4; run++) {
+            for (boolean batch : new boolean[]{false, true}) {
+                try (var fixture = new Fixture(temp.resolve(run + "-" + batch + ".sqlite"))) {
+                    var chunks = new ArrayList<ServerChunkSnapshot.Prepared>();
+                    for (int index = 0; index < 96; index++) chunks.add(fixture.prepare(index % 12, index / 12, 24));
+                    long elapsed;
+                    if (batch) {
+                        try (var gate = new DrainGate(fixture)) {
+                            for (var chunk : chunks) gate.submit(chunk, () -> true);
+                            long start = System.nanoTime();
+                            gate.finish();
+                            elapsed = System.nanoTime() - start;
+                        }
+                    } else {
+                        long start = System.nanoTime();
+                        for (var chunk : chunks) {
+                            try (chunk) {
+                                assertNotNull(fixture.writer.commit(chunk, true, () -> true));
+                            }
+                        }
+                        elapsed = System.nanoTime() - start;
+                    }
+                    for (var chunk : chunks) assertTrue(fixture.storage.hasColumn(chunk.position().toLong()));
+                    System.out.printf("%s: %.1f columns/s%n", batch ? "batched" : "individual", 96e9 / elapsed);
+                }
+            }
+        }
+    }
+
+    private static long[][] queuedTogether(Fixture fixture, ServerChunkSnapshot.Prepared first, BooleanSupplier firstCurrent,
+            ServerChunkSnapshot.Prepared second, BooleanSupplier secondCurrent) throws Exception {
+        try (var gate = new DrainGate(fixture)) {
+            gate.submit(first, firstCurrent);
+            gate.submit(second, secondCurrent);
+            var results = gate.finish();
+            return results.toArray(long[][]::new);
+        }
+    }
+
+    private static final class DrainGate implements AutoCloseable {
+        final CountDownLatch release = new CountDownLatch(1);
+        final ArrayList<CompletableFuture<long[]>> results = new ArrayList<>();
+        final Fixture fixture;
+        final CompletableFuture<Void> worker;
+
+        DrainGate(Fixture fixture) throws Exception {
+            this.fixture = fixture;
+            var entered = new CountDownLatch(1);
+            var sentinel = new CompletableFuture<long[]>();
+            var chunk = fixture.prepare(32, 32, 1);
+            this.worker = CompletableFuture.runAsync(() -> fixture.writer.premesh(chunk, () -> {
+                entered.countDown();
+                try {
+                    if (!this.release.await(30, TimeUnit.SECONDS)) throw new IllegalStateException("Test drain not released");
+                } catch (InterruptedException ex) {
+                    Thread.currentThread().interrupt();
+                    throw new IllegalStateException(ex);
+                }
+                return false;
+            }, sentinel));
+            assertTrue(entered.await(10, TimeUnit.SECONDS));
+        }
+
+        void submit(ServerChunkSnapshot.Prepared chunk, BooleanSupplier current) {
+            var future = new CompletableFuture<long[]>();
+            this.results.add(future);
+            this.fixture.writer.premesh(chunk, current, future);
+            assertFalse(future.isDone());
+        }
+
+        ArrayList<long[]> finish() throws Exception {
+            this.release.countDown();
+            this.worker.get(30, TimeUnit.SECONDS);
+            var changes = new ArrayList<long[]>();
+            for (var result : this.results) changes.add(result.get(1, TimeUnit.SECONDS));
+            return changes;
+        }
+
+        @Override
+        public void close() throws Exception {
+            this.release.countDown();
+            this.worker.get(30, TimeUnit.SECONDS);
+        }
+    }
+
+    private static final class Fixture implements AutoCloseable {
+        final LodSectionStorage storage;
+        final WorldEngine world;
+        final ServerColumnWriter writer;
+        final ArrayBlockingQueue<VoxelizedSection> buffers = new ArrayBlockingQueue<>(32);
+        final ServerChunkSnapshot.Section template;
+
+        Fixture(Path path) throws Exception {
+            this.storage = new LodSectionStorage(path);
+            this.world = new WorldEngine(this.storage);
+            this.writer = new ServerColumnWriter(this.world, this.storage);
+            Holder<Biome> plains = Holder.Reference.createStandAlone(new HolderOwner<>() {}, Biomes.PLAINS);
+            var biomeIds = new IdMapper<Holder<Biome>>();
+            biomeIds.add(plains);
+            var biomes = new PalettedContainer<>(biomeIds, plains, PalettedContainer.Strategy.SECTION_BIOMES);
+            var blocks = new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, Blocks.AIR.defaultBlockState(),
+                    PalettedContainer.Strategy.SECTION_STATES);
+            blocks.set(3, 7, 9, Blocks.STONE.defaultBlockState());
+            this.template = new ServerChunkSnapshot.Section(blocks, biomes,
+                    (blockX, blockY, blockZ) -> (byte) (blockX ^ (blockY << 4)));
+        }
+
+        ServerChunkSnapshot.Prepared prepare(int chunkX, int chunkZ, int height) {
+            var sections = new ServerChunkSnapshot.Section[height];
+            Arrays.fill(sections, this.template);
+            return new ServerChunkSnapshot(new ChunkPos(chunkX, chunkZ), 0, sections)
+                    .voxelize(this.world.getMapper(), this.buffers);
+        }
+
+        @Override
+        public void close() {
+            this.world.free();
+        }
+    }
+}

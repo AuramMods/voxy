@@ -29,6 +29,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 
 /** Owns job and ticket lifetimes on the server tick thread. */
@@ -582,16 +583,28 @@ final class ServerLodGenerator {
     private void write(Job job, Supplier<ServerChunkSnapshot> prepare) {
         var level = job.target.anchor().level();
         long key = job.target.position().toLong();
-        job.write = CompletableFuture.supplyAsync(() -> {
-            if (this.service.pendingEdit(level, key)) return null;
-            try (var column = this.service.voxelize(prepare.get(), job.dimension)) {
-                synchronized (job.dimension) {
-                    if (job.dimension.storage().hasColumn(key) || this.service.pendingEdit(level, key)) return null;
-                    return ServerColumnWriter.commit(job.dimension.world(), job.dimension.storage(), column,
-                            () -> !this.service.pendingEdit(level, key));
+        var dimension = job.dimension;
+        BooleanSupplier current = () -> !this.service.pendingEdit(level, key);
+        if (job.backfill) {
+            var completion = new CompletableFuture<long[]>();
+            job.write = completion;
+            CompletableFuture.runAsync(() -> {
+                if (current.getAsBoolean()) {
+                    dimension.writer().premesh(this.service.voxelize(prepare.get(), dimension), current, completion);
+                } else {
+                    completion.complete(null);
                 }
-            }
-        }, job.backfill ? this.premeshWorker : this.worker);
+            }, this.premeshWorker).whenComplete((ignored, failure) -> {
+                if (failure != null) completion.completeExceptionally(failure);
+            });
+        } else {
+            job.write = CompletableFuture.supplyAsync(() -> {
+                if (!current.getAsBoolean()) return null;
+                try (var column = this.service.voxelize(prepare.get(), dimension)) {
+                    return dimension.writer().commit(column, true, current);
+                }
+            }, this.worker);
+        }
     }
 
     private void collectAnchors(List<ServerPlayer> players, Set<Anchor> foreground, Set<Anchor> background) {
@@ -772,7 +785,7 @@ final class ServerLodGenerator {
             dimensions.add(new DistantGenerationReport.Dimension(key, targets.get(key),
                     Map.copyOf(this.completed.getOrDefault(key, Map.of())), Set.copyOf(modes.getOrDefault(key, Set.of()))));
         }
-        var result = new DistantGenerationReport(this.generationOn, List.copyOf(dimensions));
+        var result = new DistantGenerationReport(this.generationOn, dimensions);
         this.completed.clear();
         return result;
     }

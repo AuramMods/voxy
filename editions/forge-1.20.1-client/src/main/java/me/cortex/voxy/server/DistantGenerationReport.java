@@ -4,6 +4,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 
 import java.text.NumberFormat;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -11,7 +12,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.StringJoiner;
 
-/** A tick-thread snapshot of generation activity, in scheduler priority order. */
+/** A tick-thread snapshot grouped by activity, with scheduler priority preserved within each group. */
 record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
     enum Mode {
         PLAYER("gen:p"), IDLE("gen:d"), CHUNKY("gen:c"), PREMESH("premesh");
@@ -24,7 +25,20 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
     }
 
     record Dimension(ResourceKey<Level> key, GenerationCoverage.Target target,
-                     Map<Mode, Integer> completed, Set<Mode> active) {}
+                     Map<Mode, Integer> completed, Set<Mode> active) {
+        boolean shows(Mode mode) {
+            return this.completed.getOrDefault(mode, 0) > 0 || this.active.contains(mode);
+        }
+
+        int activityOrder() {
+            if (this.shows(Mode.PLAYER) || this.shows(Mode.IDLE) || this.shows(Mode.CHUNKY)) return 0;
+            return this.shows(Mode.PREMESH) ? 1 : 2;
+        }
+    }
+
+    DistantGenerationReport {
+        dimensions = dimensions.stream().sorted(Comparator.comparingInt(Dimension::activityOrder)).toList();
+    }
 
     String format(long elapsed, Map<ResourceKey<Level>, GenerationCoverage.Count> coverage, boolean pending) {
         var compact = NumberFormat.getCompactNumberInstance(Locale.US, NumberFormat.Style.SHORT);
@@ -60,7 +74,7 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
                 int completed = dimension.completed().getOrDefault(mode, 0);
                 if (mode == Mode.PREMESH) reused += completed;
                 else generated += completed;
-                if (completed != 0 || dimension.active().contains(mode)) {
+                if (dimension.shows(mode)) {
                     activity.add(mode.label + " " + rate(completed, elapsed));
                 }
             }

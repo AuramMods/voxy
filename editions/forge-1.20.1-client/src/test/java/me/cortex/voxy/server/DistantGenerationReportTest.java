@@ -55,15 +55,18 @@ class DistantGenerationReportTest {
     @Test
     void reportsPremeshInOneDimensionAndChunkyInAnotherWithoutInflatingGenerationRate() {
         var report = new DistantGenerationReport(true, List.of(
-                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PREMESH, 1320), Set.of(PREMESH)),
-                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(CHUNKY, 7380), Set.of(CHUNKY))));
+                new DistantGenerationReport.Dimension(Level.NETHER, TARGET, Map.of(), Set.of()),
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PREMESH, 1320), Set.of()),
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(CHUNKY, 7380), Set.of(PREMESH))));
         var coverage = Map.of(aether, new GenerationCoverage.Count(720, 1_000, false),
-                Level.OVERWORLD, new GenerationCoverage.Count(230, 1_000, false));
+                Level.OVERWORLD, new GenerationCoverage.Count(230, 1_000, false),
+                Level.NETHER, new GenerationCoverage.Count(1_000, 1_000, false));
 
         assertEquals("""
-                Voxy Distant Gen 48%, 123 chunks/s (1.1k chunks left), 1.3k reused
+                Voxy Distant Gen 65%, 123 chunks/s (1.1k chunks left), 1.3k reused
+                - 23% overworld: 770 chunks left (gen:c 123 chunks/s, premesh 0 chunks/s)
                 - 72% aether: 280 chunks left (premesh 22 chunks/s)
-                - 23% overworld: 770 chunks left (gen:c 123 chunks/s)""", report.format(MINUTE, coverage, false));
+                - 100% nether: 0 chunks left""", report.format(MINUTE, coverage, false));
     }
 
     @Test

@@ -309,12 +309,8 @@ final class ServerLodEdits {
             if (edit.stamp != stamp || edit.relit.get()) return WriteResult.SUPERSEDED;
             if (data.isEmpty()) return WriteResult.UNAVAILABLE;
             try (var prepared = this.service.voxelize(data.orElseThrow(), dimension)) {
-                synchronized (dimension) {
-                    if (edit.stamp != stamp || edit.relit.get()) return WriteResult.SUPERSEDED;
-                    var changed = ServerColumnWriter.commit(dimension.world(), dimension.storage(), prepared,
-                            () -> edit.stamp == stamp && !edit.relit.get());
-                    return changed == null ? WriteResult.SUPERSEDED : new WriteResult(changed, false);
-                }
+                var changed = dimension.writer().commit(prepared, false, () -> edit.stamp == stamp && !edit.relit.get());
+                return changed == null ? WriteResult.SUPERSEDED : new WriteResult(changed, false);
             }
         }, this.worker);
         this.inFlight++;

@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import java.util.zip.Deflater;
 import java.util.zip.DeflaterOutputStream;
@@ -316,14 +317,19 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     @Override
     public void saveSection(WorldSection section) {
-        this.write(null, java.util.List.of(LodSectionSnapshot.capture(section)));
+        this.write(null, java.util.List.of(LodSectionSnapshot.capture(section)), () -> true);
     }
 
     public void commitColumn(long column, Collection<LodSectionSnapshot> sections) {
-        this.write(column, sections);
+        this.commitColumns(new long[]{column}, sections, () -> true);
     }
 
-    private void write(Long column, Collection<LodSectionSnapshot> sections) {
+    /** Makes column coverage visible only with its LOD sections, after rechecking edits under the write lock. */
+    public boolean commitColumns(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent) {
+        return this.write(columns, sections, stillCurrent);
+    }
+
+    private boolean write(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent) {
         byte[][] data = new byte[sections.size()][];
         int index = 0;
         try {
@@ -332,13 +338,17 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
                     for (var section : sections) data[index++] = encoder.encode(section);
                 }
             }
-            this.writeTransaction(column, sections, data, null);
+            synchronized (this) {
+                if (!stillCurrent.getAsBoolean()) return false;
+                this.writeTransaction(columns, sections, data, null);
+                return true;
+            }
         } catch (SQLException | IOException ex) {
             throw storageFailure(ex);
         }
     }
 
-    private synchronized void writeTransaction(Long column, Collection<LodSectionSnapshot> sections, byte[][] data,
+    private synchronized void writeTransaction(long[] columns, Collection<LodSectionSnapshot> sections, byte[][] data,
             RemoteTile remote) throws SQLException {
         this.db.setAutoCommit(false);
         try {
@@ -360,10 +370,13 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
                 }
                 update.executeBatch();
             }
-            if (column != null) {
+            if (columns != null) {
                 try (var done = this.db.prepareStatement("INSERT OR IGNORE INTO completed_columns(id) VALUES(?)")) {
-                    done.setLong(1, column);
-                    done.executeUpdate();
+                    for (long column : columns) {
+                        done.setLong(1, column);
+                        done.addBatch();
+                    }
+                    done.executeBatch();
                 }
             }
             if (remote != null) {

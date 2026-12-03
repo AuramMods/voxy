@@ -50,7 +50,11 @@ import java.util.concurrent.atomic.AtomicReference;
 @Mod.EventBusSubscriber(modid = "voxy", bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ServerLodService implements AutoCloseable {
     private static final boolean REPORT_SECTION_CACHE = Boolean.getBoolean("voxy.reportSectionCache");
-    record Dimension(WorldEngine world, LodSectionStorage storage) {}
+    record Dimension(WorldEngine world, LodSectionStorage storage, ServerColumnWriter writer) {
+        Dimension(WorldEngine world, LodSectionStorage storage) {
+            this(world, storage, new ServerColumnWriter(world, storage));
+        }
+    }
 
     private static volatile ServerLodService current;
 

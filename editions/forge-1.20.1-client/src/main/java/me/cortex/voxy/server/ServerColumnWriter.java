@@ -1,37 +1,129 @@
 package me.cortex.voxy.server;
 
-import me.cortex.voxy.common.config.section.LodSectionStorage;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.world.LodSectionSnapshot;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 import me.cortex.voxy.common.world.WorldUpdater;
 
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.BooleanSupplier;
 
-/** Called by the dimension's storage worker with exclusive ownership of its WorldEngine. */
+/** Serializes dimension writes and coalesces section snapshots shared by ready premesh columns. */
 final class ServerColumnWriter {
-    private ServerColumnWriter() {}
+    private static final int MAX_BATCH_COLUMNS = 8;
 
-    static long[] commit(WorldEngine world, LodSectionStorage storage, ServerChunkSnapshot.Prepared chunk,
-            BooleanSupplier stillCurrent) {
+    private record Write(ServerChunkSnapshot.Prepared chunk, boolean missingOnly, BooleanSupplier stillCurrent) {}
+    private record Queued(Write write, CompletableFuture<long[]> completion) {}
+
+    private final WorldEngine world;
+    private final LodSectionStorage storage;
+    private final ArrayDeque<Queued> pending = new ArrayDeque<>();
+    private boolean draining;
+
+    ServerColumnWriter(WorldEngine world, LodSectionStorage storage) {
+        this.world = world;
+        this.storage = storage;
+    }
+
+    long[] commit(ServerChunkSnapshot.Prepared chunk, boolean missingOnly, BooleanSupplier stillCurrent) {
+        var changed = this.commitBatch(List.of(new Write(chunk, missingOnly, stillCurrent)));
+        return changed == null ? null : changed[0];
+    }
+
+    /** Takes ownership of the prepared buffers; the first ready producer drains without waiting for a full batch. */
+    void premesh(ServerChunkSnapshot.Prepared chunk, BooleanSupplier stillCurrent, CompletableFuture<long[]> completion) {
+        synchronized (this.pending) {
+            this.pending.addLast(new Queued(new Write(chunk, true, stillCurrent), completion));
+            if (this.draining) return;
+            this.draining = true;
+        }
+        this.drain();
+    }
+
+    private void drain() {
+        while (true) {
+            var batch = new ArrayList<Queued>(MAX_BATCH_COLUMNS);
+            synchronized (this.pending) {
+                if (this.pending.isEmpty()) {
+                    this.draining = false;
+                    return;
+                }
+                while (batch.size() < MAX_BATCH_COLUMNS && !this.pending.isEmpty()) {
+                    batch.add(this.pending.removeFirst());
+                }
+            }
+
+            try {
+                var changed = this.commitBatch(batch.stream().map(Queued::write).toList());
+                for (int index = 0; index < batch.size(); index++) {
+                    var queued = batch.get(index);
+                    if (changed != null) finish(queued, changed[index]);
+                    else retryIndividually(queued);
+                }
+            } catch (RuntimeException | Error failure) {
+                for (var queued : batch) {
+                    queued.write().chunk().close();
+                    queued.completion().completeExceptionally(failure);
+                }
+            }
+        }
+    }
+
+    private void retryIndividually(Queued queued) {
+        var write = queued.write();
+        try {
+            finish(queued, this.commit(write.chunk(), write.missingOnly(), write.stillCurrent()));
+        } catch (RuntimeException | Error failure) {
+            write.chunk().close();
+            queued.completion().completeExceptionally(failure);
+        }
+    }
+
+    private static void finish(Queued queued, long[] changed) {
+        queued.write().chunk().close();
+        queued.completion().complete(changed);
+    }
+
+    /** Returns null for an invalidated batch, or null entries for columns skipped before mutation. */
+    private synchronized long[][] commitBatch(List<Write> writes) {
         var changed = new Long2ObjectOpenHashMap<WorldSection>();
-        world.setDirtyCallback((section, flags, neighbors) -> {
-            if (changed.putIfAbsent(section.key, section) == null) section.acquire();
-        });
+        var changedForColumn = new long[writes.size()][];
+        var columns = new LongArrayList(writes.size());
         boolean committed = false;
         try {
-            for (var section : chunk.sections()) WorldUpdater.insertUpdate(world, section);
+            for (int index = 0; index < writes.size(); index++) {
+                var write = writes.get(index);
+                long column = write.chunk().position().toLong();
+                if (!write.stillCurrent().getAsBoolean() || (write.missingOnly() && this.storage.hasColumn(column))) continue;
+                var keys = new LongOpenHashSet();
+                this.world.setDirtyCallback((section, flags, neighbors) -> {
+                    keys.add(section.key);
+                    if (changed.putIfAbsent(section.key, section) == null) section.acquire();
+                });
+                for (var section : write.chunk().sections()) WorldUpdater.insertUpdate(this.world, section);
+                changedForColumn[index] = keys.toLongArray();
+                columns.add(column);
+            }
+            if (columns.isEmpty()) return changedForColumn;
             var snapshots = changed.values().stream().map(LodSectionSnapshot::capture).toList();
-            if (!stillCurrent.getAsBoolean()) return null;
-            storage.commitColumn(chunk.position().toLong(), snapshots);
-            committed = true;
-            return changed.keySet().toLongArray();
+            committed = this.storage.commitColumns(columns.toLongArray(), snapshots, () -> {
+                for (int index = 0; index < writes.size(); index++) {
+                    if (changedForColumn[index] != null && !writes.get(index).stillCurrent().getAsBoolean()) return false;
+                }
+                return true;
+            });
+            return committed ? changedForColumn : null;
         } finally {
-            world.setDirtyCallback(null);
+            this.world.setDirtyCallback(null);
             for (var section : changed.values()) {
                 section.setNotDirty();
-                // A failed transaction must reload the last persisted value on retry.
                 section.release(committed ? 0 : WorldSection.RELEASE_HINT_DONT_CACHE);
             }
         }
