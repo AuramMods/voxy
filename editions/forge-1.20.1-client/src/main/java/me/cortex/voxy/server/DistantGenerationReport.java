@@ -12,9 +12,9 @@ import java.util.Set;
 import java.util.StringJoiner;
 
 /** A tick-thread snapshot of generation activity, in scheduler priority order. */
-record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dimensions) {
+record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
     enum Mode {
-        PLAYER("gen:p"), IDLE("gen:d"), CHUNKY("gen:c");
+        PLAYER("gen:p"), IDLE("gen:d"), CHUNKY("gen:c"), PREMESH("premesh");
 
         private final String label;
 
@@ -36,6 +36,7 @@ record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dime
         boolean hasTargets = false;
         boolean allAvailable = true;
         long generated = 0;
+        long reused = 0;
         var rows = new StringBuilder();
         for (var dimension : this.dimensions) {
             var count = coverage.get(dimension.key());
@@ -57,7 +58,8 @@ record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dime
             var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
             for (var mode : Mode.values()) {
                 int completed = dimension.completed().getOrDefault(mode, 0);
-                generated += completed;
+                if (mode == Mode.PREMESH) reused += completed;
+                else generated += completed;
                 if (completed != 0 || dimension.active().contains(mode)) {
                     activity.add(mode.label + " " + rate(completed, elapsed));
                 }
@@ -77,7 +79,7 @@ record DistantGenerationReport(boolean enabled, int reused, List<Dimension> dime
         }
         header.append(", ").append(rate(generated, elapsed));
         if (hasTargets && allAvailable) header.append(" (").append(remaining(total, compact)).append(')');
-        if (this.reused != 0) header.append(", ").append(compactNumber(this.reused, compact)).append(" reused");
+        if (reused != 0) header.append(", ").append(compactNumber(reused, compact)).append(" reused");
         return header.append(rows).toString();
     }
 

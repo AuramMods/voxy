@@ -17,6 +17,7 @@ class ServerVoxyConfigTest {
 
         assertEquals(7, config.getInt("chunkJobs"));
         assertEquals(4, config.getInt("idleChunkJobs"));
+        assertEquals(8, config.getInt("premeshJobs"));
     }
 
     @Test
@@ -62,9 +63,12 @@ class ServerVoxyConfigTest {
             assertEquals(List.of("future:world", "minecraft:overworld"), snapshot.get("spawnDimensions"));
             assertEquals(List.of("future:world=-64,32"), snapshot.get("spawnAnchors"));
             snapshot.set("chunkJobs", 12);
+            snapshot.set("premeshJobs", 16);
             server.apply(snapshot);
             assertEquals(12, worldConfig.getInt("chunkJobs"));
+            assertEquals(16, server.get(ServerVoxyConfig.PREMESH_JOBS));
             assertEquals(4, clientDefaults.getInt("chunkJobs"));
+            assertEquals(8, clientDefaults.getInt("premeshJobs"));
         } finally {
             ServerVoxyConfig.SPEC.setConfig(null);
         }

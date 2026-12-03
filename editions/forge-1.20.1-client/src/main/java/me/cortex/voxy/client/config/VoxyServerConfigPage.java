@@ -44,7 +44,8 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
                 .add(storage.checkbox("generation", ServerVoxyConfig.GENERATE))
                 .add(storage.slider("radius", ServerVoxyConfig.RADIUS, ServerVoxyConfig.MAX_RADIUS))
                 .add(storage.slider("onlineJobs", ServerVoxyConfig.ONLINE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
-                .add(storage.slider("idleJobs", ServerVoxyConfig.IDLE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS));
+                .add(storage.slider("idleJobs", ServerVoxyConfig.IDLE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
+                .add(storage.slider("premeshJobs", ServerVoxyConfig.PREMESH_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS));
         if (ModList.get().isLoaded("chunky")) {
             generation.add(storage.checkbox("useChunky", ServerVoxyConfig.USE_CHUNKY));
         }

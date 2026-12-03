@@ -81,10 +81,9 @@ final class ServerLodGenerator {
         }
     }
     private record Lookup(boolean covered, CompoundTag saved) {}
-    private record Retry(long readyAt, int attempts) {}
+    private record Retry(long readyAt, int attempts, boolean backfill) {}
 
     private static final boolean TRACE = Boolean.getBoolean("voxy.traceServerLodJobs");
-    private static final int MAX_BACKFILL_JOBS = 2;
     private static final int MAX_DEFERRED_BACKFILLS = 4096;
     private static final int MAX_RETRIES_PER_SCAN = 2048;
 
@@ -128,7 +127,11 @@ final class ServerLodGenerator {
     private final ServerLodService service;
     private final ChunkyIdleGeneration chunky;
     private final Executor worker;
+    private final Executor premeshWorker;
     private final Map<Area, GenerationChunkCursor> cursors = new LinkedHashMap<>();
+    private final Map<Area, GenerationChunkCursor> premeshCursors = new LinkedHashMap<>();
+    private final Set<Area> chunkyCompleted = new HashSet<>();
+    private final Set<Area> overflowScans = new HashSet<>();
     private final Map<Column, Job> active = new LinkedHashMap<>();
     private final Map<Column, Integer> deferredBackfills = new LinkedHashMap<>();
     private final Map<Column, Retry> retries = new HashMap<>();
@@ -145,17 +148,17 @@ final class ServerLodGenerator {
             return this.size() > 65_536;
         }
     });
-    private final Map<ResourceKey<Level>, Map<DistantGenerationReport.Mode, Integer>> generated = new LinkedHashMap<>();
+    private final Map<ResourceKey<Level>, Map<DistantGenerationReport.Mode, Integer>> completed = new LinkedHashMap<>();
     private boolean generationOn;
     private boolean foregroundBusy;
     private int ticketStartsPerTick = Integer.MAX_VALUE;
-    private int imported;
     private int ticketTimeouts;
     private String lastTicketTimeout;
 
-    ServerLodGenerator(ServerLodService service, Executor worker) {
+    ServerLodGenerator(ServerLodService service, Executor worker, Executor premeshWorker) {
         this.service = service;
         this.worker = worker;
+        this.premeshWorker = premeshWorker;
         this.chunky = ModList.get().isLoaded("chunky") ? new ChunkyIdleGeneration() : null;
         this.generationOn = service.config().get(ServerVoxyConfig.GENERATE);
     }
@@ -168,6 +171,9 @@ final class ServerLodGenerator {
             this.generationOn = enabled;
             this.finishedBackgroundScans.clear();
             this.cursors.clear();
+            this.premeshCursors.clear();
+            this.chunkyCompleted.clear();
+            this.overflowScans.clear();
             this.examined.clear();
         }
 
@@ -181,6 +187,9 @@ final class ServerLodGenerator {
             var retained = new HashSet<Area>();
             for (var anchor : eligible) retained.add(anchor.scanKey());
             this.cursors.keySet().retainAll(retained);
+            this.premeshCursors.keySet().retainAll(retained);
+            this.chunkyCompleted.retainAll(retained);
+            this.overflowScans.retainAll(retained);
             this.finishedBackgroundScans.retainAll(retained);
             this.deferredBackfills.keySet().removeIf(key -> !inScope(eligible, key));
             this.examined.clear();
@@ -188,7 +197,7 @@ final class ServerLodGenerator {
         }
         for (var anchor : foreground) this.cursor(anchor);
 
-        int backfillLimit = this.generationOn ? Math.min(limit, MAX_BACKFILL_JOBS) : limit;
+        int backfillLimit = limit == 0 ? 0 : this.service.config().get(ServerVoxyConfig.PREMESH_JOBS);
         int[] backfillSlots = {backfillLimit - this.activeBackfills()};
         this.active.entrySet().removeIf(entry -> {
             var job = entry.getValue();
@@ -202,32 +211,41 @@ final class ServerLodGenerator {
 
         boolean useChunky = this.chunky != null && this.generationOn && this.service.config().get(ServerVoxyConfig.USE_CHUNKY);
         if (this.chunky != null) {
-            this.chunky.tick(useChunky, playersOnline || limit == 0, (key, count) -> this.generated
-                    .computeIfAbsent(key, ignored -> new EnumMap<>(DistantGenerationReport.Mode.class))
-                    .merge(DistantGenerationReport.Mode.CHUNKY, count, Integer::sum));
+            this.chunky.tick(useChunky, playersOnline || limit == 0,
+                    (key, count) -> this.countCompleted(key, DistantGenerationReport.Mode.CHUNKY, count));
         }
-        Anchor idle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground))
-                ? this.nextIdleAnchor(background) : null;
+        boolean allowIdle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground));
+        Anchor idle = null;
+        Anchor chunkyAnchor = null;
         if (!playersOnline && useChunky && limit > 0) {
-            if (idle == null) {
+            var next = IdleTerrainScheduler.select(background, this::needsChunkyTerrain,
+                    anchor -> this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING
+                            : this.chunky.generate(anchor.chunkyTarget()),
+                    anchor -> this.chunkyCompleted.add(anchor.scanKey()));
+            if (next == null) {
                 this.chunky.pause();
+                idle = this.nextNativeIdleAnchor(background);
+            } else if (next.status() == ChunkyIdleGeneration.Status.NATIVE) {
+                idle = next.anchor();
             } else {
-                var target = idle.chunkyTarget();
-                if (this.chunky.generate(target)) {
-                    this.importChunkyColumns(idle, target, backfillLimit - this.activeBackfills());
-                    idle = null;
-                }
+                if (next.status() == ChunkyIdleGeneration.Status.OWNED) chunkyAnchor = next.anchor();
             }
+        } else if (allowIdle) {
+            idle = this.nextNativeIdleAnchor(background);
         }
 
         Set<Anchor> ticketAnchors = idle == null ? foreground : Set.of(idle);
         this.ticketAnchors = ticketAnchors;
         this.parkUnissuedTickets(ticketAnchors);
         this.scheduleBackfills(foreground, backfillLimit - this.activeBackfills());
-        if (idle != null) this.scheduleBackfills(ticketAnchors, backfillLimit - this.activeBackfills());
+        this.scheduleBackfills(eligible, backfillLimit - this.activeBackfills());
+        this.scheduleSavedScans(eligible, backfillLimit - this.activeBackfills());
+        if (chunkyAnchor != null) {
+            this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(), backfillLimit - this.activeBackfills());
+        }
 
         int[] visits = {128};
-        int available = limit - this.active.size() + (this.generationOn ? this.activeBackfills() : 0);
+        int available = limit - this.active.size() + this.activeBackfills();
         for (int count = 0; count < available; count++) {
             var next = this.nextCandidate(ticketAnchors, visits);
             if (next == null) break;
@@ -269,16 +287,20 @@ final class ServerLodGenerator {
         return this.cursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius()));
     }
 
+    private GenerationChunkCursor premeshCursor(Anchor anchor) {
+        return this.premeshCursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius()));
+    }
+
     private boolean hasFullForegroundCoverage(Set<Anchor> anchors) {
         for (var anchor : anchors) {
-            if (!this.cursor(anchor).isExhausted()) return false;
+            if (!this.chunkyCompleted.contains(anchor.scanKey()) && !this.cursor(anchor).isExhausted()) return false;
         }
         for (var entry : this.active.entrySet()) {
             var job = entry.getValue();
             // Only unresolved lookups and Minecraft generation block background tickets. Writes already have full terrain.
             if (!job.backfill && job.write == null && inScope(anchors, entry.getKey())) return false;
         }
-        return this.retries.keySet().stream().noneMatch(key -> inScope(anchors, key));
+        return this.retries.entrySet().stream().noneMatch(entry -> !entry.getValue().backfill() && inScope(anchors, entry.getKey()));
     }
 
     private void parkUnissuedTickets(Set<Anchor> anchors) {
@@ -288,7 +310,7 @@ final class ServerLodGenerator {
             var job = entry.getValue();
             if (!job.needsTicket || job.ticket != null || job.write != null || inScope(anchors, entry.getKey())) continue;
             // The cursor has passed this column. Keep it retryable while unissued background work yields its slot.
-            this.retries.put(entry.getKey(), new Retry(0, job.attempts));
+            this.retries.put(entry.getKey(), new Retry(0, job.attempts, false));
             jobs.remove();
         }
     }
@@ -312,12 +334,34 @@ final class ServerLodGenerator {
         }
     }
 
+    private void scheduleSavedScans(Set<Anchor> anchors, int available) {
+        if (available <= 0) return;
+        var scanAnchors = new LinkedHashSet<Anchor>();
+        for (var anchor : anchors) {
+            var area = anchor.scanKey();
+            if (this.chunkyCompleted.contains(area) || (this.overflowScans.contains(area)
+                    && this.cursor(anchor).isExhausted() && !this.hasUnresolvedTerrain(anchor))) scanAnchors.add(anchor);
+        }
+        int[] visits = {128};
+        while (available-- > 0) {
+            var retry = this.nextRetry(anchors, System.nanoTime(), true);
+            var next = this.nextFresh(scanAnchors, visits, true);
+            if (retry != null && (next == null || PRIORITY.compare(retry, next) < 0)) {
+                int attempts = this.retries.remove(retry.column()).attempts();
+                this.schedule(retry, attempts, true);
+            } else if (next != null) {
+                this.premeshCursor(next.anchor()).advance(next.position());
+                this.schedule(next, 0, true);
+            } else break;
+        }
+    }
+
     private Candidate nextCandidate(Set<Anchor> anchors, int[] visits) {
         boolean canScan = this.retries.size() < MAX_RETRIES_PER_SCAN
-                || this.retries.keySet().stream().filter(key -> inScope(anchors, key))
+                || this.retries.entrySet().stream().filter(entry -> !entry.getValue().backfill() && inScope(anchors, entry.getKey()))
                 .limit(MAX_RETRIES_PER_SCAN).count() < MAX_RETRIES_PER_SCAN;
-        var next = canScan ? this.nextFresh(anchors, visits) : null;
-        var retry = this.nextRetry(anchors, System.nanoTime());
+        var next = canScan ? this.nextFresh(anchors, visits, false) : null;
+        var retry = this.nextRetry(anchors, System.nanoTime(), false);
         return retry != null && (next == null || PRIORITY.compare(retry, next) < 0) ? retry : next;
     }
 
@@ -350,7 +394,7 @@ final class ServerLodGenerator {
                 // A new anchor can expose closer work while all slots are occupied by saved-chunk lookups.
                 if (job.needsTicket) {
                     this.active.remove(candidate.column());
-                    this.retries.put(candidate.column(), new Retry(0, job.attempts));
+                    this.retries.put(candidate.column(), new Retry(0, job.attempts, false));
                     this.scheduleNext(frontier);
                 }
                 break;
@@ -358,6 +402,7 @@ final class ServerLodGenerator {
             // Resolve nearer candidates before issuing a ticket for a farther one.
             if (!job.needsTicket) break;
             var level = candidate.anchor().level();
+            if (this.chunky != null && this.chunky.hasOutstandingTask(level)) continue;
             try {
                 job.ticket = new ServerChunkTicket(level.getChunkSource(), candidate.position(),
                         level.getServer().getTickCount());
@@ -378,7 +423,7 @@ final class ServerLodGenerator {
         int attempts = job.attempts + 1;
         boolean timedOut = failure instanceof ServerChunkTicket.TimedOut;
         long delay = timedOut ? Math.min(60, 10L << Math.min(attempts - 1, 3)) : Math.min(60, 1L << Math.min(attempts, 6));
-        this.retries.put(column, new Retry(System.nanoTime() + TimeUnit.SECONDS.toNanos(delay), attempts));
+        this.retries.put(column, new Retry(System.nanoTime() + TimeUnit.SECONDS.toNanos(delay), attempts, job.backfill));
         if (timedOut) {
             this.ticketTimeouts++;
             this.lastTicketTimeout = column.dimension().location() + " " + failure.getMessage();
@@ -398,36 +443,37 @@ final class ServerLodGenerator {
         return best;
     }
 
-    private Candidate nextFresh(Set<Anchor> anchors, int[] visits) {
+    private Candidate nextFresh(Set<Anchor> anchors, int[] visits, boolean backfill) {
         while (visits[0]-- > 0) {
             Candidate nearest = null;
             for (var anchor : anchors) {
-                var current = this.peek(anchor);
+                if (!backfill && this.chunkyCompleted.contains(anchor.scanKey())) continue;
+                var current = this.peek(anchor, backfill);
                 if (current == null) continue;
                 if (nearest == null || PRIORITY.compare(current, nearest) < 0) nearest = current;
             }
             if (nearest == null) return null;
             var key = nearest.column();
-            if (!this.examined.contains(key) && !this.retries.containsKey(key) && !this.active.containsKey(key)
+            if ((backfill || !this.examined.contains(key)) && !this.retries.containsKey(key) && !this.active.containsKey(key)
                     && !this.deferredBackfills.containsKey(key)
                     && nearest.anchor.level().getWorldBorder().isWithinBounds(nearest.position())) {
                 return nearest;
             }
-            this.cursor(nearest.anchor()).advance(nearest.position());
+            (backfill ? this.premeshCursor(nearest.anchor()) : this.cursor(nearest.anchor())).advance(nearest.position());
         }
         return null;
     }
 
-    private Candidate peek(Anchor anchor) {
+    private Candidate peek(Anchor anchor, boolean backfill) {
         var view = anchor.view();
-        var candidate = this.cursor(anchor).peek(view);
+        var candidate = (backfill ? this.premeshCursor(anchor) : this.cursor(anchor)).peek(view);
         return candidate == null ? null : new Candidate(anchor, candidate.position(), candidate.distanceSquared(), view);
     }
 
-    private Candidate nextRetry(Set<Anchor> anchors, long now) {
+    private Candidate nextRetry(Set<Anchor> anchors, long now, boolean backfill) {
         Candidate nearest = null;
         for (var entry : this.retries.entrySet()) {
-            if (now < entry.getValue().readyAt()) continue;
+            if (backfill != entry.getValue().backfill() || now < entry.getValue().readyAt()) continue;
             var pos = new ChunkPos(entry.getKey().position());
             for (var anchor : anchors) {
                 if (!anchor.level().dimension().equals(entry.getKey().dimension())) continue;
@@ -445,7 +491,8 @@ final class ServerLodGenerator {
         var dimension = this.service.dimension(level);
         var map = (AccessorChunkMap) level.getChunkSource().chunkMap;
         var position = target.position();
-        var future = CompletableFuture.supplyAsync(() -> dimension.storage().hasColumn(position.toLong()), this.worker)
+        var future = CompletableFuture.supplyAsync(() -> dimension.storage().hasColumn(position.toLong()),
+                        backfill ? this.premeshWorker : this.worker)
                 .thenCompose(covered -> covered ? CompletableFuture.completedFuture(new Lookup(true, null))
                         : map.voxy$readSavedChunk(position).thenApply(saved -> new Lookup(false,
                         saved.filter(ServerChunkSnapshot::isFull).orElse(null))));
@@ -460,13 +507,9 @@ final class ServerLodGenerator {
             var changed = job.write.join();
             if (changed != null) {
                 this.service.publish(job.target.anchor.level(), changed);
-                if (job.generated && job.ticketTarget != null) {
-                    this.generated.computeIfAbsent(job.target.column().dimension(),
-                                    key -> new EnumMap<>(DistantGenerationReport.Mode.class))
-                            .merge(job.ticketTarget.anchor().mode(), 1, Integer::sum);
-                } else {
-                    this.imported++;
-                }
+                var mode = job.generated && job.ticketTarget != null ? job.ticketTarget.anchor().mode()
+                        : DistantGenerationReport.Mode.PREMESH;
+                this.countCompleted(job.target.column().dimension(), mode, 1);
             }
             return true;
         }
@@ -501,9 +544,12 @@ final class ServerLodGenerator {
         if (readyLive || result.saved() != null) {
             if (!job.backfill) {
                 if (backfillSlots[0] <= 0 || !this.deferredBackfills.isEmpty()) {
-                    if (this.deferredBackfills.size() >= MAX_DEFERRED_BACKFILLS) return false;
                     // Remember just the column. Holding decoded snapshots would cap how far we can look ahead.
-                    this.deferredBackfills.put(job.target.column(), job.attempts);
+                    if (this.deferredBackfills.size() < MAX_DEFERRED_BACKFILLS) {
+                        this.deferredBackfills.put(job.target.column(), job.attempts);
+                    } else {
+                        this.overflowScans.add(job.target.anchor().scanKey());
+                    }
                     return true;
                 }
                 backfillSlots[0]--;
@@ -514,7 +560,12 @@ final class ServerLodGenerator {
             } else {
                 this.write(job, () -> ServerChunkSnapshot.fromSaved(level, pos, result.saved()).orElseThrow());
             }
-        } else if (this.generationOn && !job.chunkyBackfill) {
+        } else if (job.backfill) {
+            if (this.generationOn && !job.chunkyBackfill) {
+                this.retries.put(job.target.column(), new Retry(0, job.attempts, false));
+            }
+            return true;
+        } else if (this.generationOn) {
             job.backfill = false;
             job.generated = loaded == null;
             job.needsTicket = true;
@@ -540,7 +591,7 @@ final class ServerLodGenerator {
                             () -> !this.service.pendingEdit(level, key));
                 }
             }
-        }, this.worker);
+        }, job.backfill ? this.premeshWorker : this.worker);
     }
 
     private void collectAnchors(List<ServerPlayer> players, Set<Anchor> foreground, Set<Anchor> background) {
@@ -595,26 +646,39 @@ final class ServerLodGenerator {
         this.baseAnchors = bases;
     }
 
-    private Anchor nextIdleAnchor(Set<Anchor> anchors) {
+    private boolean needsChunkyTerrain(Anchor anchor) {
+        return !this.chunkyCompleted.contains(anchor.scanKey()) && this.needsNativeTerrain(anchor);
+    }
+
+    private boolean needsNativeTerrain(Anchor anchor) {
+        return (!this.finishedBackgroundScans.contains(anchor.scanKey())
+                && !this.chunkyCompleted.contains(anchor.scanKey()) && !this.cursor(anchor).isExhausted())
+                || this.hasUnresolvedTerrain(anchor);
+    }
+
+    private Anchor nextNativeIdleAnchor(Set<Anchor> anchors) {
         for (var anchor : anchors) {
             var area = anchor.scanKey();
-            if (this.finishedBackgroundScans.contains(area)) continue;
-            if (!this.cursor(anchor).isExhausted() || this.isUnfinished(anchor)) return anchor;
+            if (this.needsNativeTerrain(anchor)) return anchor;
 
-            this.finishedBackgroundScans.add(area);
-            if (this.chunky != null) this.chunky.forget(anchor.chunkyTarget());
+            if (!this.finishedBackgroundScans.add(area)) continue;
+            if (this.chunky != null && !this.chunkyCompleted.contains(area)) this.chunky.forget(anchor.chunkyTarget());
             String point = anchor.kind() == PointKind.SPAWN ? "spawn" : "team base";
-            String finished = this.generationOn ? " coverage" : " saved-column scan";
+            String finished = this.generationOn ? " terrain pass" : " saved-column discovery";
             Logger.info("Voxy finished idle " + point + finished + " in " + anchor.level().dimension().location()
                     + " at chunk " + anchor.center() + " and radius " + anchor.radius());
         }
         return null;
     }
 
-    private boolean isUnfinished(Anchor anchor) {
-        return this.active.keySet().stream().anyMatch(key -> applies(anchor, key))
-                || this.deferredBackfills.keySet().stream().anyMatch(key -> applies(anchor, key))
-                || this.retries.keySet().stream().anyMatch(key -> applies(anchor, key));
+    private boolean hasUnresolvedTerrain(Anchor anchor) {
+        return this.active.entrySet().stream().anyMatch(entry -> !entry.getValue().backfill
+                && entry.getValue().write == null && applies(anchor, entry.getKey()))
+                || this.retries.entrySet().stream().anyMatch(entry -> !entry.getValue().backfill() && applies(anchor, entry.getKey()));
+    }
+
+    private boolean hasNativeTicket(ServerLevel level) {
+        return this.active.values().stream().anyMatch(job -> job.ticket != null && job.target.anchor().level() == level);
     }
 
     private static boolean inScope(Set<Anchor> anchors, Column column) {
@@ -655,17 +719,23 @@ final class ServerLodGenerator {
         var focused = new ArrayList<Candidate>();
         if (this.generationOn) {
             for (var anchor : this.ticketAnchors) {
-                var next = this.peek(anchor);
+                if (this.chunkyCompleted.contains(anchor.scanKey())) continue;
+                var next = this.peek(anchor, false);
                 if (next != null) focused.add(next);
             }
-            var retry = this.nextRetry(this.ticketAnchors, System.nanoTime());
+            var retry = this.nextRetry(this.ticketAnchors, System.nanoTime(), false);
             if (retry != null) focused.add(retry);
         }
         var inFlight = new ArrayList<Candidate>();
         var modes = new HashMap<ResourceKey<Level>, Set<DistantGenerationReport.Mode>>();
         for (var job : this.active.values()) {
-            if (job.ticketTarget == null || (job.ticket == null && job.write == null)) continue;
             var key = job.target.column().dimension();
+            if (job.backfill) {
+                modes.computeIfAbsent(key, ignored -> EnumSet.noneOf(DistantGenerationReport.Mode.class))
+                        .add(DistantGenerationReport.Mode.PREMESH);
+                continue;
+            }
+            if (job.ticketTarget == null || (job.ticket == null && job.write == null)) continue;
             modes.computeIfAbsent(key, ignored -> EnumSet.noneOf(DistantGenerationReport.Mode.class))
                     .add(job.ticketTarget.anchor().mode());
             inFlight.add(job.ticketTarget);
@@ -695,16 +765,21 @@ final class ServerLodGenerator {
             if (cursor == null || !cursor.isExhausted()) order.add(key);
         }
         order.addAll(targets.keySet());
-        order.addAll(this.generated.keySet());
+        order.addAll(modes.keySet());
+        order.addAll(this.completed.keySet());
         var dimensions = new ArrayList<DistantGenerationReport.Dimension>(order.size());
         for (var key : order) {
             dimensions.add(new DistantGenerationReport.Dimension(key, targets.get(key),
-                    Map.copyOf(this.generated.getOrDefault(key, Map.of())), Set.copyOf(modes.getOrDefault(key, Set.of()))));
+                    Map.copyOf(this.completed.getOrDefault(key, Map.of())), Set.copyOf(modes.getOrDefault(key, Set.of()))));
         }
-        var result = new DistantGenerationReport(this.generationOn, this.imported, List.copyOf(dimensions));
-        this.imported = 0;
-        this.generated.clear();
+        var result = new DistantGenerationReport(this.generationOn, List.copyOf(dimensions));
+        this.completed.clear();
         return result;
+    }
+
+    private void countCompleted(ResourceKey<Level> key, DistantGenerationReport.Mode mode, int count) {
+        this.completed.computeIfAbsent(key, ignored -> new EnumMap<>(DistantGenerationReport.Mode.class))
+                .merge(mode, count, Integer::sum);
     }
 
     private Map<ResourceKey<Level>, GenerationCoverage.Target> generationTargets() {

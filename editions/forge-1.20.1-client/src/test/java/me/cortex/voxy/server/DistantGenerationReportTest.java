@@ -17,6 +17,7 @@ import java.util.Set;
 import static me.cortex.voxy.server.DistantGenerationReport.Mode.CHUNKY;
 import static me.cortex.voxy.server.DistantGenerationReport.Mode.IDLE;
 import static me.cortex.voxy.server.DistantGenerationReport.Mode.PLAYER;
+import static me.cortex.voxy.server.DistantGenerationReport.Mode.PREMESH;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 class DistantGenerationReportTest {
@@ -34,10 +35,10 @@ class DistantGenerationReportTest {
 
     @Test
     void keepsSchedulerOrderAndDisplaysEachDimensionsOwnRate() {
-        var report = new DistantGenerationReport(true, 12, List.of(
+        var report = new DistantGenerationReport(true, List.of(
                 new DistantGenerationReport.Dimension(aether, TARGET, Map.of(IDLE, 480), Set.of(IDLE)),
                 new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET,
-                        Map.of(PLAYER, 180), Set.of(PLAYER)),
+                        Map.of(PLAYER, 180, PREMESH, 12), Set.of(PLAYER, PREMESH)),
                 new DistantGenerationReport.Dimension(Level.NETHER, TARGET, Map.of(), Set.of())));
         var coverage = Map.of(
                 aether, new GenerationCoverage.Count(15_000, 204_000, false),
@@ -47,35 +48,35 @@ class DistantGenerationReportTest {
         assertEquals("""
                 Voxy Distant Gen 4%, 11 chunks/s (1.6M chunks left), 12 reused
                 - 7% aether: 189k chunks left (gen:d 8 chunks/s)
-                - 72% overworld: 23k chunks left (gen:p 3 chunks/s)
+                - 72% overworld: 23k chunks left (gen:p 3 chunks/s, premesh 0.20 chunks/s)
                 - 0% nether: 1.4M chunks left""", report.format(MINUTE, coverage, false));
     }
 
     @Test
-    void reportsChunkyThroughTheNormalDistantGenerationLog() {
-        var report = new DistantGenerationReport(true, 0, List.of(
-                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(CHUNKY, 660), Set.of(CHUNKY)),
-                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(), Set.of())));
+    void reportsPremeshInOneDimensionAndChunkyInAnotherWithoutInflatingGenerationRate() {
+        var report = new DistantGenerationReport(true, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PREMESH, 1320), Set.of(PREMESH)),
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(CHUNKY, 7380), Set.of(CHUNKY))));
         var coverage = Map.of(aether, new GenerationCoverage.Count(720, 1_000, false),
                 Level.OVERWORLD, new GenerationCoverage.Count(230, 1_000, false));
 
         assertEquals("""
-                Voxy Distant Gen 48%, 11 chunks/s (1.1k chunks left)
-                - 72% aether: 280 chunks left (gen:c 11 chunks/s)
-                - 23% overworld: 770 chunks left""", report.format(MINUTE, coverage, false));
+                Voxy Distant Gen 48%, 123 chunks/s (1.1k chunks left), 1.3k reused
+                - 72% aether: 280 chunks left (premesh 22 chunks/s)
+                - 23% overworld: 770 chunks left (gen:c 123 chunks/s)""", report.format(MINUTE, coverage, false));
     }
 
     @Test
     void showsBothModesAcrossASwitchAndMarksSampledCoverage() {
-        var report = new DistantGenerationReport(true, 0, List.of(
-                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PLAYER, 10), Set.of(IDLE))));
+        var report = new DistantGenerationReport(true, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PLAYER, 10), Set.of(IDLE, PREMESH))));
         assertEquals("""
                 Voxy Distant Gen ~99.99%, 0.17 chunks/s (~1 chunk left)
-                - ~99.99% aether: ~1 chunk left (gen:p 0.17 chunks/s, gen:d 0 chunks/s)""",
+                - ~99.99% aether: ~1 chunk left (gen:p 0.17 chunks/s, gen:d 0 chunks/s, premesh 0 chunks/s)""",
                 report.format(MINUTE, Map.of(aether, new GenerationCoverage.Count(99_999, 100_000, true)), false));
         assertEquals("""
                 Voxy Distant Gen coverage pending, 0.17 chunks/s
-                - aether: coverage pending (gen:p 0.17 chunks/s, gen:d 0 chunks/s)""",
+                - aether: coverage pending (gen:p 0.17 chunks/s, gen:d 0 chunks/s, premesh 0 chunks/s)""",
                 report.format(MINUTE, Map.of(), true));
     }
 }

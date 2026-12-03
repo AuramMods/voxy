@@ -63,6 +63,7 @@ public final class ServerLodService implements AutoCloseable {
     // Enough for four normal Overworld columns. Retained scratch is bounded to about 3.5 MiB.
     private final ArrayBlockingQueue<VoxelizedSection> voxelBuffers = new ArrayBlockingQueue<>(96);
     private final ThreadPoolExecutor worker;
+    private final ThreadPoolExecutor premeshWorker;
     private final ServerLodGenerator generator;
     private final ServerLodEdits edits;
     private final ServerLodStreams streams;
@@ -77,15 +78,19 @@ public final class ServerLodService implements AutoCloseable {
         var path = Files.createDirectories(this.root.resolve("voxy-server")).resolve("world-id");
         if (Files.notExists(path)) Files.writeString(path, UUID.randomUUID().toString());
         this.worldId = UUID.fromString(Files.readString(path).trim());
-        int jobs = this.config.chunkJobs(false);
-        this.worker = new ThreadPoolExecutor(jobs, jobs, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), job -> {
-            var thread = new Thread(job, "Voxy server storage");
+        this.worker = newWorkerPool(this.config.chunkJobs(false), "Voxy server storage");
+        this.premeshWorker = newWorkerPool(this.config.get(ServerVoxyConfig.PREMESH_JOBS), "Voxy server premesh");
+        this.generator = new ServerLodGenerator(this, this.worker, this.premeshWorker);
+        this.edits = new ServerLodEdits(this, this.worker);
+        this.streams = new ServerLodStreams(this, this.worker);
+    }
+
+    private static ThreadPoolExecutor newWorkerPool(int jobs, String name) {
+        return new ThreadPoolExecutor(jobs, jobs, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), job -> {
+            var thread = new Thread(job, name);
             thread.setDaemon(true);
             return thread;
         });
-        this.generator = new ServerLodGenerator(this, this.worker);
-        this.edits = new ServerLodEdits(this, this.worker);
-        this.streams = new ServerLodStreams(this, this.worker);
     }
 
     MinecraftServer server() {
@@ -302,7 +307,8 @@ public final class ServerLodService implements AutoCloseable {
         if (service.teamBases != null) service.teamBases.tick(System.nanoTime());
         boolean playersOnline = !service.generationPlayers().isEmpty();
         int jobs = service.config.chunkJobs(playersOnline);
-        service.resizeWorkers(jobs);
+        resizeWorkers(service.worker, jobs);
+        resizeWorkers(service.premeshWorker, service.config.get(ServerVoxyConfig.PREMESH_JOBS));
         // AuramCore wraps this call to yield the generation budget during landing chunk delivery.
         service.generator.tick(playersOnline, jobs);
         service.streams.tick();
@@ -370,12 +376,12 @@ public final class ServerLodService implements AutoCloseable {
         return pending;
     }
 
-    private void resizeWorkers(int jobs) {
-        int current = this.worker.getMaximumPoolSize();
+    private static void resizeWorkers(ThreadPoolExecutor worker, int jobs) {
+        int current = worker.getMaximumPoolSize();
         if (current == jobs) return;
-        if (jobs > current) this.worker.setMaximumPoolSize(jobs);
-        this.worker.setCorePoolSize(jobs);
-        if (jobs < current) this.worker.setMaximumPoolSize(jobs);
+        if (jobs > current) worker.setMaximumPoolSize(jobs);
+        worker.setCorePoolSize(jobs);
+        if (jobs < current) worker.setMaximumPoolSize(jobs);
     }
 
     @SubscribeEvent
@@ -398,20 +404,27 @@ public final class ServerLodService implements AutoCloseable {
         if (terrain != null) terrain.stopUpdates();
         this.edits.flush(this.server.getTickCount());
         this.worker.shutdown();
+        this.premeshWorker.shutdown();
         try {
-            if (!this.worker.awaitTermination(10, TimeUnit.SECONDS)) {
-                this.worker.shutdownNow();
-                if (!this.worker.awaitTermination(10, TimeUnit.SECONDS)) {
-                    Logger.warn("Voxy storage workers are still shutting down");
-                    return;
-                }
+            boolean storageStopped = stopWorkers(this.worker);
+            boolean premeshStopped = stopWorkers(this.premeshWorker);
+            if (!storageStopped || !premeshStopped) {
+                Logger.warn("Voxy storage or premesh workers are still shutting down");
+                return;
             }
         } catch (InterruptedException ex) {
             this.worker.shutdownNow();
+            this.premeshWorker.shutdownNow();
             Thread.currentThread().interrupt();
             return;
         }
         this.worlds.values().forEach(dimension -> dimension.world().free());
         this.worlds.clear();
+    }
+
+    private static boolean stopWorkers(ThreadPoolExecutor worker) throws InterruptedException {
+        if (worker.awaitTermination(10, TimeUnit.SECONDS)) return true;
+        worker.shutdownNow();
+        return worker.awaitTermination(10, TimeUnit.SECONDS);
     }
 }

@@ -14,8 +14,9 @@ Copy that template to `<world>/serverconfig/voxy-server.toml` for an existing de
 | --- | --- | --- |
 | `distantGeneration` | `true` | Generate missing chunks. Turn this off to stream cached LODs and backfill chunks Minecraft has already saved. |
 | `radiusChunks` | `256` | Horizontal radius in Minecraft chunks for server generation and streaming. The client rendering cutoff also defaults to 256 chunks and can be lowered locally. |
-| `chunkJobs` | `4` | Maximum concurrent Voxy generation jobs with players online, including the singleplayer host. Also limits saved-chunk backfill when generation is off. |
+| `chunkJobs` | `4` | Maximum concurrent Voxy generation jobs with players online, including the singleplayer host. |
 | `idleChunkJobs` | `4` | The corresponding job limit when no players are online. |
+| `premeshJobs` | `8` | Maximum concurrent jobs converting saved Minecraft columns to LODs across all dimensions. This limit is separate from terrain generation. |
 | `playerStreamKiBPerSecond` | `512` | Voxy LOD bandwidth budget per remote player, in KiB/s at 20 TPS. |
 | `serverStreamKiBPerSecond` | `2048` | Combined Voxy LOD bandwidth budget for all remote players, in KiB/s at 20 TPS. |
 | `spawnDimensions` | `['minecraft:overworld', 'minecraft:the_nether', 'minecraft:the_end']` | Ordered list of dimensions with spawn anchors. IDs for missing dimensions can stay in the list. |
@@ -25,9 +26,9 @@ With players online, the generator prioritizes occupied dimensions. Distance ban
 
 Once the configured radius around every player and every spawn anchor in an occupied dimension has full chunks, Voxy can work on the next configured unoccupied dimension using `chunkJobs`. Saved full chunks count toward coverage while their LOD backfills finish. As soon as an occupied dimension needs coverage again, Voxy stops issuing tickets in unoccupied dimensions and lets existing tickets finish.
 
-When nobody is online, Voxy fills the spawn radius of the first available dimension with unfinished coverage. It completes that dimension before issuing a ticket for the next one. The console reports chunks per second every 60 seconds, including newly generated and reused chunks, dimensions that were generating, and active ticket count. Start a disposable server with `-Dvoxy.traceServerLodJobs=true` to log individual ticket acquisitions and releases.
+When nobody is online, Voxy fills the configured spawn areas in order. With Chunky enabled, it starts the next area once Chunky finishes the current one, without waiting for the saved columns to become LODs. The console reports generation and `premesh` rates separately by dimension every 60 seconds. Percentages and chunks left describe LOD coverage, not how much Minecraft terrain exists on disk. Start a disposable server with `-Dvoxy.traceServerLodJobs=true` to log individual ticket acquisitions and releases.
 
-The server switches job limits as players join or leave. Previously started work can finish when the limit drops. With generation enabled, Voxy can backfill up to two saved columns concurrently while it searches for and generates missing terrain. The generation job limit controls Voxy's outstanding work. Minecraft manages the actual world-generation threads and can load dependency chunks for each Voxy ticket.
+The server switches generation job limits as players join or leave. Previously started work can finish when a limit drops. The generation job limit controls Voxy's outstanding work. Minecraft manages the actual world-generation threads and can load dependency chunks for each Voxy ticket.
 
 Once a Minecraft column is available, Voxy workers convert it to voxels and build its mip levels in parallel with other columns. Each dimension merges and commits one column at a time. Singleplayer combines repeated refreshes of the same section before reading it from the local database.
 

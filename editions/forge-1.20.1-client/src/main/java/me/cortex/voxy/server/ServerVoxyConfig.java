@@ -20,6 +20,7 @@ public final class ServerVoxyConfig {
     public static final ForgeConfigSpec.IntValue RADIUS;
     public static final ForgeConfigSpec.IntValue ONLINE_CHUNK_JOBS;
     public static final ForgeConfigSpec.IntValue IDLE_CHUNK_JOBS;
+    public static final ForgeConfigSpec.IntValue PREMESH_JOBS;
     public static final ForgeConfigSpec.BooleanValue USE_CHUNKY;
     public static final ForgeConfigSpec.BooleanValue SINGLEPLAYER_IDLE_GENERATION;
     public static final ForgeConfigSpec.IntValue PLAYER_STREAM_RATE;
@@ -39,6 +40,8 @@ public final class ServerVoxyConfig {
                 .defineInRange("chunkJobs", 4, 1, MAX_CHUNK_JOBS);
         IDLE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs when no players are online.")
                 .defineInRange("idleChunkJobs", 4, 1, MAX_CHUNK_JOBS);
+        PREMESH_JOBS = builder.comment("Maximum simultaneous saved-chunk to LOD conversion jobs, independent of terrain generation.")
+                .defineInRange("premeshJobs", 8, 1, MAX_CHUNK_JOBS);
         USE_CHUNKY = builder.comment("Use Chunky to generate Minecraft terrain while idle, if installed.")
                 .define("useChunky", true);
         SINGLEPLAYER_IDLE_GENERATION = builder.comment("Ignore the local host for distant generation in singleplayer. LAN guests still count.")
@@ -55,7 +58,7 @@ public final class ServerVoxyConfig {
                 .defineListAllowEmpty("spawnAnchors", List.<String>of(),
                         value -> value instanceof String entry && isSpawnAnchor(entry));
         SPEC = builder.build();
-        OPTIONS = List.of(GENERATE, RADIUS, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, USE_CHUNKY,
+        OPTIONS = List.of(GENERATE, RADIUS, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, PREMESH_JOBS, USE_CHUNKY,
                 SINGLEPLAYER_IDLE_GENERATION, PLAYER_STREAM_RATE, SERVER_STREAM_RATE, SPAWN_DIMENSIONS, SPAWN_ANCHORS);
     }
 
