@@ -98,10 +98,10 @@ final class ServerLodGenerator {
         ServerChunkTicket ticket;
         Candidate ticketTarget;
         CompletableFuture<long[]> write;
-        boolean backfill;
+        final boolean backfill;
         boolean generated;
         boolean needsTicket;
-        boolean savedHint;
+        boolean resumeTerrainScan;
 
         Job(Candidate target, ServerLodService.Dimension dimension, CompletableFuture<Lookup> lookup, int attempts,
                 boolean backfill) {
@@ -142,6 +142,8 @@ final class ServerLodGenerator {
     private final Map<Column, Retry> retries = new HashMap<>();
     private final Set<Area> finishedBackgroundScans = new HashSet<>();
     private Set<Anchor> previousEligible = Set.of();
+    private Set<Anchor> previousPremeshEligible = Set.of();
+    private PremeshPriority<ResourceKey<Level>> premeshPriority = new PremeshPriority<>(Set.of(), Set.of());
     private List<TeamBaseTracker.Base> baseSnapshot;
     private int baseRadius;
     private Map<ResourceKey<Level>, List<BaseAnchor>> baseAnchors = Map.of();
@@ -187,29 +189,36 @@ final class ServerLodGenerator {
         this.collectAnchors(players, foreground, background);
         Set<Anchor> eligible = new LinkedHashSet<>(foreground);
         if (!playersOnline || this.generationOn) eligible.addAll(background);
+        Set<Anchor> premeshEligible = new LinkedHashSet<>(eligible);
+        Set<ResourceKey<Level>> playerDimensions = this.collectPremeshPlayers(premeshEligible);
 
         if (!this.previousEligible.equals(eligible)) {
             var retained = new HashSet<Area>();
             for (var anchor : eligible) retained.add(anchor.scanKey());
             this.cursors.keySet().retainAll(retained);
-            this.premeshCursors.keySet().retainAll(retained);
             this.chunkyCompleted.retainAll(retained);
             this.overflowScans.retainAll(retained);
-            this.savedRescans.keySet().retainAll(retained);
             this.finishedBackgroundScans.retainAll(retained);
-            this.deferredBackfills.keySet().removeIf(key -> !inScope(eligible, key));
-            this.savedHints.removeIf(key -> !inScope(eligible, key));
             this.examined.clear();
             this.previousEligible = eligible;
+        }
+        if (!this.previousPremeshEligible.equals(premeshEligible)) {
+            var retained = new HashSet<Area>();
+            for (var anchor : premeshEligible) retained.add(anchor.scanKey());
+            this.premeshCursors.keySet().retainAll(retained);
+            this.savedRescans.keySet().retainAll(retained);
+            this.deferredBackfills.keySet().removeIf(key -> !inScope(premeshEligible, key));
+            this.savedHints.removeIf(key -> !inScope(premeshEligible, key));
+            this.previousPremeshEligible = premeshEligible;
         }
         for (var anchor : foreground) this.cursor(anchor);
 
         int backfillLimit = limit == 0 ? 0 : this.service.config().get(ServerVoxyConfig.PREMESH_JOBS);
-        int[] backfillSlots = {backfillLimit - this.activeBackfills()};
+        var readyBackfills = new HashMap<Column, Lookup>();
         this.active.entrySet().removeIf(entry -> {
             var job = entry.getValue();
             try {
-                return this.advance(job, inScope(eligible, entry.getKey()), backfillSlots);
+                return this.advance(job, inScope(job.backfill ? premeshEligible : eligible, entry.getKey()), readyBackfills);
             } catch (RuntimeException failure) {
                 this.failed(entry.getKey(), job, failure);
                 return true;
@@ -244,14 +253,25 @@ final class ServerLodGenerator {
         Set<Anchor> ticketAnchors = idle == null ? foreground : Set.of(idle);
         this.ticketAnchors = ticketAnchors;
         this.parkUnissuedTickets(ticketAnchors);
-        this.scheduleBackfills(foreground, backfillLimit - this.activeBackfills());
-        int availableBackfills = backfillLimit - this.activeBackfills();
-        this.scheduleSavedHints(eligible, (availableBackfills + 1) / 2);
-        this.scheduleBackfills(eligible, backfillLimit - this.activeBackfills());
-        this.scheduleSavedScans(eligible, backfillLimit - this.activeBackfills());
-        this.scheduleSavedHints(eligible, backfillLimit - this.activeBackfills());
+        var generating = new HashSet<ResourceKey<Level>>();
+        if (this.generationOn) {
+            for (var anchor : ticketAnchors) generating.add(anchor.level().dimension());
+        }
         if (chunkyAnchor != null) {
-            this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(), backfillLimit - this.activeBackfills());
+            generating.add(chunkyAnchor.level().dimension());
+        }
+        this.premeshPriority = new PremeshPriority<>(playerDimensions, generating);
+        if (backfillLimit > this.activeBackfills()) {
+            for (var tier : this.premeshPriority.group(premeshEligible, anchor -> anchor.level().dimension())) {
+                if (tier.isEmpty()) continue;
+                if (backfillLimit <= this.activeBackfills()) break;
+                this.scheduleBackfills(tier, backfillLimit - this.activeBackfills(), readyBackfills);
+                this.scheduleSavedHints(tier, backfillLimit - this.activeBackfills());
+                if (chunkyAnchor != null && tier.contains(chunkyAnchor)) {
+                    this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(), backfillLimit - this.activeBackfills());
+                }
+                this.scheduleSavedScans(tier, backfillLimit - this.activeBackfills());
+            }
         }
 
         int[] visits = {128};
@@ -288,7 +308,7 @@ final class ServerLodGenerator {
             if (this.active.containsKey(key) || this.deferredBackfills.containsKey(key) || this.retries.containsKey(key)) {
                 continue;
             }
-            this.schedule(candidate, 0, true).savedHint = true;
+            this.schedule(candidate, 0, true);
             slots--;
         }
     }
@@ -298,26 +318,43 @@ final class ServerLodGenerator {
         if (this.savedHints.contains(key)) return;
         var active = this.active.get(key);
         if (active != null && (active.ticket != null || active.write != null)) return;
-        for (var anchor : this.previousEligible) {
-            if (anchor.level() != level || !applies(anchor, key)) continue;
-            if (this.savedHints.size() < MAX_SAVED_HINTS) {
-                this.savedHints.add(key);
+        if (!inScope(this.previousPremeshEligible, key)) return;
+        if (this.savedHints.size() >= MAX_SAVED_HINTS) {
+            Column displaced = null;
+            int rank = this.premeshPriority.rank(key.dimension());
+            for (var queued : this.savedHints) {
+                int queuedRank = this.premeshPriority.rank(queued.dimension());
+                if (queuedRank <= rank) continue;
+                displaced = queued;
+                rank = queuedRank;
+                if (rank == 2) break;
+            }
+            if (displaced == null) {
+                this.rescanSavedColumn(key);
                 return;
             }
-            this.savedRescans.put(anchor.scanKey(), SaveScan.REPLAY_NEEDED);
+            this.savedHints.remove(displaced);
+            this.rescanSavedColumn(displaced);
+        }
+        this.savedHints.add(key);
+    }
+
+    private void rescanSavedColumn(Column key) {
+        for (var anchor : this.previousPremeshEligible) {
+            if (applies(anchor, key)) this.savedRescans.put(anchor.scanKey(), SaveScan.REPLAY_NEEDED);
         }
     }
 
     private void scheduleSavedHints(Set<Anchor> anchors, int available) {
         var hints = this.savedHints.iterator();
-        for (int visits = 0; available > 0 && visits < 128 && hints.hasNext(); visits++) {
+        while (available > 0 && hints.hasNext()) {
             var key = hints.next();
             if (this.active.containsKey(key)) continue;
-            hints.remove();
-            if (this.deferredBackfills.containsKey(key) || this.retries.containsKey(key)) continue;
             var candidate = priorityAt(anchors, key);
             if (candidate == null) continue;
-            this.schedule(candidate, 0, true).savedHint = true;
+            hints.remove();
+            if (this.deferredBackfills.containsKey(key) || this.retries.containsKey(key)) continue;
+            this.schedule(candidate, 0, true);
             available--;
         }
     }
@@ -358,18 +395,18 @@ final class ServerLodGenerator {
         return (int) this.active.values().stream().filter(job -> job.backfill).count();
     }
 
-    private void scheduleBackfills(Set<Anchor> anchors, int available) {
-        while (available-- > 0 && !this.deferredBackfills.isEmpty()) {
-            Candidate nearest = null;
-            for (var key : this.deferredBackfills.keySet()) {
-                var candidate = priorityAt(anchors, key);
-                if (candidate != null && (nearest == null || PRIORITY.compare(candidate, nearest) < 0)) {
-                    nearest = candidate;
-                }
-            }
-            if (nearest == null) break;
-            int attempts = this.deferredBackfills.remove(nearest.column());
-            this.schedule(nearest, attempts, true);
+    private void scheduleBackfills(Set<Anchor> anchors, int available, Map<Column, Lookup> ready) {
+        if (available <= 0 || this.deferredBackfills.isEmpty()) return;
+        var candidates = new ArrayList<Candidate>();
+        for (var key : this.deferredBackfills.keySet()) {
+            var candidate = priorityAt(anchors, key);
+            if (candidate != null) candidates.add(candidate);
+        }
+        candidates.sort(PRIORITY);
+        for (int index = 0; index < Math.min(available, candidates.size()); index++) {
+            var candidate = candidates.get(index);
+            int attempts = this.deferredBackfills.remove(candidate.column());
+            this.schedule(candidate, attempts, true, ready.get(candidate.column()));
         }
     }
 
@@ -389,7 +426,7 @@ final class ServerLodGenerator {
                     rescan = null;
                 }
             }
-            if (this.chunkyCompleted.contains(area) || (this.overflowScans.contains(area)
+            if (anchor.kind() == PointKind.PLAYER || this.chunkyCompleted.contains(area) || (this.overflowScans.contains(area)
                     && this.cursor(anchor).isExhausted() && !this.hasUnresolvedTerrain(anchor)) || rescan != null) {
                 scanAnchors.add(anchor);
             }
@@ -506,11 +543,13 @@ final class ServerLodGenerator {
             }
             if (nearest == null) return null;
             var key = nearest.column();
-            if ((backfill || !this.examined.contains(key)) && !this.retries.containsKey(key) && !this.active.containsKey(key)
+            var currentJob = this.active.get(key);
+            if ((backfill || !this.examined.contains(key)) && !this.retries.containsKey(key) && currentJob == null
                     && !this.deferredBackfills.containsKey(key)
                     && nearest.anchor.level().getWorldBorder().isWithinBounds(nearest.position())) {
                 return nearest;
             }
+            if (!backfill && currentJob != null && currentJob.backfill) currentJob.resumeTerrainScan = true;
             (backfill ? this.premeshCursor(nearest.anchor()) : this.cursor(nearest.anchor())).advance(nearest.position());
         }
         return null;
@@ -538,22 +577,25 @@ final class ServerLodGenerator {
         return nearest;
     }
 
-    private Job schedule(Candidate target, int attempts, boolean backfill) {
+    private void schedule(Candidate target, int attempts, boolean backfill) {
+        this.schedule(target, attempts, backfill, null);
+    }
+
+    private void schedule(Candidate target, int attempts, boolean backfill, Lookup ready) {
         var level = target.anchor.level();
         var dimension = this.service.dimension(level);
         var map = (AccessorChunkMap) level.getChunkSource().chunkMap;
         var position = target.position();
-        var future = CompletableFuture.supplyAsync(() -> dimension.storage().hasColumn(position.toLong()),
+        var future = ready != null ? CompletableFuture.completedFuture(ready)
+                : CompletableFuture.supplyAsync(() -> dimension.storage().hasColumn(position.toLong()),
                         backfill ? this.premeshWorker : this.worker)
                 .thenCompose(covered -> covered ? CompletableFuture.completedFuture(new Lookup(true, null))
                         : map.voxy$readSavedChunk(position).thenApply(saved -> new Lookup(false,
                         saved.filter(ServerChunkSnapshot::isFull).orElse(null))));
-        var job = new Job(target, dimension, future, attempts, backfill);
-        this.active.put(target.column(), job);
-        return job;
+        this.active.put(target.column(), new Job(target, dimension, future, attempts, backfill));
     }
 
-    private boolean advance(Job job, boolean eligible, int[] backfillSlots) {
+    private boolean advance(Job job, boolean eligible, Map<Column, Lookup> readyBackfills) {
         if (job.write != null) {
             if (!job.write.isDone()) return false;
             var changed = job.write.join();
@@ -595,17 +637,13 @@ final class ServerLodGenerator {
         boolean readyLive = loaded != null && loaded.isLightCorrect();
         if (readyLive || result.saved() != null) {
             if (!job.backfill) {
-                if (backfillSlots[0] <= 0 || !this.deferredBackfills.isEmpty()) {
-                    // Remember just the column. Holding decoded snapshots would cap how far we can look ahead.
-                    if (this.deferredBackfills.size() < MAX_DEFERRED_BACKFILLS) {
-                        this.deferredBackfills.put(job.target.column(), job.attempts);
-                    } else {
-                        this.overflowScans.add(job.target.anchor().scanKey());
-                    }
-                    return true;
+                if (this.deferredBackfills.size() < MAX_DEFERRED_BACKFILLS) {
+                    this.deferredBackfills.put(job.target.column(), job.attempts);
+                    readyBackfills.put(job.target.column(), result);
+                } else {
+                    this.overflowScans.add(job.target.anchor().scanKey());
                 }
-                backfillSlots[0]--;
-                job.backfill = true;
+                return true;
             }
             if (readyLive) {
                 this.write(job, ServerChunkSnapshot.fromLive(level, loaded));
@@ -613,12 +651,11 @@ final class ServerLodGenerator {
                 this.write(job, () -> ServerChunkSnapshot.fromSaved(level, pos, result.saved()).orElseThrow());
             }
         } else if (job.backfill) {
-            if (this.generationOn && !job.savedHint) {
+            if (this.generationOn && job.resumeTerrainScan) {
                 this.retries.put(job.target.column(), new Retry(0, job.attempts, false));
             }
             return true;
         } else if (this.generationOn) {
-            job.backfill = false;
             job.generated = loaded == null;
             job.needsTicket = true;
         } else {
@@ -663,9 +700,8 @@ final class ServerLodGenerator {
         int radius = config.get(ServerVoxyConfig.RADIUS);
         var server = this.service.server();
         for (var player : players) {
-            var level = player.serverLevel();
-            if (!this.unloaded.contains(level)) {
-                foreground.add(new Anchor(level, player.chunkPosition(), radius, player, PointKind.PLAYER, true, null));
+            if (!this.unloaded.contains(player.serverLevel())) {
+                foreground.add(playerAnchor(player, radius));
             }
         }
 
@@ -689,6 +725,21 @@ final class ServerLodGenerator {
             background.add(spawnAnchor(level, radius, config));
             for (var base : this.baseAnchors.getOrDefault(key, List.of())) background.add(base.anchor());
         }
+    }
+
+    private Set<ResourceKey<Level>> collectPremeshPlayers(Set<Anchor> anchors) {
+        var dimensions = new HashSet<ResourceKey<Level>>();
+        int radius = this.service.config().get(ServerVoxyConfig.RADIUS);
+        for (var player : this.service.server().getPlayerList().getPlayers()) {
+            if (this.unloaded.contains(player.serverLevel())) continue;
+            dimensions.add(player.serverLevel().dimension());
+            anchors.add(playerAnchor(player, radius));
+        }
+        return dimensions;
+    }
+
+    private static Anchor playerAnchor(ServerPlayer player, int radius) {
+        return new Anchor(player.serverLevel(), player.chunkPosition(), radius, player, PointKind.PLAYER, true, null);
     }
 
     private void refreshBaseAnchors(int radius) {
@@ -736,7 +787,7 @@ final class ServerLodGenerator {
     }
 
     private boolean hasUnresolvedTerrain(Anchor anchor) {
-        return this.active.entrySet().stream().anyMatch(entry -> !entry.getValue().backfill
+        return this.active.entrySet().stream().anyMatch(entry -> (!entry.getValue().backfill || entry.getValue().resumeTerrainScan)
                 && entry.getValue().write == null && applies(anchor, entry.getKey()))
                 || this.retries.entrySet().stream().anyMatch(entry -> !entry.getValue().backfill() && applies(anchor, entry.getKey()));
     }

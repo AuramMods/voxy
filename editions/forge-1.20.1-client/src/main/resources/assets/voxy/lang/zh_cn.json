@@ -67,6 +67,8 @@
   "voxy.config.general.renderPressure.2": "平衡",
   "voxy.config.general.renderPressure.3": "快速追赶",
   "voxy.config.general.renderPressure.4": "最高追赶",
+  "voxy.config.general.uncappedRenderPressure": "LOD 构建压力（不限速）",
+  "voxy.config.general.uncappedRenderPressure.tooltip": "控制网格任务不限速时每帧的 LOD 构建压力。恢复限速后使用常规 LOD 构建压力。",
   "voxy.config.general.environmental_fog": "启用环境雾",
   "voxy.config.general.environmental_fog.tooltip": "启用或禁用 Voxy LOD 地形的环境雾效果",
   "voxy.config.general.ssao_mode": "SSAO 模式",

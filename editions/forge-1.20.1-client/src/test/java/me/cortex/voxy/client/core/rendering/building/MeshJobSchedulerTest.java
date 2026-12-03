@@ -1,5 +1,6 @@
 package me.cortex.voxy.client.core.rendering.building;
 
+import me.cortex.voxy.client.config.VoxyConfig;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.Semaphore;
@@ -12,6 +13,28 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class MeshJobSchedulerTest {
+    @Test
+    void buildPressureFollowsEffectivePacingIncludingTeleportGrace() {
+        var settings = new VoxyConfig();
+        var clock = new AtomicLong();
+        var scheduler = new MeshJobScheduler(() -> {}, () -> 0, () -> 0, 50, 0, clock::get);
+        try {
+            assertEquals(2, settings.getRenderPressureLevel(scheduler.isUncapped()));
+            scheduler.setInteractiveBypass(true);
+            assertEquals(VoxyConfig.MAX_RENDER_PRESSURE, settings.getRenderPressureLevel(scheduler.isUncapped()));
+            settings.uncappedRenderPressure = 3;
+            scheduler.boostAfterTeleport();
+            scheduler.setInteractiveBypass(false);
+            assertEquals(3, settings.getRenderPressureLevel(scheduler.isUncapped()));
+            clock.set(TimeUnit.SECONDS.toNanos(30));
+            assertEquals(2, settings.getRenderPressureLevel(scheduler.isUncapped()));
+            settings.uncappedRenderPressure = -1;
+            assertEquals(VoxyConfig.MAX_RENDER_PRESSURE, settings.getRenderPressureLevel(true));
+        } finally {
+            scheduler.close();
+        }
+    }
+
     @Test
     void releasesQueuedWorkWhenTheNextSlotBecomesAvailable() throws InterruptedException {
         var clock = new AtomicLong();

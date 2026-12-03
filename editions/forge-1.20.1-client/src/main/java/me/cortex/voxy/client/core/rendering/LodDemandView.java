@@ -12,6 +12,11 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
                 viewport.getLodDistanceScaleSquared(subdivisionSize), new FrustumIntersection(viewport.MVP));
     }
 
+    LodDemandView omnidirectional(float maxRadius) {
+        return new LodDemandView(this.x, this.y, this.z, this.minY, this.maxY, Math.min(this.radius, maxRadius),
+                this.detailScaleSquared, null);
+    }
+
     public static int sectionSize(int detail) {
         return 32 << detail;
     }
@@ -37,6 +42,8 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
         double dz = sectionZ * (double) size - this.z;
         double horizontal = axisDistanceSquared(dx, size) + axisDistanceSquared(dz, size);
         if (horizontal > (double) this.radius * this.radius) return Double.POSITIVE_INFINITY;
+        double distanceSquared = horizontal + axisDistanceSquared(bottom - this.y, size);
+        if (this.frustum == null) return distanceSquared;
         float x0 = (float) dx;
         float y0 = (float) (clippedBottom - this.y);
         float z0 = (float) dz;
@@ -47,7 +54,7 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
                 : rejections.intersects(this.frustum, WorldEngine.getWorldSectionId(detail, sectionX, sectionY, sectionZ),
                 x0, y0, z0, x1, y1, z1);
         if (!visible) return Double.POSITIVE_INFINITY;
-        return horizontal + axisDistanceSquared(bottom - this.y, size);
+        return distanceSquared;
     }
 
     public double visibleDistanceSquared(long key) {

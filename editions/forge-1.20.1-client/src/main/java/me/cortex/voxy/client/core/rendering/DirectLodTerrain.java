@@ -32,6 +32,10 @@ public final class DirectLodTerrain {
     private static final long[] NO_SECTIONS = {};
     private static final int RETENTION_LIMIT = 32_768;
     private static final int CACHED_PARENT_LIMIT = 64;
+    private static final int WARM_TILE_LIMIT = 512;
+    private static final int WARM_SCAN_BUDGET = 64;
+    private static final float WARM_RADIUS = 2048;
+    private static final long NO_WARM_JOB = LodStageScheduler.NO_DOWNGRADE;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
     private static final long MESH_DEMAND_INTERVAL = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long DOWNGRADE_INTERVAL = TimeUnit.SECONDS.toNanos(1);
@@ -42,6 +46,7 @@ public final class DirectLodTerrain {
     private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
     private record Selection(LodDemandView view, LodTargetPlan plan, LongOpenHashSet keys) {}
+    private record WarmPlan(Selection selection, long[] keys) {}
     private enum Tile { WAITING, DRAWABLE, EMPTY, UNAVAILABLE, REMOVING }
 
     private final AsyncNodeManager nodes;
@@ -52,8 +57,10 @@ public final class DirectLodTerrain {
     private final int maxY;
     private final Thread planner;
     private final AtomicReference<LodDemandView> pending = new AtomicReference<>();
+    private final AtomicReference<Selection> pendingWarmPlan = new AtomicReference<>();
     private volatile boolean running = true;
     private volatile Selection completed;
+    private volatile WarmPlan warmPlan;
     private volatile LongOpenHashSet wanted = new LongOpenHashSet();
     private LodDemandView requested;
     private Selection current;
@@ -68,6 +75,7 @@ public final class DirectLodTerrain {
     private long nextDowngrade = System.nanoTime();
     private long earlyDowngrade = LodStageScheduler.NO_DOWNGRADE;
     private final Set<Long> unavailable = ConcurrentHashMap.newKeySet();
+    private final Set<Long> warmTiles = ConcurrentHashMap.newKeySet();
     private final ConcurrentLinkedQueue<Long> refreshed = new ConcurrentLinkedQueue<>();
     private final LongArrayList changedTiles = new LongArrayList();
     private GlBuffer maskBuffer = new GlBuffer(32, true);
@@ -75,6 +83,9 @@ public final class DirectLodTerrain {
     private int viewId;
     private int stage = -1;
     private int meshDemand;
+    private Selection requestedWarmPlan;
+    private int warmCursor;
+    private long warmJob = NO_WARM_JOB;
     private long nextMeshDemandSample = System.nanoTime();
     private boolean masksDirty;
 
@@ -86,7 +97,8 @@ public final class DirectLodTerrain {
         this.nearTerrain = nearTerrain;
         this.minY = minY;
         this.maxY = maxY;
-        this.nodes.enableDirectTargets(key -> this.wanted.contains(key), this::publication, this::dataArrived);
+        this.nodes.enableDirectTargets(key -> this.wanted.contains(key) || this.warmTiles.contains(key),
+                this::publication, this::dataArrived);
         this.planner = new Thread(this::planLoop, "Voxy LOD target planner");
         this.planner.setDaemon(true);
         this.planner.start();
@@ -97,7 +109,13 @@ public final class DirectLodTerrain {
         while (this.running) {
             var view = this.pending.getAndSet(null);
             if (view == null) {
-                LockSupport.park();
+                var selection = this.pendingWarmPlan.getAndSet(null);
+                if (selection == null) LockSupport.park();
+                else {
+                    var keys = LodTargetPlan.offscreen(selection.view, WARM_RADIUS, selection.keys::contains,
+                            () -> this.pending.get() != null || this.completed != selection || !this.running);
+                    if (keys != null) this.warmPlan = new WarmPlan(selection, keys);
+                }
                 continue;
             }
             long started = LodWorkTrace.ENABLED ? System.nanoTime() : 0;
@@ -140,6 +158,7 @@ public final class DirectLodTerrain {
         Tile previous = this.tiles.get(key);
         if (publication == AsyncNodeManager.Publication.REMOVED) {
             this.tiles.remove(key);
+            this.warmTiles.remove(key);
             this.unavailable.remove(key);
             this.revealOrder.remove(key);
             LodWorkTrace.section("directRemoved", key, 0, this.viewId);
@@ -181,6 +200,8 @@ public final class DirectLodTerrain {
             this.current = selected;
             this.revealCenter = LodVisibilityOrder.Center.from(selected.view);
             this.wanted = selected.keys;
+            this.warmTiles.removeIf(selected.keys::contains);
+            this.warmCursor = 0;
             if (LodWorkTrace.ENABLED) {
                 int revision = ++this.viewId;
                 var keys = selected.keys.iterator();
@@ -258,6 +279,11 @@ public final class DirectLodTerrain {
                 long key = entry.getLongKey();
                 var tile = entry.getValue();
                 if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
+                if (this.warmTiles.contains(key)) {
+                    if (!underPressure && tile != Tile.UNAVAILABLE && this.current.view.inRetentionRange(key)
+                            && (!changedView || tile != Tile.WAITING)) continue;
+                    this.warmTiles.remove(key);
+                }
                 // Keep a few fully hidden parents so moving back across a detail boundary can reuse them.
                 if (!underPressure && cached < CACHED_PARENT_LIMIT && tile == Tile.DRAWABLE
                         && WorldEngine.getLevel(key) > 0 && this.cover.hasFinerMesh(key)) {
@@ -285,6 +311,7 @@ public final class DirectLodTerrain {
             this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
             long[] connected = this.connectedDemand(capacity);
             if (connected.length != 0) this.network.fetch(connected, connected);
+            if (!underPressure && !this.nodes.hasQueuedMeshWork()) this.warmOffscreen();
             return;
         }
         int adjacent = this.stage + 1;
@@ -327,6 +354,38 @@ public final class DirectLodTerrain {
         }
     }
 
+    private void warmOffscreen() {
+        if (this.warmJob != NO_WARM_JOB) {
+            if (this.status(this.warmJob) == LodStageScheduler.State.WAITING) return;
+            this.warmJob = NO_WARM_JOB;
+        }
+        if (this.warmTiles.size() >= WARM_TILE_LIMIT || (this.network != null && this.network.capacity() == 0)) return;
+        if (this.requestedWarmPlan != this.current) {
+            this.requestedWarmPlan = this.current;
+            this.pendingWarmPlan.set(this.current);
+            LockSupport.unpark(this.planner);
+            return;
+        }
+        var plan = this.warmPlan;
+        if (plan == null || plan.selection != this.current) return;
+        int end = Math.min(plan.keys.length, this.warmCursor + WARM_SCAN_BUDGET);
+        while (this.warmCursor < end) {
+            long key = plan.keys[this.warmCursor++];
+            switch (this.status(key)) {
+                case NEEDS_DATA -> this.network.fetch(new long[]{key}, NO_SECTIONS);
+                case NEEDS_MESH -> {
+                    this.warmTiles.add(key);
+                    this.enqueueBuild(key);
+                }
+                default -> { continue; }
+            }
+            this.warmJob = key;
+            LodWorkTrace.section("directOffscreenWarmup", key, 0, this.viewId);
+            if (!this.warmTiles.contains(key)) this.warmCursor--;
+            break;
+        }
+    }
+
     private boolean isLateDowngrade(LodTargetPlan.Target target) {
         // Allow the ordinary scheduler to handle tiles just past the detail boundary.
         return !this.current.view.refines(WorldEngine.getLevel(target.key()),
@@ -363,12 +422,15 @@ public final class DirectLodTerrain {
     private int enqueueBuilds(LodStageScheduler.Batch batch, int available) {
         int buildCount = Math.max(0, Math.min(batch.build().length, available));
         for (int i = 0; i < buildCount; i++) {
-            long key = batch.build()[i];
-            this.tiles.put(key, Tile.WAITING);
-            this.waiting[batch.detail()]++;
-            this.nodes.addTopLevel(key);
+            this.enqueueBuild(batch.build()[i]);
         }
         return buildCount;
+    }
+
+    private void enqueueBuild(long key) {
+        this.tiles.put(key, Tile.WAITING);
+        this.waiting[WorldEngine.getLevel(key)]++;
+        this.nodes.addTopLevel(key);
     }
 
     private LodStageScheduler.State status(long key) {

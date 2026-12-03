@@ -199,9 +199,17 @@ public abstract class VoxyConfigScreenPages {
                 .add(OptionImpl.createBuilder(int.class, storage)
                         .setName(Component.translatable("voxy.config.general.renderPressure"))
                         .setTooltip(Component.translatable("voxy.config.general.renderPressure.tooltip"))
-                        .setControl(option -> new SliderControl(option, 0, 4, 1,
+                        .setControl(option -> new SliderControl(option, 0, VoxyConfig.MAX_RENDER_PRESSURE, 1,
                                 value -> Component.translatable("voxy.config.general.renderPressure." + value)))
                         .setBinding((s, value) -> s.renderPressure = value, VoxyConfig::getRenderPressureLevel)
+                        .setImpact(OptionImpact.HIGH)
+                        .build())
+                .add(OptionImpl.createBuilder(int.class, storage)
+                        .setName(Component.translatable("voxy.config.general.uncappedRenderPressure"))
+                        .setTooltip(Component.translatable("voxy.config.general.uncappedRenderPressure.tooltip"))
+                        .setControl(option -> new SliderControl(option, 0, VoxyConfig.MAX_RENDER_PRESSURE, 1,
+                                value -> Component.translatable("voxy.config.general.renderPressure." + value)))
+                        .setBinding((s, value) -> s.uncappedRenderPressure = value, VoxyConfig::getUncappedRenderPressureLevel)
                         .setImpact(OptionImpact.HIGH)
                         .build())
                 .add(OptionImpl.createBuilder(int.class, storage)

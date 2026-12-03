@@ -7,6 +7,7 @@ import org.joml.FrustumIntersection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongPredicate;
 
 /** The requested frontier of the LOD tree. Internal nodes are used only for spatial subdivision. */
 public final class LodTargetPlan {
@@ -59,6 +60,20 @@ public final class LodTargetPlan {
     /** Complete nearest-first order for diagnostics. Runtime admission orders only the next batch. */
     public List<Target> stage(int detail) {
         return this.stages.get(detail).stream().sorted().toList();
+    }
+
+    static long[] offscreen(LodDemandView view, float maxRadius, LongPredicate visible, BooleanSupplier superseded) {
+        var radial = select(view.omnidirectional(maxRadius), superseded);
+        if (radial == null) return null;
+        var candidates = new ArrayList<Target>();
+        for (var stage : radial.stages) {
+            if (superseded.getAsBoolean()) return null;
+            for (var target : stage) {
+                if (!visible.test(target.key())) candidates.add(target);
+            }
+        }
+        candidates.sort(null);
+        return superseded.getAsBoolean() ? null : candidates.stream().mapToLong(Target::key).toArray();
     }
 
     List<Target> unorderedStage(int detail) {

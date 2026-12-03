@@ -12,6 +12,30 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class LodTargetPlanTest {
     @Test
+    void warmsNearestHiddenTilesWithinRangeThatCanBeReusedWhenTurning() {
+        var projection = new Matrix4f().perspective(1.2f, 1.5f, 0.1f, 2048);
+        var view = new LodDemandView(4, 10, 12, 0, 32, 512, 1, new FrustumIntersection(projection));
+        var turned = new LodDemandView(view.x(), view.y(), view.z(), view.minY(), view.maxY(), view.radius(),
+                view.detailScaleSquared(), new FrustumIntersection(new Matrix4f(projection).rotateY((float) Math.PI)));
+        var visible = keys(LodTargetPlan.select(view, () -> false));
+        var nextVisible = keys(LodTargetPlan.select(turned, () -> false));
+        var warm = LodTargetPlan.offscreen(view, 128, visible::contains, () -> false);
+        var radial = view.omnidirectional(128);
+
+        boolean reusable = false;
+        double previous = -1;
+        for (long key : warm) {
+            assertFalse(visible.contains(key));
+            double distance = radial.visibleDistanceSquared(key);
+            assertTrue(Double.isFinite(distance) && distance >= previous);
+            previous = distance;
+            reusable |= nextVisible.contains(key);
+        }
+        assertTrue(reusable);
+        assertNull(LodTargetPlan.offscreen(view, 128, visible::contains, () -> true));
+    }
+
+    @Test
     void selectsOneDetailForEachVisibleAreaWithoutAncestors() {
         var view = new LodDemandView(-15.25, 20, -37.5, -64, 120, 352, 4, wideFrustum());
         var plan = LodTargetPlan.select(view, () -> false);

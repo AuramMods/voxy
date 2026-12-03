@@ -66,8 +66,10 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
             boolean complete = dimension.target() != null && count != null && !count.sampled()
                     && count.total() > 0 && count.covered() == count.total();
             var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
+            long dimensionThroughput = 0;
             for (var mode : Mode.values()) {
                 int completed = dimension.completed().getOrDefault(mode, 0);
+                dimensionThroughput += completed;
                 if (mode == Mode.PREMESH) reused += completed;
                 else generated += completed;
                 if (!complete && dimension.shows(mode)) {
@@ -90,6 +92,7 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
             }
 
             rows.append(activity);
+            appendEta(rows, count, dimensionThroughput, elapsed);
         }
 
         var header = new StringBuilder("Voxy Distant Gen ");
@@ -105,6 +108,7 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
         header.append(", ").append(rate(generated, elapsed));
         if (hasTargets && allAvailable) header.append(" (").append(remaining(total, compact)).append(')');
         if (reused != 0) header.append(", ").append(compactNumber(reused, compact)).append(" reused");
+        if (hasTargets && allAvailable) appendEta(header, total, generated + reused, elapsed);
         header.append(rows);
         if (!completedDimensions.isEmpty()) {
             header.append("\nCompleted ").append(compactNumber(completedColumns, compact))
@@ -143,5 +147,16 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
     private static String rate(long chunks, long elapsed) {
         double perSecond = chunks * 1_000_000_000.0 / elapsed;
         return String.format(Locale.ROOT, perSecond > 0 && perSecond < 1 ? "%.2f chunks/s" : "%.0f chunks/s", perSecond);
+    }
+
+    private static void appendEta(StringBuilder text, GenerationCoverage.Count count, long throughput, long elapsed) {
+        if (count == null || count.covered() >= count.total() || throughput <= 0 || elapsed <= 0) return;
+        long seconds = (long) ((count.total() - count.covered()) * (elapsed / 1_000_000_000.0) / throughput);
+        text.append(" (");
+        if (seconds >= 86_400) text.append(seconds / 86_400).append('d');
+        else if (seconds >= 3_600) text.append(seconds / 3_600).append('h');
+        else if (seconds >= 60) text.append(seconds / 60).append('m');
+        else text.append("<1m");
+        text.append(')');
     }
 }

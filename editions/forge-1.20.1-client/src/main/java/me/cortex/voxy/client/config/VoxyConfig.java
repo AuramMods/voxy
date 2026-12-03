@@ -38,6 +38,8 @@ public class VoxyConfig
     public static final int MAX_SHADER_SHADOW_DISTANCE = 1024;
     public static final int MAX_MESH_JOBS_PER_SECOND = 500;
     public static final int MAX_MESH_WARMUP_SECONDS = 60;
+    public static final int MAX_RENDER_PRESSURE = 4;
+    private static final int DEFAULT_RENDER_PRESSURE = 2;
     private static final float[] RENDER_QUALITY_SIZES = {1024, 768, 512, 256, 123, 64, 28};
     private static final Gson GSON = new GsonBuilder()
             .setFieldNamingPolicy(FieldNamingPolicy.LOWER_CASE_WITH_UNDERSCORES)
@@ -61,7 +63,8 @@ public class VoxyConfig
     public boolean adaptCloudDistance = true;
     public int cloudDistance = 0;
     public boolean dontUseSodiumBuilderThreads = false;
-    public int renderPressure = 2;
+    public int renderPressure = DEFAULT_RENDER_PRESSURE;
+    public int uncappedRenderPressure = MAX_RENDER_PRESSURE;
     public int meshJobsPerSecond = 50;
     public int meshWarmupSeconds = 10;
     public String leafLodMode = "balanced";
@@ -87,8 +90,19 @@ public class VoxyConfig
     public boolean useEnvironmentalFog = true;
 
     public int getRenderPressureLevel() {
-        if (this.renderPressure < 0 || this.renderPressure > 4) this.renderPressure = 2;
-        return this.renderPressure;
+        return pressureOrDefault(this.renderPressure, DEFAULT_RENDER_PRESSURE);
+    }
+
+    public int getUncappedRenderPressureLevel() {
+        return pressureOrDefault(this.uncappedRenderPressure, MAX_RENDER_PRESSURE);
+    }
+
+    public int getRenderPressureLevel(boolean uncapped) {
+        return uncapped ? this.getUncappedRenderPressureLevel() : this.getRenderPressureLevel();
+    }
+
+    private static int pressureOrDefault(int pressure, int defaultPressure) {
+        return pressure >= 0 && pressure <= MAX_RENDER_PRESSURE ? pressure : defaultPressure;
     }
 
     /** 将旧版细分值映射到设置页使用的七档渲染精度。 */
@@ -192,6 +206,8 @@ public class VoxyConfig
 
     public void sanitize() {
         this.sectionRenderDistance = clamp(this.sectionRenderDistance, 0.625f, 64.0f);
+        this.renderPressure = this.getRenderPressureLevel();
+        this.uncappedRenderPressure = this.getUncappedRenderPressureLevel();
         this.meshJobsPerSecond = clamp(this.meshJobsPerSecond, 0, MAX_MESH_JOBS_PER_SECOND);
         this.meshWarmupSeconds = clamp(this.meshWarmupSeconds, 0, MAX_MESH_WARMUP_SECONDS);
         this.shaderShadowDistance = clamp(this.shaderShadowDistance, 0, MAX_SHADER_SHADOW_DISTANCE);

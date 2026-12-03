@@ -243,7 +243,7 @@ public class VoxyRenderSystem {
                     maxSec = 7;
                 }
 
-                this.renderDistanceTracker = new RenderDistanceTracker(this.getTopLevelNodeProcessRate(),
+                this.renderDistanceTracker = new RenderDistanceTracker(TOP_LEVEL_NODE_PROCESS_RATE[this.getBuildPressure()],
                         minSec,
                         maxSec,
                         this.nodeManager::addTopLevel,
@@ -511,14 +511,15 @@ public class VoxyRenderSystem {
             if (me.cortex.voxy.client.network.ClientLodStream.isReadingLocalTerrain()) {
                 this.setRenderDistance(VoxyConfig.CONFIG.sectionRenderDistance);
             }
+            int pressure = this.getBuildPressure();
             if (this.directTerrain == null) {
-                this.renderDistanceTracker.setProcessRate(this.getTopLevelNodeProcessRate());
+                this.renderDistanceTracker.setProcessRate(TOP_LEVEL_NODE_PROCESS_RATE[pressure]);
                 while (this.renderDistanceTracker.setCenterAndProcess(viewport.cameraX, viewport.cameraZ)
                         && VoxyClient.isFrexActive());
             }
             TimingStatistics.H.start();
             //Done here as is allows less gl state resetup
-            do { this.modelService.tick(this.getModelBakeBudgetNanos()); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
+            do { this.modelService.tick(this.getModelBakeBudgetNanos(pressure)); } while (VoxyClient.isFrexActive() && !this.modelService.areQueuesEmpty());
             this.nodeManager.allowMeshRefreshes(viewport.cameraX, viewport.cameraY, viewport.cameraZ);
             this.renderGen.releaseReadyModels();
             TimingStatistics.H.stop();
@@ -563,18 +564,17 @@ public class VoxyRenderSystem {
         //TimingStatistics.I.stop();
     }
 
-    private long getModelBakeBudgetNanos() {
-        int pressure = VoxyConfig.CONFIG.getRenderPressureLevel();
+    private int getBuildPressure() {
+        return VoxyConfig.CONFIG.getRenderPressureLevel(this.isMeshPacingBypassed());
+    }
+
+    private long getModelBakeBudgetNanos(int pressure) {
         int fps = Minecraft.getInstance().getFps();
         if (fps <= 0) fps = 60;
         int renderTasks = this.renderGen.getTaskCount();
         if (fps < 40 || renderTasks > 1_000) return MODEL_BAKE_BUDGET_LOW_FPS[pressure];
         if (fps < 55 || renderTasks > 400) return MODEL_BAKE_BUDGET_BUSY[pressure];
         return MODEL_BAKE_BUDGET_IDLE[pressure];
-    }
-
-    private int getTopLevelNodeProcessRate() {
-        return TOP_LEVEL_NODE_PROCESS_RATE[VoxyConfig.CONFIG.getRenderPressureLevel()];
     }
 
     private void autoBalanceSubDivSize() {
