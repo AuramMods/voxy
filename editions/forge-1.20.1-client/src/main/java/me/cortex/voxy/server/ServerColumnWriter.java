@@ -13,6 +13,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.BooleanSupplier;
 
 /** Serializes dimension writes and coalesces section snapshots shared by ready premesh columns. */
@@ -24,16 +25,18 @@ final class ServerColumnWriter {
 
     private final WorldEngine world;
     private final LodSectionStorage storage;
+    private final ThreadPoolExecutor compression;
     private final ArrayDeque<Queued> pending = new ArrayDeque<>();
     private boolean draining;
 
-    ServerColumnWriter(WorldEngine world, LodSectionStorage storage) {
+    ServerColumnWriter(WorldEngine world, LodSectionStorage storage, ThreadPoolExecutor compression) {
         this.world = world;
         this.storage = storage;
+        this.compression = compression;
     }
 
     long[] commit(ServerChunkSnapshot.Prepared chunk, boolean missingOnly, BooleanSupplier stillCurrent) {
-        var changed = this.commitBatch(List.of(new Write(chunk, missingOnly, stillCurrent)));
+        var changed = this.commitBatch(List.of(new Write(chunk, missingOnly, stillCurrent)), false);
         return changed == null ? null : changed[0];
     }
 
@@ -61,7 +64,7 @@ final class ServerColumnWriter {
             }
 
             try {
-                var changed = this.commitBatch(batch.stream().map(Queued::write).toList());
+                var changed = this.commitBatch(batch.stream().map(Queued::write).toList(), true);
                 for (int index = 0; index < batch.size(); index++) {
                     var queued = batch.get(index);
                     if (changed != null) finish(queued, changed[index]);
@@ -79,7 +82,8 @@ final class ServerColumnWriter {
     private void retryIndividually(Queued queued) {
         var write = queued.write();
         try {
-            finish(queued, this.commit(write.chunk(), write.missingOnly(), write.stillCurrent()));
+            var changed = this.commitBatch(List.of(write), true);
+            finish(queued, changed == null ? null : changed[0]);
         } catch (RuntimeException | Error failure) {
             write.chunk().close();
             queued.completion().completeExceptionally(failure);
@@ -92,7 +96,7 @@ final class ServerColumnWriter {
     }
 
     /** Returns null for an invalidated batch, or null entries for columns skipped before mutation. */
-    private synchronized long[][] commitBatch(List<Write> writes) {
+    private synchronized long[][] commitBatch(List<Write> writes, boolean premesh) {
         var changed = new Long2ObjectOpenHashMap<WorldSection>();
         var changedForColumn = new long[writes.size()][];
         var columns = new LongArrayList(writes.size());
@@ -113,12 +117,15 @@ final class ServerColumnWriter {
             }
             if (columns.isEmpty()) return changedForColumn;
             var snapshots = changed.values().stream().map(LodSectionSnapshot::capture).toList();
-            committed = this.storage.commitColumns(columns.toLongArray(), snapshots, () -> {
+            BooleanSupplier stillCurrent = () -> {
                 for (int index = 0; index < writes.size(); index++) {
                     if (changedForColumn[index] != null && !writes.get(index).stillCurrent().getAsBoolean()) return false;
                 }
                 return true;
-            });
+            };
+            committed = premesh
+                    ? this.storage.commitPremeshedColumns(columns.toLongArray(), snapshots, stillCurrent, this.compression)
+                    : this.storage.commitColumns(columns.toLongArray(), snapshots, stillCurrent);
             return committed ? changedForColumn : null;
         } finally {
             this.world.setDirtyCallback(null);

@@ -35,6 +35,7 @@ import java.util.function.Supplier;
 /** Owns job and ticket lifetimes on the server tick thread. */
 final class ServerLodGenerator {
     private enum PointKind { PLAYER, SPAWN, TEAM_BASE }
+    private enum SaveScan { REPLAY_NEEDED, REPLAYING }
 
     private record Area(ServerLevel level, ChunkPos center, int radius) {}
 
@@ -87,6 +88,7 @@ final class ServerLodGenerator {
     private static final boolean TRACE = Boolean.getBoolean("voxy.traceServerLodJobs");
     private static final int MAX_DEFERRED_BACKFILLS = 4096;
     private static final int MAX_RETRIES_PER_SCAN = 2048;
+    private static final int MAX_SAVED_HINTS = 1024;
 
     private static final class Job {
         final Candidate target;
@@ -99,7 +101,7 @@ final class ServerLodGenerator {
         boolean backfill;
         boolean generated;
         boolean needsTicket;
-        boolean chunkyBackfill;
+        boolean savedHint;
 
         Job(Candidate target, ServerLodService.Dimension dimension, CompletableFuture<Lookup> lookup, int attempts,
                 boolean backfill) {
@@ -133,6 +135,8 @@ final class ServerLodGenerator {
     private final Map<Area, GenerationChunkCursor> premeshCursors = new LinkedHashMap<>();
     private final Set<Area> chunkyCompleted = new HashSet<>();
     private final Set<Area> overflowScans = new HashSet<>();
+    private final Map<Area, SaveScan> savedRescans = new HashMap<>();
+    private final Set<Column> savedHints = new LinkedHashSet<>();
     private final Map<Column, Job> active = new LinkedHashMap<>();
     private final Map<Column, Integer> deferredBackfills = new LinkedHashMap<>();
     private final Map<Column, Retry> retries = new HashMap<>();
@@ -191,8 +195,10 @@ final class ServerLodGenerator {
             this.premeshCursors.keySet().retainAll(retained);
             this.chunkyCompleted.retainAll(retained);
             this.overflowScans.retainAll(retained);
+            this.savedRescans.keySet().retainAll(retained);
             this.finishedBackgroundScans.retainAll(retained);
             this.deferredBackfills.keySet().removeIf(key -> !inScope(eligible, key));
+            this.savedHints.removeIf(key -> !inScope(eligible, key));
             this.examined.clear();
             this.previousEligible = eligible;
         }
@@ -239,8 +245,11 @@ final class ServerLodGenerator {
         this.ticketAnchors = ticketAnchors;
         this.parkUnissuedTickets(ticketAnchors);
         this.scheduleBackfills(foreground, backfillLimit - this.activeBackfills());
+        int availableBackfills = backfillLimit - this.activeBackfills();
+        this.scheduleSavedHints(eligible, (availableBackfills + 1) / 2);
         this.scheduleBackfills(eligible, backfillLimit - this.activeBackfills());
         this.scheduleSavedScans(eligible, backfillLimit - this.activeBackfills());
+        this.scheduleSavedHints(eligible, backfillLimit - this.activeBackfills());
         if (chunkyAnchor != null) {
             this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(), backfillLimit - this.activeBackfills());
         }
@@ -279,8 +288,37 @@ final class ServerLodGenerator {
             if (this.active.containsKey(key) || this.deferredBackfills.containsKey(key) || this.retries.containsKey(key)) {
                 continue;
             }
-            this.schedule(candidate, 0, true).chunkyBackfill = true;
+            this.schedule(candidate, 0, true).savedHint = true;
             slots--;
+        }
+    }
+
+    void chunkSaved(ServerLevel level, long position) {
+        var key = new Column(level.dimension(), position);
+        if (this.savedHints.contains(key)) return;
+        var active = this.active.get(key);
+        if (active != null && (active.ticket != null || active.write != null)) return;
+        for (var anchor : this.previousEligible) {
+            if (anchor.level() != level || !applies(anchor, key)) continue;
+            if (this.savedHints.size() < MAX_SAVED_HINTS) {
+                this.savedHints.add(key);
+                return;
+            }
+            this.savedRescans.put(anchor.scanKey(), SaveScan.REPLAY_NEEDED);
+        }
+    }
+
+    private void scheduleSavedHints(Set<Anchor> anchors, int available) {
+        var hints = this.savedHints.iterator();
+        for (int visits = 0; available > 0 && visits < 128 && hints.hasNext(); visits++) {
+            var key = hints.next();
+            if (this.active.containsKey(key)) continue;
+            hints.remove();
+            if (this.deferredBackfills.containsKey(key) || this.retries.containsKey(key)) continue;
+            var candidate = priorityAt(anchors, key);
+            if (candidate == null) continue;
+            this.schedule(candidate, 0, true).savedHint = true;
+            available--;
         }
     }
 
@@ -340,8 +378,21 @@ final class ServerLodGenerator {
         var scanAnchors = new LinkedHashSet<Anchor>();
         for (var anchor : anchors) {
             var area = anchor.scanKey();
+            var cursor = this.premeshCursors.get(area);
+            var rescan = this.savedRescans.get(area);
+            if (cursor == null || cursor.isExhausted()) {
+                if (rescan == SaveScan.REPLAY_NEEDED) {
+                    this.savedRescans.put(area, SaveScan.REPLAYING);
+                    this.premeshCursors.remove(area);
+                } else if (rescan == SaveScan.REPLAYING && cursor != null) {
+                    this.savedRescans.remove(area);
+                    rescan = null;
+                }
+            }
             if (this.chunkyCompleted.contains(area) || (this.overflowScans.contains(area)
-                    && this.cursor(anchor).isExhausted() && !this.hasUnresolvedTerrain(anchor))) scanAnchors.add(anchor);
+                    && this.cursor(anchor).isExhausted() && !this.hasUnresolvedTerrain(anchor)) || rescan != null) {
+                scanAnchors.add(anchor);
+            }
         }
         int[] visits = {128};
         while (available-- > 0) {
@@ -562,7 +613,7 @@ final class ServerLodGenerator {
                 this.write(job, () -> ServerChunkSnapshot.fromSaved(level, pos, result.saved()).orElseThrow());
             }
         } else if (job.backfill) {
-            if (this.generationOn && !job.chunkyBackfill) {
+            if (this.generationOn && !job.savedHint) {
                 this.retries.put(job.target.column(), new Retry(0, job.attempts, false));
             }
             return true;
@@ -828,6 +879,8 @@ final class ServerLodGenerator {
         this.baseSnapshot = null;
         if (this.chunky != null) this.chunky.unload(level);
         this.unloaded.add(level);
+        this.savedHints.removeIf(key -> key.dimension().equals(level.dimension()));
+        this.savedRescans.keySet().removeIf(area -> area.level() == level);
         this.active.values().stream().filter(job -> job.target.anchor().level() == level).forEach(Job::releaseTicket);
     }
 }

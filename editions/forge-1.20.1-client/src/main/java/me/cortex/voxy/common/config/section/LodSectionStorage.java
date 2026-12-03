@@ -20,7 +20,10 @@ import java.sql.DriverManager;
 import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongConsumer;
 import java.util.zip.Deflater;
@@ -317,7 +320,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     @Override
     public void saveSection(WorldSection section) {
-        this.write(null, java.util.List.of(LodSectionSnapshot.capture(section)), () -> true);
+        this.write(null, List.of(LodSectionSnapshot.capture(section)), () -> true, null);
     }
 
     public void commitColumn(long column, Collection<LodSectionSnapshot> sections) {
@@ -326,24 +329,46 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     /** Makes column coverage visible only with its LOD sections, after rechecking edits under the write lock. */
     public boolean commitColumns(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent) {
-        return this.write(columns, sections, stillCurrent);
+        return this.write(columns, sections, stillCurrent, null);
     }
 
-    private boolean write(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent) {
-        byte[][] data = new byte[sections.size()][];
-        int index = 0;
-        try {
-            if (data.length != 0) {
-                try (var encoder = new SectionEncoder()) {
-                    for (var section : sections) data[index++] = encoder.encode(section);
+    public boolean commitPremeshedColumns(long[] columns, List<LodSectionSnapshot> sections, BooleanSupplier stillCurrent,
+                                           ThreadPoolExecutor compression) {
+        return this.write(columns, sections, stillCurrent, compression);
+    }
+
+    private boolean write(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent,
+                          ThreadPoolExecutor compression) {
+        var ordered = List.copyOf(sections);
+        byte[][] data = new byte[ordered.size()][];
+        if (data.length != 0) {
+            int lanes = compression == null ? 1 : Math.min(data.length, compression.getCorePoolSize());
+            if (lanes == 1) {
+                encodeLane(ordered, data, 0, 1);
+            } else {
+                var tasks = new CompletableFuture<?>[lanes];
+                for (int lane = 0; lane < lanes; lane++) {
+                    int start = lane;
+                    tasks[lane] = CompletableFuture.runAsync(() -> encodeLane(ordered, data, start, lanes), compression);
                 }
+                CompletableFuture.allOf(tasks).join();
             }
+        }
+        try {
             synchronized (this) {
                 if (!stillCurrent.getAsBoolean()) return false;
-                this.writeTransaction(columns, sections, data, null);
+                this.writeTransaction(columns, ordered, data, null);
                 return true;
             }
-        } catch (SQLException | IOException ex) {
+        } catch (SQLException ex) {
+            throw storageFailure(ex);
+        }
+    }
+
+    private static void encodeLane(List<LodSectionSnapshot> sections, byte[][] data, int start, int stride) {
+        try (var encoder = new SectionEncoder()) {
+            for (int index = start; index < data.length; index += stride) data[index] = encoder.encode(sections.get(index));
+        } catch (IOException ex) {
             throw storageFailure(ex);
         }
     }

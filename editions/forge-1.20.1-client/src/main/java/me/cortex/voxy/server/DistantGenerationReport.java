@@ -4,6 +4,7 @@ import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 
 import java.text.NumberFormat;
+import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
@@ -51,6 +52,8 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
         boolean allAvailable = true;
         long generated = 0;
         long reused = 0;
+        long completedColumns = 0;
+        var completedDimensions = new ArrayList<String>();
         var rows = new StringBuilder();
         for (var dimension : this.dimensions) {
             var count = coverage.get(dimension.key());
@@ -60,6 +63,23 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
 
             String name = shortName(dimension.key());
             if (names.get(name) > 1) name = dimension.key().location().toString();
+            boolean complete = dimension.target() != null && count != null && !count.sampled()
+                    && count.total() > 0 && count.covered() == count.total();
+            var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
+            for (var mode : Mode.values()) {
+                int completed = dimension.completed().getOrDefault(mode, 0);
+                if (mode == Mode.PREMESH) reused += completed;
+                else generated += completed;
+                if (!complete && dimension.shows(mode)) {
+                    activity.add(mode.label + " " + rate(completed, elapsed));
+                }
+            }
+            if (complete) {
+                completedColumns += count.covered();
+                completedDimensions.add(name);
+                continue;
+            }
+
             rows.append("\n- ");
             if (count != null) rows.append(percent(count)).append(' ');
             rows.append(name);
@@ -69,15 +89,6 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
                 rows.append(pending ? ": coverage pending" : ": coverage unavailable");
             }
 
-            var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
-            for (var mode : Mode.values()) {
-                int completed = dimension.completed().getOrDefault(mode, 0);
-                if (mode == Mode.PREMESH) reused += completed;
-                else generated += completed;
-                if (dimension.shows(mode)) {
-                    activity.add(mode.label + " " + rate(completed, elapsed));
-                }
-            }
             rows.append(activity);
         }
 
@@ -94,7 +105,13 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
         header.append(", ").append(rate(generated, elapsed));
         if (hasTargets && allAvailable) header.append(" (").append(remaining(total, compact)).append(')');
         if (reused != 0) header.append(", ").append(compactNumber(reused, compact)).append(" reused");
-        return header.append(rows).toString();
+        header.append(rows);
+        if (!completedDimensions.isEmpty()) {
+            header.append("\nCompleted ").append(compactNumber(completedColumns, compact))
+                    .append(" (").append(completedDimensions.size()).append("): ")
+                    .append(String.join(", ", completedDimensions));
+        }
+        return header.toString();
     }
 
     private static String shortName(ResourceKey<Level> key) {

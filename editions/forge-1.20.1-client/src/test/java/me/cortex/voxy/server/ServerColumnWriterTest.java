@@ -25,6 +25,8 @@ import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
@@ -91,12 +93,12 @@ class ServerColumnWriterTest {
     @EnabledIfEnvironmentVariable(named = "VOXY_BENCH_PREMESH", matches = "1")
     void benchmarkAdjacentColumnWrites(@TempDir Path temp) throws Exception {
         for (int run = 0; run < 4; run++) {
-            for (boolean batch : new boolean[]{false, true}) {
-                try (var fixture = new Fixture(temp.resolve(run + "-" + batch + ".sqlite"))) {
+            for (int lanes : new int[]{0, 1, 4, 8}) {
+                try (var fixture = new Fixture(temp.resolve(run + "-" + lanes + ".sqlite"), Math.max(1, lanes))) {
                     var chunks = new ArrayList<ServerChunkSnapshot.Prepared>();
                     for (int index = 0; index < 96; index++) chunks.add(fixture.prepare(index % 12, index / 12, 24));
                     long elapsed;
-                    if (batch) {
+                    if (lanes != 0) {
                         try (var gate = new DrainGate(fixture)) {
                             for (var chunk : chunks) gate.submit(chunk, () -> true);
                             long start = System.nanoTime();
@@ -113,7 +115,8 @@ class ServerColumnWriterTest {
                         elapsed = System.nanoTime() - start;
                     }
                     for (var chunk : chunks) assertTrue(fixture.storage.hasColumn(chunk.position().toLong()));
-                    System.out.printf("%s: %.1f columns/s%n", batch ? "batched" : "individual", 96e9 / elapsed);
+                    System.out.printf("%s: %.1f columns/s%n", lanes == 0 ? "individual" : "batched, " + lanes + " lanes",
+                            96e9 / elapsed);
                 }
             }
         }
@@ -179,13 +182,19 @@ class ServerColumnWriterTest {
         final LodSectionStorage storage;
         final WorldEngine world;
         final ServerColumnWriter writer;
+        final ThreadPoolExecutor compression;
         final ArrayBlockingQueue<VoxelizedSection> buffers = new ArrayBlockingQueue<>(32);
         final ServerChunkSnapshot.Section template;
 
         Fixture(Path path) throws Exception {
+            this(path, 4);
+        }
+
+        Fixture(Path path, int lanes) throws Exception {
             this.storage = new LodSectionStorage(path);
             this.world = new WorldEngine(this.storage);
-            this.writer = new ServerColumnWriter(this.world, this.storage);
+            this.compression = new ThreadPoolExecutor(lanes, lanes, 0, TimeUnit.SECONDS, new LinkedBlockingQueue<>());
+            this.writer = new ServerColumnWriter(this.world, this.storage, this.compression);
             Holder<Biome> plains = Holder.Reference.createStandAlone(new HolderOwner<>() {}, Biomes.PLAINS);
             var biomeIds = new IdMapper<Holder<Biome>>();
             biomeIds.add(plains);
@@ -206,6 +215,7 @@ class ServerColumnWriterTest {
 
         @Override
         public void close() {
+            this.compression.shutdown();
             this.world.free();
         }
     }

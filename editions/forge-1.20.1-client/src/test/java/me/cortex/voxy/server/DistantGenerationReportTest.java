@@ -66,7 +66,38 @@ class DistantGenerationReportTest {
                 Voxy Distant Gen 65%, 123 chunks/s (1.1k chunks left), 1.3k reused
                 - 23% overworld: 770 chunks left (gen:c 123 chunks/s, premesh 0 chunks/s)
                 - 72% aether: 280 chunks left (premesh 22 chunks/s)
-                - 100% nether: 0 chunks left""", report.format(MINUTE, coverage, false));
+                Completed 1k (1): nether""", report.format(MINUTE, coverage, false));
+    }
+
+    @Test
+    void allCompletedDimensionsShareOneFooterWithoutChangingHeaderTotals() {
+        var report = new DistantGenerationReport(true, List.of(
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(CHUNKY, 120), Set.of()),
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(PREMESH, 30), Set.of()),
+                new DistantGenerationReport.Dimension(Level.NETHER, TARGET, Map.of(), Set.of())));
+        var coverage = Map.of(Level.OVERWORLD, new GenerationCoverage.Count(200_000, 200_000, false),
+                aether, new GenerationCoverage.Count(100_000, 100_000, false),
+                Level.NETHER, new GenerationCoverage.Count(95_000, 95_000, false));
+
+        assertEquals("""
+                Voxy Distant Gen 100%, 2 chunks/s (0 chunks left), 30 reused
+                Completed 395k (3): overworld, aether, nether""", report.format(MINUTE, coverage, false));
+    }
+
+    @Test
+    void keepsSampledAndUnavailableCoverageOutOfTheCompletedFooter() {
+        var report = new DistantGenerationReport(true, List.of(
+                new DistantGenerationReport.Dimension(aether, TARGET, Map.of(), Set.of()),
+                new DistantGenerationReport.Dimension(Level.OVERWORLD, TARGET, Map.of(), Set.of()),
+                new DistantGenerationReport.Dimension(Level.NETHER, TARGET, Map.of(), Set.of())));
+        var coverage = Map.of(aether, new GenerationCoverage.Count(2_000_000, 2_000_000, true),
+                Level.OVERWORLD, new GenerationCoverage.Count(1_000, 1_000, false));
+
+        assertEquals("""
+                Voxy Distant Gen coverage unavailable, 0 chunks/s
+                - ~100% aether: ~0 chunks left
+                - nether: coverage unavailable
+                Completed 1k (1): overworld""", report.format(MINUTE, coverage, false));
     }
 
     @Test

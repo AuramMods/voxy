@@ -50,11 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 @Mod.EventBusSubscriber(modid = "voxy", bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ServerLodService implements AutoCloseable {
     private static final boolean REPORT_SECTION_CACHE = Boolean.getBoolean("voxy.reportSectionCache");
-    record Dimension(WorldEngine world, LodSectionStorage storage, ServerColumnWriter writer) {
-        Dimension(WorldEngine world, LodSectionStorage storage) {
-            this(world, storage, new ServerColumnWriter(world, storage));
-        }
-    }
+    record Dimension(WorldEngine world, LodSectionStorage storage, ServerColumnWriter writer) {}
 
     private static volatile ServerLodService current;
 
@@ -68,6 +64,7 @@ public final class ServerLodService implements AutoCloseable {
     private final ArrayBlockingQueue<VoxelizedSection> voxelBuffers = new ArrayBlockingQueue<>(96);
     private final ThreadPoolExecutor worker;
     private final ThreadPoolExecutor premeshWorker;
+    private final ThreadPoolExecutor premeshCompression;
     private final ServerLodGenerator generator;
     private final ServerLodEdits edits;
     private final ServerLodStreams streams;
@@ -83,7 +80,9 @@ public final class ServerLodService implements AutoCloseable {
         if (Files.notExists(path)) Files.writeString(path, UUID.randomUUID().toString());
         this.worldId = UUID.fromString(Files.readString(path).trim());
         this.worker = newWorkerPool(this.config.chunkJobs(false), "Voxy server storage");
-        this.premeshWorker = newWorkerPool(this.config.get(ServerVoxyConfig.PREMESH_JOBS), "Voxy server premesh");
+        int premeshJobs = this.config.get(ServerVoxyConfig.PREMESH_JOBS);
+        this.premeshWorker = newWorkerPool(premeshJobs, "Voxy server premesh");
+        this.premeshCompression = newWorkerPool(premeshJobs, "Voxy premesh compression");
         this.generator = new ServerLodGenerator(this, this.worker, this.premeshWorker);
         this.edits = new ServerLodEdits(this, this.worker);
         this.streams = new ServerLodStreams(this, this.worker);
@@ -124,7 +123,8 @@ public final class ServerLodService implements AutoCloseable {
                 Files.createDirectories(path.getParent());
                 var storage = new LodSectionStorage(path);
                 try {
-                    return new Dimension(new WorldEngine(storage), storage);
+                    var world = new WorldEngine(storage);
+                    return new Dimension(world, storage, new ServerColumnWriter(world, storage, this.premeshCompression));
                 } catch (RuntimeException | Error ex) {
                     storage.close();
                     throw ex;
@@ -233,7 +233,12 @@ public final class ServerLodService implements AutoCloseable {
     @SubscribeEvent
     public static void onChunkSave(ChunkDataEvent.Save event) {
         if (event.getLevel() instanceof ServerLevel level && event.getChunk().getStatus() == ChunkStatus.FULL) {
-            chunkAvailable(level, event.getChunk().getPos().toLong());
+            var server = level.getServer();
+            var service = forServer(server);
+            if (service == null || !server.isSameThread()) return;
+            long position = event.getChunk().getPos().toLong();
+            service.edits.chunkAvailable(level, position);
+            service.generator.chunkSaved(level, position);
         }
     }
 
@@ -312,7 +317,9 @@ public final class ServerLodService implements AutoCloseable {
         boolean playersOnline = !service.generationPlayers().isEmpty();
         int jobs = service.config.chunkJobs(playersOnline);
         resizeWorkers(service.worker, jobs);
-        resizeWorkers(service.premeshWorker, service.config.get(ServerVoxyConfig.PREMESH_JOBS));
+        int premeshJobs = service.config.get(ServerVoxyConfig.PREMESH_JOBS);
+        resizeWorkers(service.premeshWorker, premeshJobs);
+        resizeWorkers(service.premeshCompression, premeshJobs);
         // AuramCore wraps this call to yield the generation budget during landing chunk delivery.
         service.generator.tick(playersOnline, jobs);
         service.streams.tick();
@@ -412,13 +419,16 @@ public final class ServerLodService implements AutoCloseable {
         try {
             boolean storageStopped = stopWorkers(this.worker);
             boolean premeshStopped = stopWorkers(this.premeshWorker);
-            if (!storageStopped || !premeshStopped) {
+            this.premeshCompression.shutdown();
+            boolean compressionStopped = stopWorkers(this.premeshCompression);
+            if (!storageStopped || !premeshStopped || !compressionStopped) {
                 Logger.warn("Voxy storage or premesh workers are still shutting down");
                 return;
             }
         } catch (InterruptedException ex) {
             this.worker.shutdownNow();
             this.premeshWorker.shutdownNow();
+            this.premeshCompression.shutdown();
             Thread.currentThread().interrupt();
             return;
         }
