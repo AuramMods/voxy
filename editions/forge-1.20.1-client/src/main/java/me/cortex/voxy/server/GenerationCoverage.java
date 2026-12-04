@@ -21,6 +21,11 @@ final class GenerationCoverage {
     record Target(Bounds bounds, List<Area> areas) {}
 
     record Bounds(int minX, int maxX, int minZ, int maxZ) {
+        boolean contains(Bounds other) {
+            return this.minX <= other.minX && this.maxX >= other.maxX
+                    && this.minZ <= other.minZ && this.maxZ >= other.maxZ;
+        }
+
         static Bounds of(WorldBorder border) {
             // Match WorldBorder.isWithinBounds(ChunkPos), which uses the first and last block coordinates.
             return new Bounds(firstChunk(border.getMinX()), lastChunk(border.getMaxX()),

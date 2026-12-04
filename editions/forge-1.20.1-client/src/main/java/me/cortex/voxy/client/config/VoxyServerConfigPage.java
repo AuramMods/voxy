@@ -43,6 +43,7 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
         var generation = OptionGroup.createBuilder()
                 .add(storage.checkbox("generation", ServerVoxyConfig.GENERATE))
                 .add(storage.slider("radius", ServerVoxyConfig.RADIUS, ServerVoxyConfig.MAX_RADIUS))
+                .add(storage.checkbox("layeredPriority", ServerVoxyConfig.LAYERED_PRIORITY))
                 .add(storage.slider("onlineJobs", ServerVoxyConfig.ONLINE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
                 .add(storage.slider("idleJobs", ServerVoxyConfig.IDLE_CHUNK_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS))
                 .add(storage.slider("premeshJobs", ServerVoxyConfig.PREMESH_JOBS, ServerVoxyConfig.MAX_CHUNK_JOBS));

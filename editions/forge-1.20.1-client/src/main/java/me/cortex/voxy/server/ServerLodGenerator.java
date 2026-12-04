@@ -52,12 +52,24 @@ final class ServerLodGenerator {
 
         Area scanKey() {
             // Share progress for identical terrain areas even when the scheduling priority changes.
-            return new Area(this.level, this.center, this.radius);
+            return this.scanKey(this.radius);
         }
 
-        ChunkyIdleGeneration.Target chunkyTarget() {
-            return new ChunkyIdleGeneration.Target(this.level, this.blockCenter.getX(), this.blockCenter.getZ(), this.radius,
+        Area scanKey(int radius) {
+            return new Area(this.level, this.center, radius);
+        }
+
+        ChunkyIdleGeneration.Target chunkyTarget(TerrainLayers layers) {
+            boolean layered = layers.radii().size() > 1;
+            int blockX = layered ? this.center.getMiddleBlockX() : this.blockCenter.getX();
+            int blockZ = layered ? this.center.getMiddleBlockZ() : this.blockCenter.getZ();
+            return new ChunkyIdleGeneration.Target(this.level, blockX, blockZ, this.radius, layers.previous(this.radius),
                     GenerationCoverage.Bounds.of(this.level.getWorldBorder()));
+        }
+
+        Anchor atRadius(int radius) {
+            return this.radius == radius ? this : new Anchor(this.level, this.center, radius, this.player,
+                    this.kind, this.foreground, this.blockCenter);
         }
 
         Anchor asForeground() {
@@ -143,6 +155,11 @@ final class ServerLodGenerator {
     private final Set<Area> finishedBackgroundScans = new HashSet<>();
     private Set<Anchor> previousEligible = Set.of();
     private Set<Anchor> previousPremeshEligible = Set.of();
+    private Map<Area, TerrainLayers.Step> terrainSteps = Map.of();
+    private Map<ServerLevel, GenerationCoverage.Bounds> terrainBounds = Map.of();
+    private TerrainLayers layers;
+    private Anchor chunkyAnchor;
+    private Set<ResourceKey<Level>> workingDimensions = Set.of();
     private PremeshPriority<ResourceKey<Level>> premeshPriority = new PremeshPriority<>(Set.of(), Set.of());
     private List<TeamBaseTracker.Base> baseSnapshot;
     private int baseRadius;
@@ -174,7 +191,11 @@ final class ServerLodGenerator {
         List<ServerPlayer> players = playersOnline ? this.service.generationPlayers() : List.of();
         boolean foregroundBusy = playersOnline && this.service.hasPendingPlayerChunks();
         boolean enabled = this.service.config().get(ServerVoxyConfig.GENERATE);
-        if (this.generationOn != enabled) {
+        var layers = TerrainLayers.create(this.service.config().get(ServerVoxyConfig.RADIUS),
+                this.service.config().get(ServerVoxyConfig.LAYERED_PRIORITY));
+        boolean layersChanged = !layers.equals(this.layers);
+        this.layers = layers;
+        if (this.generationOn != enabled || layersChanged) {
             this.generationOn = enabled;
             this.finishedBackgroundScans.clear();
             this.cursors.clear();
@@ -182,6 +203,7 @@ final class ServerLodGenerator {
             this.chunkyCompleted.clear();
             this.overflowScans.clear();
             this.examined.clear();
+            if (this.chunky != null) this.chunky.discard();
         }
 
         Set<Anchor> foreground = new LinkedHashSet<>();
@@ -192,27 +214,25 @@ final class ServerLodGenerator {
         Set<Anchor> premeshEligible = new LinkedHashSet<>(eligible);
         Set<ResourceKey<Level>> playerDimensions = this.collectPremeshPlayers(premeshEligible);
 
+        boolean layered = this.generationOn && layers.radii().size() > 1;
+        if (layered) this.refreshTerrainBounds(eligible);
         if (!this.previousEligible.equals(eligible)) {
-            var retained = new HashSet<Area>();
-            for (var anchor : eligible) retained.add(anchor.scanKey());
+            var retained = this.scanAreas(eligible, layered);
             this.cursors.keySet().retainAll(retained);
             this.chunkyCompleted.retainAll(retained);
             this.overflowScans.retainAll(retained);
             this.finishedBackgroundScans.retainAll(retained);
-            this.examined.clear();
+            if (!layered) this.examined.clear();
             this.previousEligible = eligible;
         }
         if (!this.previousPremeshEligible.equals(premeshEligible)) {
-            var retained = new HashSet<Area>();
-            for (var anchor : premeshEligible) retained.add(anchor.scanKey());
+            var retained = this.scanAreas(premeshEligible, layered);
             this.premeshCursors.keySet().retainAll(retained);
             this.savedRescans.keySet().retainAll(retained);
             this.deferredBackfills.keySet().removeIf(key -> !inScope(premeshEligible, key));
             this.savedHints.removeIf(key -> !inScope(premeshEligible, key));
             this.previousPremeshEligible = premeshEligible;
         }
-        for (var anchor : foreground) this.cursor(anchor);
-
         int backfillLimit = limit == 0 ? 0 : this.service.config().get(ServerVoxyConfig.PREMESH_JOBS);
         var readyBackfills = new HashMap<Column, Lookup>();
         this.active.entrySet().removeIf(entry -> {
@@ -225,6 +245,16 @@ final class ServerLodGenerator {
             }
         });
 
+        if (layered) {
+            this.terrainSteps = this.findTerrainSteps(eligible);
+            int frontier = TerrainLayers.frontier(this.terrainSteps.values());
+            foreground = this.atTerrainFrontier(foreground, frontier);
+            background = this.atTerrainFrontier(background, frontier);
+        } else {
+            this.terrainSteps = Map.of();
+            this.terrainBounds = Map.of();
+        }
+
         boolean useChunky = this.chunky != null && this.generationOn && this.service.config().get(ServerVoxyConfig.USE_CHUNKY);
         if (this.chunky != null) {
             this.chunky.tick(useChunky, playersOnline || limit == 0,
@@ -235,8 +265,7 @@ final class ServerLodGenerator {
         Anchor chunkyAnchor = null;
         if (!playersOnline && useChunky && limit > 0) {
             var next = IdleTerrainScheduler.select(background, this::needsChunkyTerrain,
-                    anchor -> this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING
-                            : this.chunky.generate(anchor.chunkyTarget()),
+                    this::generateWithChunky,
                     anchor -> this.chunkyCompleted.add(anchor.scanKey()));
             if (next == null) {
                 this.chunky.pause();
@@ -260,15 +289,18 @@ final class ServerLodGenerator {
         if (chunkyAnchor != null) {
             generating.add(chunkyAnchor.level().dimension());
         }
+        this.chunkyAnchor = chunkyAnchor;
+        this.workingDimensions = generating;
         this.premeshPriority = new PremeshPriority<>(playerDimensions, generating);
         if (backfillLimit > this.activeBackfills()) {
-            for (var tier : this.premeshPriority.group(premeshEligible, anchor -> anchor.level().dimension())) {
+            var scans = layered ? this.includeChunkyScans(premeshEligible) : premeshEligible;
+            for (var tier : this.premeshPriority.group(scans, anchor -> anchor.level().dimension())) {
                 if (tier.isEmpty()) continue;
                 if (backfillLimit <= this.activeBackfills()) break;
                 this.scheduleBackfills(tier, backfillLimit - this.activeBackfills(), readyBackfills);
                 this.scheduleSavedHints(tier, backfillLimit - this.activeBackfills());
-                if (chunkyAnchor != null && tier.contains(chunkyAnchor)) {
-                    this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(), backfillLimit - this.activeBackfills());
+                if (chunkyAnchor != null && tier.contains(chunkyAnchor.atRadius(this.baseRadius))) {
+                    this.importChunkyColumns(chunkyAnchor, chunkyAnchor.chunkyTarget(layers), backfillLimit - this.activeBackfills());
                 }
                 this.scheduleSavedScans(tier, backfillLimit - this.activeBackfills());
             }
@@ -294,6 +326,75 @@ final class ServerLodGenerator {
                     ? (int) Math.min(limit, Math.max(1L, this.ticketStartsPerTick * 2L)) : limit;
             this.issueTickets(ticketAnchors, visits, limit, this.ticketStartsPerTick);
         }
+    }
+
+    private Set<Area> scanAreas(Set<Anchor> anchors, boolean layered) {
+        var areas = new HashSet<Area>();
+        for (var anchor : anchors) {
+            areas.add(anchor.scanKey());
+            if (layered) {
+                for (int radius : this.layers.radii()) areas.add(anchor.scanKey(radius));
+            }
+        }
+        return areas;
+    }
+
+    private void refreshTerrainBounds(Set<Anchor> anchors) {
+        var bounds = new HashMap<ServerLevel, GenerationCoverage.Bounds>();
+        for (var anchor : anchors) {
+            bounds.computeIfAbsent(anchor.level(), level -> GenerationCoverage.Bounds.of(level.getWorldBorder()));
+        }
+        for (var entry : bounds.entrySet()) {
+            var level = entry.getKey();
+            var previous = this.terrainBounds.get(level);
+            if (previous == null || previous.contains(entry.getValue())) continue;
+            this.cursors.keySet().removeIf(area -> area.level() == level);
+            this.chunkyCompleted.removeIf(area -> area.level() == level);
+            this.finishedBackgroundScans.removeIf(area -> area.level() == level);
+            this.premeshCursors.keySet().removeIf(area -> area.level() == level);
+            this.examined.removeIf(column -> column.dimension().equals(level.dimension()));
+            if (this.chunky != null) this.chunky.unload(level);
+        }
+        this.terrainBounds = bounds;
+    }
+
+    private Map<Area, TerrainLayers.Step> findTerrainSteps(Set<Anchor> anchors) {
+        var steps = new LinkedHashMap<Area, TerrainLayers.Step>();
+        for (var anchor : anchors) {
+            steps.computeIfAbsent(anchor.scanKey(), ignored -> this.layers.firstPending(radius -> {
+                var area = anchor.scanKey(radius);
+                var cursor = this.cursors.get(area);
+                return (!this.chunkyCompleted.contains(area) && (cursor == null || !cursor.isExhausted()))
+                        || this.hasUnresolvedTerrain(anchor.atRadius(radius));
+            }));
+        }
+        return steps;
+    }
+
+    private Set<Anchor> atTerrainFrontier(Set<Anchor> anchors, int frontier) {
+        var selected = new LinkedHashSet<Anchor>();
+        if (frontier == TerrainLayers.Step.COMPLETE) return selected;
+        for (var anchor : anchors) {
+            if (this.terrainSteps.get(anchor.scanKey()).nextRadius() == frontier) selected.add(anchor.atRadius(frontier));
+        }
+        return selected;
+    }
+
+    private ChunkyIdleGeneration.Status generateWithChunky(Anchor anchor) {
+        var target = anchor.chunkyTarget(this.layers);
+        this.chunky.pauseUnless(target);
+        return this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING : this.chunky.generate(target);
+    }
+
+    private Set<Anchor> includeChunkyScans(Set<Anchor> anchors) {
+        var scans = new LinkedHashSet<>(anchors);
+        for (var anchor : anchors) {
+            for (int radius : this.layers.radii()) {
+                var pass = anchor.atRadius(radius);
+                if (this.chunkyCompleted.contains(pass.scanKey())) scans.add(pass);
+            }
+        }
+        return scans;
     }
 
     private void importChunkyColumns(Anchor anchor, ChunkyIdleGeneration.Target target, int slots) {
@@ -360,7 +461,8 @@ final class ServerLodGenerator {
     }
 
     private GenerationChunkCursor cursor(Anchor anchor) {
-        return this.cursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius()));
+        return this.cursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius(),
+                this.generationOn ? this.layers.previous(key.radius()) : 0));
     }
 
     private GenerationChunkCursor premeshCursor(Anchor anchor) {
@@ -512,7 +614,10 @@ final class ServerLodGenerator {
         int attempts = job.attempts + 1;
         boolean timedOut = failure instanceof ServerChunkTicket.TimedOut;
         long delay = timedOut ? Math.min(60, 10L << Math.min(attempts - 1, 3)) : Math.min(60, 1L << Math.min(attempts, 6));
-        this.retries.put(column, new Retry(System.nanoTime() + TimeUnit.SECONDS.toNanos(delay), attempts, job.backfill));
+        boolean needsTerrainScan = this.generationOn && this.layers.radii().size() > 1
+                && job.resumeTerrainScan && job.write == null;
+        this.retries.put(column, new Retry(System.nanoTime() + TimeUnit.SECONDS.toNanos(delay), attempts,
+                job.backfill && !needsTerrainScan));
         if (timedOut) {
             this.ticketTimeouts++;
             this.lastTicketTimeout = column.dimension().location() + " " + failure.getMessage();
@@ -550,6 +655,12 @@ final class ServerLodGenerator {
                 return nearest;
             }
             if (!backfill && currentJob != null && currentJob.backfill) currentJob.resumeTerrainScan = true;
+            if (!backfill && this.generationOn && this.layers.radii().size() > 1) {
+                var retry = this.retries.get(key);
+                if (retry != null && retry.backfill() && !this.examined.contains(key)) {
+                    this.retries.put(key, new Retry(retry.readyAt(), retry.attempts(), false));
+                }
+            }
             (backfill ? this.premeshCursor(nearest.anchor()) : this.cursor(nearest.anchor())).advance(nearest.position());
         }
         return null;
@@ -641,7 +752,8 @@ final class ServerLodGenerator {
                     this.deferredBackfills.put(job.target.column(), job.attempts);
                     readyBackfills.put(job.target.column(), result);
                 } else {
-                    this.overflowScans.add(job.target.anchor().scanKey());
+                    if (this.layers.radii().size() > 1) this.rescanSavedColumn(job.target.column());
+                    else this.overflowScans.add(job.target.anchor().scanKey());
                 }
                 return true;
             }
@@ -777,7 +889,7 @@ final class ServerLodGenerator {
             if (this.needsNativeTerrain(anchor)) return anchor;
 
             if (!this.finishedBackgroundScans.add(area)) continue;
-            if (this.chunky != null && !this.chunkyCompleted.contains(area)) this.chunky.forget(anchor.chunkyTarget());
+            if (this.chunky != null && !this.chunkyCompleted.contains(area)) this.chunky.forget(anchor.chunkyTarget(this.layers));
             String point = anchor.kind() == PointKind.SPAWN ? "spawn" : "team base";
             String finished = this.generationOn ? " terrain pass" : " saved-column discovery";
             Logger.info("Voxy finished idle " + point + finished + " in " + anchor.level().dimension().location()
@@ -787,9 +899,12 @@ final class ServerLodGenerator {
     }
 
     private boolean hasUnresolvedTerrain(Anchor anchor) {
-        return this.active.entrySet().stream().anyMatch(entry -> (!entry.getValue().backfill || entry.getValue().resumeTerrainScan)
-                && entry.getValue().write == null && applies(anchor, entry.getKey()))
+        return this.active.values().stream().anyMatch(job -> unresolvedTerrain(anchor, job))
                 || this.retries.entrySet().stream().anyMatch(entry -> !entry.getValue().backfill() && applies(anchor, entry.getKey()));
+    }
+
+    private static boolean unresolvedTerrain(Anchor anchor, Job job) {
+        return (!job.backfill || job.resumeTerrainScan) && job.write == null && applies(anchor, job.target.column());
     }
 
     private boolean hasNativeTicket(ServerLevel level) {
@@ -831,6 +946,7 @@ final class ServerLodGenerator {
     DistantGenerationReport report() {
         this.reportTicketTimeouts();
         var targets = this.generationTargets();
+        var layers = this.reportLayers();
         var focused = new ArrayList<Candidate>();
         if (this.generationOn) {
             for (var anchor : this.ticketAnchors) {
@@ -884,12 +1000,41 @@ final class ServerLodGenerator {
         order.addAll(this.completed.keySet());
         var dimensions = new ArrayList<DistantGenerationReport.Dimension>(order.size());
         for (var key : order) {
-            dimensions.add(new DistantGenerationReport.Dimension(key, targets.get(key),
+            dimensions.add(new DistantGenerationReport.Dimension(key, targets.get(key), layers.get(key),
                     Map.copyOf(this.completed.getOrDefault(key, Map.of())), Set.copyOf(modes.getOrDefault(key, Set.of()))));
         }
         var result = new DistantGenerationReport(this.generationOn, dimensions);
         this.completed.clear();
         return result;
+    }
+
+    private Map<ResourceKey<Level>, DistantGenerationReport.Layer> reportLayers() {
+        if (!this.generationOn || this.layers == null) return Map.of();
+        var steps = this.terrainSteps.isEmpty() ? this.findTerrainSteps(this.previousEligible) : this.terrainSteps;
+        var report = new HashMap<ResourceKey<Level>, DistantGenerationReport.Layer>();
+        var seen = new HashSet<Area>();
+        for (var anchor : this.previousEligible) {
+            if (!seen.add(anchor.scanKey())) continue;
+            var key = anchor.level().dimension();
+            var step = steps.get(anchor.scanKey());
+            GenerationCoverage.Count progress = null;
+            if (step.nextRadius() != TerrainLayers.Step.COMPLETE && this.workingDimensions.contains(key)) {
+                var pass = anchor.atRadius(step.nextRadius());
+                if (this.chunkyAnchor != null && this.chunkyAnchor.scanKey().equals(pass.scanKey())) {
+                    progress = this.chunky.progress(this.chunkyAnchor.chunkyTarget(this.layers));
+                } else if (this.ticketAnchors.stream().anyMatch(ticket -> ticket.scanKey().equals(pass.scanKey()))) {
+                    var cursor = this.cursors.get(pass.scanKey());
+                    if (cursor != null) {
+                        int unresolved = (int) (this.active.values().stream().filter(job -> unresolvedTerrain(pass, job)).count()
+                                + this.retries.entrySet().stream()
+                                .filter(entry -> !entry.getValue().backfill() && applies(pass, entry.getKey())).count());
+                        progress = cursor.progress(unresolved);
+                    }
+                }
+            }
+            report.merge(key, new DistantGenerationReport.Layer(step, progress), DistantGenerationReport.Layer::merge);
+        }
+        return report;
     }
 
     private void countCompleted(ResourceKey<Level> key, DistantGenerationReport.Mode mode, int count) {

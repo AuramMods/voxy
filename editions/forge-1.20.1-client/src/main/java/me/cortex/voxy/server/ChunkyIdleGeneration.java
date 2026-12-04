@@ -31,7 +31,7 @@ final class ChunkyIdleGeneration {
     enum Status { OWNED, COMPLETE, NATIVE, WAITING }
 
     private record Checkpoint(long count, long elapsed) {}
-    record Target(ServerLevel level, int x, int z, int radius, GenerationCoverage.Bounds bounds) {
+    record Target(ServerLevel level, int x, int z, int radius, int innerRadius, GenerationCoverage.Bounds bounds) {
         ResourceKey<Level> dimension() {
             return this.level.dimension();
         }
@@ -39,8 +39,12 @@ final class ChunkyIdleGeneration {
         boolean contains(long position) {
             int x = ChunkPos.getX(position);
             int z = ChunkPos.getZ(position);
-            return x >= this.bounds.minX() && x <= this.bounds.maxX()
-                    && z >= this.bounds.minZ() && z <= this.bounds.maxZ();
+            if (x < this.bounds.minX() || x > this.bounds.maxX() || z < this.bounds.minZ() || z > this.bounds.maxZ()) {
+                return false;
+            }
+            long dx = (long) x - (this.x >> 4);
+            long dz = (long) z - (this.z >> 4);
+            return this.innerRadius == 0 || dx * dx + dz * dz > (long) this.innerRadius * this.innerRadius;
         }
     }
 
@@ -141,6 +145,16 @@ final class ChunkyIdleGeneration {
         if (this.run == null || this.paused || this.run.complete()) return;
         this.paused = true;
         this.run.task.stop(false);
+    }
+
+    void pauseUnless(Target next) {
+        if (!next.equals(this.target)) this.pause();
+    }
+
+    GenerationCoverage.Count progress(Target requested) {
+        if (!requested.equals(this.target) || this.run == null) return null;
+        long total = this.run.task.getChunkIterator().total();
+        return total <= 0 ? null : new GenerationCoverage.Count(Math.min(this.run.task.getCount(), total), total, false);
     }
 
     Status generate(Target next) {

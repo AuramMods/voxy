@@ -18,6 +18,7 @@ public final class ServerVoxyConfig {
     public static final ForgeConfigSpec SPEC;
     public static final ForgeConfigSpec.BooleanValue GENERATE;
     public static final ForgeConfigSpec.IntValue RADIUS;
+    public static final ForgeConfigSpec.BooleanValue LAYERED_PRIORITY;
     public static final ForgeConfigSpec.IntValue ONLINE_CHUNK_JOBS;
     public static final ForgeConfigSpec.IntValue IDLE_CHUNK_JOBS;
     public static final ForgeConfigSpec.IntValue PREMESH_JOBS;
@@ -36,6 +37,8 @@ public final class ServerVoxyConfig {
                 .define("distantGeneration", true);
         RADIUS = builder.comment("Horizontal generation and streaming radius in Minecraft chunks.")
                 .defineInRange("radiusChunks", 256, 1, MAX_RADIUS);
+        LAYERED_PRIORITY = builder.comment("Generate smaller radii across all targets before expanding to the next radius.")
+                .define("layeredPriority", true);
         ONLINE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs across all dimensions with players online.")
                 .defineInRange("chunkJobs", 4, 1, MAX_CHUNK_JOBS);
         IDLE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs when no players are online.")
@@ -58,7 +61,7 @@ public final class ServerVoxyConfig {
                 .defineListAllowEmpty("spawnAnchors", List.<String>of(),
                         value -> value instanceof String entry && isSpawnAnchor(entry));
         SPEC = builder.build();
-        OPTIONS = List.of(GENERATE, RADIUS, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, PREMESH_JOBS, USE_CHUNKY,
+        OPTIONS = List.of(GENERATE, RADIUS, LAYERED_PRIORITY, ONLINE_CHUNK_JOBS, IDLE_CHUNK_JOBS, PREMESH_JOBS, USE_CHUNKY,
                 SINGLEPLAYER_IDLE_GENERATION, PLAYER_STREAM_RATE, SERVER_STREAM_RATE, SPAWN_DIMENSIONS, SPAWN_ANCHORS);
     }
 

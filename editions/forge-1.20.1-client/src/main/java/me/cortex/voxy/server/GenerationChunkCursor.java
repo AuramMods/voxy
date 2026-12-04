@@ -33,10 +33,19 @@ final class GenerationChunkCursor {
     private final ChunkPos center;
     private final NearChunkCursor source;
     private final List<NearChunkCursor.Candidate> pending = new ArrayList<>(LOOKAHEAD);
+    private int visited;
 
     GenerationChunkCursor(ChunkPos center, int radius) {
+        this(center, radius, 0);
+    }
+
+    GenerationChunkCursor(ChunkPos center, int radius, int innerRadius) {
         this.center = center;
-        this.source = new NearChunkCursor(center, radius);
+        this.source = new NearChunkCursor(center, radius, innerRadius);
+    }
+
+    GenerationCoverage.Count progress(int unresolved) {
+        return new GenerationCoverage.Count(Math.max(0, this.visited - unresolved), this.source.size(), false);
     }
 
     NearChunkCursor.Candidate peek(View view) {
@@ -64,6 +73,6 @@ final class GenerationChunkCursor {
     }
 
     void advance(ChunkPos position) {
-        this.pending.removeIf(candidate -> candidate.position().equals(position));
+        if (this.pending.removeIf(candidate -> candidate.position().equals(position))) this.visited++;
     }
 }

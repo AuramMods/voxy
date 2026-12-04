@@ -14,6 +14,8 @@
   "voxy.config.server.generation.tooltip": "Generate missing terrain. Saved chunks can still be converted to LODs when this is off. Apply updates the open singleplayer world and saves defaultconfigs/voxy-server.toml.",
   "voxy.config.server.radius": "Server LOD radius",
   "voxy.config.server.radius.tooltip": "Generation and streaming radius in chunks for singleplayer or a dedicated server using this config.",
+  "voxy.config.server.layeredPriority": "Layered Priority",
+  "voxy.config.server.layeredPriority.tooltip": "Finish each smaller generation radius around all players, bases, and spawns before expanding. Does not change the streaming radius.",
   "voxy.config.server.onlineJobs": "Online chunk jobs",
   "voxy.config.server.onlineJobs.tooltip": "Maximum simultaneous Voxy chunk jobs with players online. The singleplayer host counts as a player.",
   "voxy.config.server.idleJobs": "Idle chunk jobs",

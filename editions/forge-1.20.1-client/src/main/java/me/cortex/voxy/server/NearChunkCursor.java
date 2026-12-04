@@ -14,9 +14,10 @@ final class NearChunkCursor {
         final int maxX;
         int x;
 
-        Row(int z, int maxX) {
+        Row(int z, int minAbsX, int maxX) {
             this.z = z;
             this.maxX = maxX;
+            this.x = -minAbsX;
         }
 
         long distanceSquared() {
@@ -30,15 +31,33 @@ final class NearChunkCursor {
     }
 
     private final ChunkPos center;
+    private final int size;
     private final PriorityQueue<Row> rows = new PriorityQueue<>(Comparator
             .comparingLong(Row::distanceSquared).thenComparingInt(row -> row.x).thenComparingInt(row -> row.z));
 
     NearChunkCursor(ChunkPos center, int radius) {
+        this(center, radius, 0);
+    }
+
+    NearChunkCursor(ChunkPos center, int radius, int innerRadius) {
         this.center = center;
         long squared = (long) radius * radius;
+        long innerSquared = (long) innerRadius * innerRadius;
+        int columns = 0;
         for (int z = -radius; z <= radius; z++) {
-            this.rows.add(new Row(z, (int) Math.sqrt(squared - (long) z * z)));
+            long rowSquared = (long) z * z;
+            int maxX = (int) Math.sqrt(squared - rowSquared);
+            int minAbsX = innerRadius > 0 && rowSquared <= innerSquared
+                    ? (int) Math.sqrt(innerSquared - rowSquared) + 1 : 0;
+            if (minAbsX > maxX) continue;
+            this.rows.add(new Row(z, minAbsX, maxX));
+            columns += 2 * (maxX - minAbsX + 1) - (minAbsX == 0 ? 1 : 0);
         }
+        this.size = columns;
+    }
+
+    int size() {
+        return this.size;
     }
 
     Candidate peek() {

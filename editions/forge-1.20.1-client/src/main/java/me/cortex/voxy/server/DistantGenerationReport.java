@@ -25,7 +25,18 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
         }
     }
 
-    record Dimension(ResourceKey<Level> key, GenerationCoverage.Target target,
+    record Layer(TerrainLayers.Step step, GenerationCoverage.Count progress) {
+        Layer merge(Layer other) {
+            if (this.step.nextRadius() != other.step.nextRadius()) {
+                return this.step.nextRadius() < other.step.nextRadius() ? this : other;
+            }
+            if (this.progress == null) return other;
+            if (other.progress == null) return this;
+            return new Layer(this.step, this.progress.plus(other.progress));
+        }
+    }
+
+    record Dimension(ResourceKey<Level> key, GenerationCoverage.Target target, Layer layer,
                      Map<Mode, Integer> completed, Set<Mode> active) {
         boolean shows(Mode mode) {
             return this.completed.getOrDefault(mode, 0) > 0 || this.active.contains(mode);
@@ -66,33 +77,41 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
             boolean complete = dimension.target() != null && count != null && !count.sampled()
                     && count.total() > 0 && count.covered() == count.total();
             var activity = new StringJoiner(", ", " (", ")").setEmptyValue("");
-            long dimensionThroughput = 0;
+            long terrainThroughput = 0;
+            long premeshThroughput = 0;
             for (var mode : Mode.values()) {
                 int completed = dimension.completed().getOrDefault(mode, 0);
-                dimensionThroughput += completed;
-                if (mode == Mode.PREMESH) reused += completed;
-                else generated += completed;
+                if (mode == Mode.PREMESH) premeshThroughput += completed;
+                else terrainThroughput += completed;
                 if (!complete && dimension.shows(mode)) {
                     activity.add(mode.label + " " + rate(completed, elapsed));
                 }
             }
+            reused += premeshThroughput;
+            generated += terrainThroughput;
             if (complete) {
                 completedColumns += count.covered();
                 completedDimensions.add(name);
                 continue;
             }
 
-            rows.append("\n- ");
-            if (count != null) rows.append(percent(count)).append(' ');
-            rows.append(name);
-            if (count != null) {
-                rows.append(": ").append(remaining(count, compact));
-            } else if (dimension.target() != null) {
+            rows.append("\n- ").append(name);
+            var layer = dimension.layer();
+            if (layer != null) {
+                rows.append(": radius ").append(layer.step().completeRadius());
+                if (layer.progress() != null) {
+                    var progress = layer.progress();
+                    long percentage = progress.total() > 0 ? progress.covered() * 100 / progress.total() : 0;
+                    rows.append(" → ").append(layer.step().nextRadius()).append(" (")
+                            .append(Math.min(99, percentage)).append("%)");
+                }
+            } else if (count == null && dimension.target() != null) {
                 rows.append(pending ? ": coverage pending" : ": coverage unavailable");
             }
 
             rows.append(activity);
-            appendEta(rows, count, dimensionThroughput, elapsed);
+            if (layer != null && layer.progress() != null) appendEta(rows, layer.progress(), terrainThroughput, elapsed);
+            else appendEta(rows, count, premeshThroughput, elapsed);
         }
 
         var header = new StringBuilder("Voxy Distant Gen ");
@@ -106,7 +125,11 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
             header.append("idle");
         }
         header.append(", ").append(rate(generated, elapsed));
-        if (hasTargets && allAvailable) header.append(" (").append(remaining(total, compact)).append(')');
+        if (hasTargets && allAvailable) {
+            var numbers = NumberFormat.getIntegerInstance(Locale.US);
+            header.append(" (").append(total.sampled() ? "~" : "").append(numbers.format(total.covered()))
+                    .append(" / ").append(numbers.format(total.total())).append(" chunks ready)");
+        }
         if (reused != 0) header.append(", ").append(compactNumber(reused, compact)).append(" reused");
         if (hasTargets && allAvailable) appendEta(header, total, generated + reused, elapsed);
         header.append(rows);
@@ -133,11 +156,6 @@ record DistantGenerationReport(boolean enabled, List<Dimension> dimensions) {
         long rounded = Math.round(percent);
         return prefix + (rounded < 100 ? rounded + "%"
                 : String.format(Locale.ROOT, "%.2f%%", Math.min(99.99, percent)));
-    }
-
-    private static String remaining(GenerationCoverage.Count count, NumberFormat compact) {
-        long left = count.total() - count.covered();
-        return (count.sampled() ? "~" : "") + compactNumber(left, compact) + (left == 1 ? " chunk left" : " chunks left");
     }
 
     private static String compactNumber(long count, NumberFormat compact) {

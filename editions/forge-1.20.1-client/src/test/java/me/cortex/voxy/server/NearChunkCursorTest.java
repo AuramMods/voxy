@@ -52,6 +52,30 @@ class NearChunkCursorTest {
     }
 
     @Test
+    void outerPassVisitsOnlyNewColumnsInDistanceOrder() {
+        var center = new ChunkPos(-7, 11);
+        var disk = new NearChunkCursor(center, 46);
+        var ring = new NearChunkCursor(center, 46, 24);
+        var inner = new NearChunkCursor(center, 24);
+        var expected = new HashSet<ChunkPos>();
+        while (disk.peek() != null) {
+            if (disk.peek().distanceSquared() > 24 * 24) expected.add(disk.peek().position());
+            disk.advance();
+        }
+        assertEquals(disk.size() - inner.size(), ring.size());
+        assertEquals(expected.size(), ring.size());
+        long previous = 24 * 24;
+        while (ring.peek() != null) {
+            var next = ring.peek();
+            assertTrue(expected.remove(next.position()));
+            assertTrue(next.distanceSquared() >= previous);
+            previous = next.distanceSquared();
+            ring.advance();
+        }
+        assertTrue(expected.isEmpty());
+    }
+
+    @Test
     void generationFollowsTheLookDirectionWithoutSkippingNearerBands() {
         var center = new ChunkPos(-11, 24);
         var cursor = new GenerationChunkCursor(center, 6);

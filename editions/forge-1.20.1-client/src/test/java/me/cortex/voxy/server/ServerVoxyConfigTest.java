@@ -18,6 +18,14 @@ class ServerVoxyConfigTest {
         assertEquals(7, config.getInt("chunkJobs"));
         assertEquals(4, config.getInt("idleChunkJobs"));
         assertEquals(8, config.getInt("premeshJobs"));
+        assertTrue(config.<Boolean>get("layeredPriority"));
+    }
+
+    @Test
+    void keepsLayeredPriorityDisabledIfConfigured() {
+        var config = TomlFormat.instance().createParser().parse("layeredPriority = false");
+        ServerVoxyConfig.SPEC.correct(config);
+        assertFalse(config.<Boolean>get("layeredPriority"));
     }
 
     @Test
