@@ -8,6 +8,7 @@ import com.mojang.blaze3d.systems.RenderSystem;
 
 import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.VoxyClient;
+import me.cortex.voxy.client.compat.MenuTerrainVisibility;
 import me.cortex.voxy.client.compat.DynamicFpsCompat;
 import me.cortex.voxy.client.compat.JustZoomCompat;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
@@ -30,6 +31,7 @@ import me.cortex.voxy.client.core.rendering.section.IUsesMeshlets;
 import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRenderer;
 import me.cortex.voxy.client.core.rendering.section.backend.mdic.MDICSectionRenderer;
 import me.cortex.voxy.client.core.rendering.section.backend.mdic.MDICViewport;
+import me.cortex.voxy.client.core.rendering.ShadowDepthCache;
 import me.cortex.voxy.client.core.rendering.ShadowRenderState;
 import me.cortex.voxy.client.core.rendering.section.geometry.BasicSectionGeometryData;
 import me.cortex.voxy.client.core.rendering.section.geometry.IGeometryData;
@@ -87,6 +89,7 @@ public class VoxyRenderSystem {
     private GlFramebuffer shadowFramebuffer;
     private int shadowDepthTexture;
     private MDICViewport shadowViewport;
+    private ShadowDepthCache shadowDepthCache;
 
     private final ViewportSelector<?> viewportSelector;
 
@@ -124,6 +127,8 @@ public class VoxyRenderSystem {
                 && (living.hasEffect(net.minecraft.world.effect.MobEffects.BLINDNESS)
                 || living.hasEffect(net.minecraft.world.effect.MobEffects.DARKNESS));
     }
+
+    private volatile VoxyLpvVolume lpvVolume;
 
     private static AbstractSectionRenderer.Factory<?,? extends IGeometryData> getRenderBackendFactory() {
         //TODO: need todo a thing where selects optimal section render based on if supports the pipeline and geometry data type
@@ -172,7 +177,11 @@ public class VoxyRenderSystem {
                 this.nodeCleaner = new NodeCleaner(this.nodeManager);
                 this.traversal = new HierarchicalOcclusionTraverser(this.nodeManager, this.nodeCleaner, this.renderGen);
 
-                world.setDirtyCallback(this.nodeManager::worldEvent);
+                world.setDirtyCallback((section, flags, neighbors) -> {
+                    this.nodeManager.worldEvent(section, flags, neighbors);
+                    var volume = this.lpvVolume;
+                    if (volume != null && section.lvl == 0) volume.invalidate();
+                });
 
                 world.getMapper().setBiomeCallback(this.modelService::addBiome);
 
@@ -187,6 +196,9 @@ public class VoxyRenderSystem {
 
             var sectionRenderer = backendFactory.create(this.pipeline, this.modelService.getStore(), this.geometryData);
             this.pipeline.setSectionRenderer(sectionRenderer);
+            if (sectionRenderer instanceof MDICSectionRenderer renderer && renderer.getShadowBoundsPatch() != null) {
+                this.nodeManager.trackShadowChanges();
+            }
             this.viewportSelector = new ViewportSelector<>(sectionRenderer::createViewport);
 
             {
@@ -291,7 +303,7 @@ public class VoxyRenderSystem {
     public void renderShadowCasters(Matrix4fc projection, Matrix4fc modelView, double cameraX, double cameraY,
                                     double cameraZ, float shadowDistance, int depthTexture, int resolution) {
         if (this.shadowTerrainCoverage == null) return;
-        if (visionEffectPresent()) return;
+        if (MenuTerrainVisibility.isHidden() || visionEffectPresent()) return;
         if (!(this.pipeline.sectionRenderer instanceof MDICSectionRenderer renderer)) return;
 
         ShadowRenderState.run(() -> {
@@ -317,9 +329,16 @@ public class VoxyRenderSystem {
                 this.shadowDepthTexture = depthTexture;
             }
             this.shadowTerrainCoverage.upload(viewport, true);
-            this.traversal.doTraversal(viewport);
             glBindFramebuffer(GL_DRAW_FRAMEBUFFER, this.shadowFramebuffer.id);
             glViewport(0, 0, resolution, resolution);
+            if (renderer.getShadowBoundsPatch() != null
+                    && !Boolean.getBoolean("voxy.debug.disableShadowCache")) {
+                if (this.shadowDepthCache == null) this.shadowDepthCache = new ShadowDepthCache(this.properties);
+                if (this.shadowDepthCache.draw(viewport, depthTexture, this.shadowFramebuffer,
+                        this.nodeManager.trackShadowChanges(), this.shadowTerrainCoverage.getRevision(),
+                        this.modelService.factory.getAtlasRevision(), renderer, renderer.getShadowBoundsPatch(), this.traversal)) return;
+            }
+            this.traversal.doTraversal(viewport);
             renderer.renderShadowCasters(viewport);
         });
     }
@@ -628,6 +647,7 @@ public class VoxyRenderSystem {
     private void releaseResources(ExceptionCleanup cleanup, GlBuffer borrowedGeometry) {
         boolean interrupted = Thread.interrupted();
         try {
+            if (this.lpvVolume != null) cleanup.run(this.lpvVolume::close);
             cleanup.run(() -> this.worldIn.setDirtyCallback(null));
             cleanup.run(() -> this.worldIn.getMapper().setBiomeCallback(null));
             cleanup.run(() -> this.worldIn.getMapper().setStateCallback(null));
@@ -643,6 +663,7 @@ public class VoxyRenderSystem {
             cleanup.run(() -> DownloadStream.INSTANCE.flushWaitClear());
             if (this.shadowFramebuffer != null) cleanup.run(this.shadowFramebuffer::free);
             if (this.shadowViewport != null) cleanup.run(this.shadowViewport::delete);
+            if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
             if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
             if (this.nearTerrainCoverage != null) cleanup.run(this.nearTerrainCoverage::free);
             if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
@@ -655,6 +676,11 @@ public class VoxyRenderSystem {
         } finally {
             if (interrupted) Thread.currentThread().interrupt();
         }
+    }
+
+    public VoxyLpvVolume getLpvVolume() {
+        if (this.lpvVolume == null) this.lpvVolume = new VoxyLpvVolume(this.worldIn);
+        return this.lpvVolume;
     }
 
     public WorldEngine getEngine() {

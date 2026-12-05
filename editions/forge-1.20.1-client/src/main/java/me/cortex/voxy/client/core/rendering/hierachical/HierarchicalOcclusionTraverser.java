@@ -20,6 +20,7 @@ import me.cortex.voxy.common.world.WorldEngine;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.List;
+import java.util.function.Consumer;
 
 import static me.cortex.voxy.client.core.util.NativeUniforms.writeNative;
 import static me.cortex.voxy.client.core.rendering.util.PrintfDebugUtil.PRINTF_processor;
@@ -192,7 +193,7 @@ public class HierarchicalOcclusionTraverser {
         }
     }
 
-    private void uploadUniform(Viewport<?> viewport) {
+    private int uploadUniform(Viewport<?> viewport) {
         long ptr = UploadStream.INSTANCE.upload(this.uniformBuffer, 0, 1024);
 
         writeNative(ptr, viewport.MVP); ptr += 4*4*4;
@@ -218,14 +219,12 @@ public class HierarchicalOcclusionTraverser {
         //VisibilityId
         MemoryUtil.memPutInt(ptr, this.nodeCleaner.visibilityId); ptr += 4;
 
-        {
-            final double TARGET_COUNT = 4000;//TODO: make this configurable, or at least dynamically computed based on throughput rate of mesh gen
-            double iFillness = Math.max(0, (TARGET_COUNT - this.meshGen.getTaskCount()) / TARGET_COUNT);
-            iFillness = Math.pow(iFillness, 2);
-            final int requestSize = (int) Math.ceil(iFillness * MAX_REQUEST_QUEUE_SIZE);
-            int limit = viewport.isShadowPass() ? 32 : MAX_REQUEST_QUEUE_SIZE;
-            MemoryUtil.memPutInt(ptr, Math.max(0, Math.min(limit, requestSize))); ptr += 4;
-        }
+        final double targetCount = 4000;
+        double available = Math.max(0, (targetCount - this.meshGen.getTaskCount()) / targetCount);
+        int requestSize = (int) Math.ceil(available * available * MAX_REQUEST_QUEUE_SIZE);
+        int limit = viewport.isShadowPass() ? 32 : MAX_REQUEST_QUEUE_SIZE;
+        int requestBudget = Math.min(limit, requestSize);
+        MemoryUtil.memPutInt(ptr, requestBudget); ptr += 4;
 
         //Put the render distance here so that it can generate a correct circle, TODO: make it not top level section sized
         float lodRadius = me.cortex.voxy.client.network.ClientLodStream.clampRadius(VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
@@ -233,8 +232,7 @@ public class HierarchicalOcclusionTraverser {
         MemoryUtil.memPutFloat(ptr, radius * radius); ptr += 4;
         MemoryUtil.memPutInt(ptr, viewport.isShadowPass() ? 1 : 0); ptr += 4;
         MemoryUtil.memPutFloat(ptr, (float) viewport.getLodDistanceScaleSquared(VoxyConfig.CONFIG.subDivisionSize));
-
-
+        return requestBudget;
     }
 
     private void bindings(Viewport<?> viewport) {
@@ -261,8 +259,16 @@ public class HierarchicalOcclusionTraverser {
         this.nodeManager.updateRefinementView(RefinementView.capture(viewport, VoxyConfig.CONFIG.subDivisionSize));
     }
 
+    public boolean needsShadowVisibilityRefresh() {
+        return this.nodeCleaner.shouldCleanGeometry();
+    }
+
     public void doTraversal(Viewport<?> viewport) {
-        this.uploadUniform(viewport);
+        this.doTraversal(viewport, null);
+    }
+
+    public void doTraversal(Viewport<?> viewport, Consumer<Boolean> requestScanComplete) {
+        int requestBudget = this.uploadUniform(viewport);
         //UploadStream.INSTANCE.commit(); //Done inside traversal
 
         this.traversal.bind();
@@ -283,7 +289,7 @@ public class HierarchicalOcclusionTraverser {
         //Traverse
         this.traverseInternal();
 
-        this.downloadRequestQueue(viewport.isShadowPass());
+        this.downloadRequestQueue(viewport.isShadowPass(), requestBudget == 0 ? null : requestScanComplete);
 
         if (RenderStatistics.enabled) {
             DownloadStream.INSTANCE.download(this.statisticsBuffer, down->{
@@ -371,17 +377,19 @@ public class HierarchicalOcclusionTraverser {
     }
 
 
-    private void downloadRequestQueue(boolean shadowPass) {
+    private void downloadRequestQueue(boolean shadowPass, Consumer<Boolean> requestScanComplete) {
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        DownloadStream.INSTANCE.download(this.queueMetaBuffer, QUEUE_META_BYTES, REQUEST_BYTES,
-                (ptr, size) -> this.forwardDownloadResult(ptr, shadowPass));
+        DownloadStream.INSTANCE.download(this.queueMetaBuffer, QUEUE_META_BYTES, REQUEST_BYTES, (ptr, size) -> {
+            boolean empty = this.forwardDownloadResult(ptr, shadowPass);
+            if (requestScanComplete != null) requestScanComplete.accept(empty);
+        });
     }
 
-    private void forwardDownloadResult(long ptr, boolean shadowPass) {
+    private boolean forwardDownloadResult(long ptr, boolean shadowPass) {
         int count = MemoryUtil.memGetInt(ptr);ptr += 8;//its 8 since we need to skip the second value (which is empty)
         if (count < 0 || count > 50000) {
             Logger.error(new IllegalStateException("Count unexpected extreme value: " + count + " things may get weird"));
-            return;
+            return false;
         }
         // The atomic counter can exceed the queue capacity. The shader bounds the payload writes.
         count = Math.min(count, MAX_REQUEST_QUEUE_SIZE);
@@ -391,6 +399,7 @@ public class HierarchicalOcclusionTraverser {
             MemoryUtil.memPutInt(requests.address, count);
             this.nodeManager.submitRequestBatch(requests, shadowPass);
         }
+        return count == 0;
     }
 
     public GlBuffer getNodeBuffer() {
