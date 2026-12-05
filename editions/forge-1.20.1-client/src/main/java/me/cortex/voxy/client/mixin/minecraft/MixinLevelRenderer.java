@@ -27,6 +27,7 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
     @Shadow private @Nullable ClientLevel level;
     @Unique private VoxyRenderSystem renderer;
     @Unique private LocalLodTerrain voxy$localTerrain;
+    @Unique private boolean voxy$seasonalChunkRefresh;
 
     @Override
     public VoxyRenderSystem voxy$getRenderSystem() {
@@ -35,10 +36,23 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
 
     @Inject(method = "allChanged()V", at = @At("RETURN"))
     private void voxy$reloadVoxyRenderer(CallbackInfo ci) {
+        // Keep cached LOD meshes and tints until Voxy is next initialized.
+        if (this.voxy$seasonalChunkRefresh && this.renderer != null) return;
         me.cortex.voxy.client.compat.LodPipelineHooks.onResourceReload();
         this.voxy$shutdownRenderer();
         if (this.level != null) {
             this.voxy$createRenderer();
+        }
+    }
+
+    @Override
+    public void voxy$runSeasonalChunkRefresh(Runnable refresh) {
+        boolean previous = this.voxy$seasonalChunkRefresh;
+        this.voxy$seasonalChunkRefresh = true;
+        try {
+            refresh.run();
+        } finally {
+            this.voxy$seasonalChunkRefresh = previous;
         }
     }
 

@@ -18,6 +18,7 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
     private boolean nvidiumInstalled;
     private boolean irisInstalled;
     private boolean createInstalled;
+    private boolean sereneSeasonsInstalled;
 
     @Override
     public void onLoad(String mixinPackage) {
@@ -34,6 +35,7 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
         nvidiumInstalled = loadingMods.getModFileById("nvidium") != null;
         irisInstalled = loadingMods.getModFileById("iris") != null || loadingMods.getModFileById("oculus") != null;
         createInstalled = loadingMods.getModFileById("create") != null;
+        sereneSeasonsInstalled = loadingMods.getModFileById("sereneseasons") != null;
     }
 
     @Override
@@ -46,6 +48,7 @@ public class ClientVoxyMixinPlugin implements IMixinConfigPlugin {
 
         List<String> mixins = new ArrayList<>();
         if (seedGenCompatible) mixins.add(SeedGenBootstrap.MIXIN);
+        if (sereneSeasonsInstalled) mixins.add("sereneseasons.MixinSeasonHandlerClient");
         if (valkyrienSkiesInstalled && !nvidiumInstalled) {
             mixins.add("sodium.MixinSodiumWorldRendererVS");
         } else {

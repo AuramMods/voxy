@@ -5,3 +5,7 @@
 /run/
 /out/
 /logs/
+
+editions/.DS_Store
+
+.DS_Store
