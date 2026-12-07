@@ -37,10 +37,15 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
         add(dirty, x0, y0, 0, x1 - x0, y1 - y0, z0);
         add(dirty, x0, y0, z1, x1 - x0, y1 - y0, side - z1);
 
+        // Compare contiguous rows first. Only bands with differences need individual brick tests.
+        ShortBuffer oldView = previous.duplicate();
+        ShortBuffer newView = next.duplicate();
+        int offset = dx + side * (dy + side * dz);
         for (int z = z0; z < z1; z += BRICK) {
             int endZ = Math.min(z + BRICK, z1);
             for (int y = y0; y < y1; y += BRICK) {
                 int endY = Math.min(y + BRICK, y1);
+                if (bandMatches(oldView, newView, side, offset, x0, x1, y, endY, z, endZ)) continue;
                 int dirtyStart = -1;
                 for (int x = x0; x < x1; x += BRICK) {
                     int endX = Math.min(x + BRICK, x1);
@@ -71,6 +76,28 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
             copies = retained;
         }
         return new LpvUploadPlan(false, List.copyOf(copies), List.copyOf(dirty));
+    }
+
+    private static boolean bandMatches(ShortBuffer oldView, ShortBuffer newView, int side, int offset,
+                                       int x0, int x1, int y0, int y1, int z0, int z1) {
+        for (int z = z0; z < z1; z++) {
+            int base = z * side * side;
+            if (x1 - x0 == side) {
+                if (!rangeMatches(oldView, newView, base + y0 * side, base + y1 * side, offset)) return false;
+            } else {
+                for (int y = y0; y < y1; y++) {
+                    int row = base + y * side;
+                    if (!rangeMatches(oldView, newView, row + x0, row + x1, offset)) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private static boolean rangeMatches(ShortBuffer oldView, ShortBuffer newView, int start, int end, int offset) {
+        oldView.limit(end + offset).position(start + offset);
+        newView.limit(end).position(start);
+        return oldView.mismatch(newView) < 0;
     }
 
     private static void subtract(ArrayList<Box> boxes, Box area, Box removed) {
