@@ -44,6 +44,7 @@ final class ServerLodEdits {
         int lastAt;
         int retryAt;
         int unavailableDelay;
+        boolean requireCachedColumn;
         boolean readingSaved;
         boolean waitingForFreshChunk;
         long writingStamp;
@@ -148,11 +149,27 @@ final class ServerLodEdits {
         }
     }
 
-    void markDirty(ServerLevel level, long position, int now) {
+    void foldedNeighborChanged(ServerLevel level, long position, int now) {
+        // A burst of block updates can invalidate the same remote column thousands of times in one tick.
+        boolean unloaded = level.getChunkSource().getChunkNow(ChunkPos.getX(position), ChunkPos.getZ(position)) == null;
+        this.markDirty(level, position, now, unloaded);
+    }
+
+    private void markDirty(ServerLevel level, long position, int now) {
+        this.markDirty(level, position, now, false);
+    }
+
+    private void markDirty(ServerLevel level, long position, int now, boolean requireCachedColumn) {
         var column = new Column(level, position);
         var edit = this.pending.get(column);
-        if (edit == null) this.pending.put(column, new Pending(now));
-        else edit.changed(now);
+        if (edit == null) {
+            edit = new Pending(now);
+            edit.requireCachedColumn = requireCachedColumn;
+            this.pending.put(column, edit);
+        } else {
+            edit.requireCachedColumn &= requireCachedColumn;
+            edit.changed(now);
+        }
     }
 
     void lightChanged(ServerLevel level, long position) {
@@ -294,18 +311,30 @@ final class ServerLodEdits {
         var dimension = this.service.dimension(column.level);
         long stamp = edit.stamp;
         edit.writingStamp = stamp;
-        CompletableFuture<Optional<ServerChunkSnapshot>> snapshot;
+        edit.readingSaved = chunk == null;
         if (chunk != null) {
-            snapshot = CompletableFuture.completedFuture(Optional.of(ServerChunkSnapshot.fromLive(column.level, chunk)));
+            var snapshot = ServerChunkSnapshot.fromLive(column.level, chunk);
             edit.unavailableDelay = 0;
+            edit.write = this.writeSnapshot(dimension, edit, stamp, CompletableFuture.completedFuture(Optional.of(snapshot)));
         } else {
             var position = new ChunkPos(column.position);
             var map = (AccessorChunkMap) column.level.getChunkSource().chunkMap;
-            snapshot = map.voxy$readSavedChunk(position).thenApplyAsync(saved ->
-                    saved.flatMap(tag -> ServerChunkSnapshot.fromSaved(column.level, position, tag)), this.worker);
+            var needed = edit.requireCachedColumn
+                    ? CompletableFuture.supplyAsync(() -> dimension.storage().hasColumn(column.position), this.worker)
+                    : CompletableFuture.completedFuture(true);
+            edit.write = needed.thenCompose(refresh -> {
+                if (!refresh) return CompletableFuture.completedFuture(new WriteResult(new long[0], false));
+                var snapshot = map.voxy$readSavedChunk(position).thenApplyAsync(saved ->
+                        saved.flatMap(tag -> ServerChunkSnapshot.fromSaved(column.level, position, tag)), this.worker);
+                return this.writeSnapshot(dimension, edit, stamp, snapshot);
+            });
         }
-        edit.readingSaved = chunk == null;
-        edit.write = snapshot.thenApplyAsync(data -> {
+        this.inFlight++;
+    }
+
+    private CompletableFuture<WriteResult> writeSnapshot(ServerLodService.Dimension dimension, Pending edit, long stamp,
+            CompletableFuture<Optional<ServerChunkSnapshot>> snapshot) {
+        return snapshot.thenApplyAsync(data -> {
             if (edit.stamp != stamp || edit.relit.get()) return WriteResult.SUPERSEDED;
             if (data.isEmpty()) return WriteResult.UNAVAILABLE;
             try (var prepared = this.service.voxelize(data.orElseThrow(), dimension)) {
@@ -313,6 +342,5 @@ final class ServerLodEdits {
                 return changed == null ? WriteResult.SUPERSEDED : new WriteResult(changed, false);
             }
         }, this.worker);
-        this.inFlight++;
     }
 }

@@ -205,12 +205,8 @@ public final class ServerLodService implements AutoCloseable {
         if (service != null && level.getServer().isSameThread()) {
             service.edits.blockChanged(level, new ChunkPos(position));
             var images = PlanetSectionSamples.paddedColumns(level.getChunkSource().getGenerator());
-            if (images != null) images.accept(position, column -> {
-                if (level.getChunkSource().getChunkNow(ChunkPos.getX(column), ChunkPos.getZ(column)) != null
-                        || service.dimension(level).storage().hasColumn(column)) {
-                    service.edits.markDirty(level, column, level.getServer().getTickCount());
-                }
-            });
+            if (images != null) images.accept(position, column ->
+                    service.edits.foldedNeighborChanged(level, column, level.getServer().getTickCount()));
         }
     }
 
