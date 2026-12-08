@@ -237,13 +237,18 @@ public final class GlaAtlasUploads {
         private static final int SIZE = 512;
         private static final int MAX_COPIES = 1024;
         private static final int STRIDE = SIZE * 4;
-        private final StagingPage[] pages = {new StagingPage(), new StagingPage(), new StagingPage()};
+        // GL textures are allocated on first use and reused only after their fence signals.
+        private final StagingPage[] pages = new StagingPage[12];
         private final List<Copy> copies = new ArrayList<>();
         private long pixels;
         private int nextX, nextY, rowHeight, usedWidth, usedHeight;
         private int attachedRead, attachedDraw, attachedLevel;
         private boolean readComplete, drawComplete;
         private boolean needsFramebuffer;
+
+        private UploadBatch() {
+            java.util.Arrays.setAll(this.pages, i -> new StagingPage());
+        }
 
         private record Copy(int level, int x, int y, int width, int height, FrameKey key,
                             int stagingX, int stagingY, boolean direct) {}
