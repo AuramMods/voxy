@@ -4,6 +4,12 @@ import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import me.cortex.voxy.client.ICheekyClientChunkCache;
+import me.cortex.voxy.client.compat.PlanetTerrainBatches;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.phys.AABB;
+import org.joml.Matrix4d;
+import org.joml.Matrix4dc;
+import org.joml.Vector3d;
 import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -70,6 +76,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private Request lastRead;
     private final int[] blockRuns;
     private Request requested;
+    private boolean requestedFolded;
     private List<LevelChunk> requestedClientChunks = List.of();
     private Request uploaded;
     private long lastRequest;
@@ -125,35 +132,70 @@ public final class VoxyLpvVolume implements AutoCloseable {
         }
 
         var camera = minecraft.gameRenderer.getMainCamera().getPosition();
-        int x = Mth.floor(camera.x) - this.side / 2;
-        int y = Mth.floor(camera.y) - this.side / 2;
-        int z = Mth.floor(camera.z) - this.side / 2;
+        var frames = PlanetTerrainBatches.frames(minecraft.level);
+        var eye = new Vector3d(camera.x, camera.y, camera.z);
+        boolean folded = false;
+        for (var frame : frames) {
+            AABB bounds = frame.getFirst();
+            if (eye.x < bounds.minX || eye.x >= bounds.maxX || eye.z < bounds.minZ || eye.z >= bounds.maxZ) continue;
+            frame.getSecond().transformPosition(eye).add(0.5, 0.5, 0.5);
+            folded = true;
+            break;
+        }
+        int x = Mth.floor(eye.x) - this.side / 2;
+        int y = Mth.floor(eye.y) - this.side / 2;
+        int z = Mth.floor(eye.z) - this.side / 2;
         long now = System.nanoTime();
         if (this.pending == null && (this.lastRequest == 0 || now - this.lastRequest >= REFRESH_INTERVAL)) {
             this.lastRequest = now;
             var level = minecraft.level;
-            var chunks = (ICheekyClientChunkCache) level.getChunkSource();
             var clientChunks = new ArrayList<LevelChunk>();
-            var request = new Request(x, y, z, this.side, this.changes.get(), level.getMinBuildHeight(),
-                    level.getMaxBuildHeight(), key -> {
-                        var chunk = chunks.voxy$cheekyGetChunk(ChunkPos.getX(key), ChunkPos.getZ(key));
-                        if (chunk == null) return false;
-                        clientChunks.add(chunk);
-                        return true;
-                    });
-            if (!request.matches(this.requested) || !clientChunks.equals(this.requestedClientChunks)) {
+            var requests = new ArrayList<Request>();
+            var faceChunks = new ArrayList<List<LevelChunk>>();
+            var request = folded
+                    ? new Request(x, y, z, side, changes.get(), y, y + side, key -> false)
+                    : storageRequest(level, x, y, z, clientChunks);
+            if (folded) {
+                for (var frame : frames) {
+                    // Cube integer coordinates name cell centers. Axis permutations preserve the cube's side.
+                    var inverse = frame.getSecond().invert(new Matrix4d());
+                    var a = inverse.transformPosition(new Vector3d(x, y, z));
+                    var b = inverse.transformPosition(new Vector3d(x + side - 1, y + side - 1, z + side - 1));
+                    var loaded = new ArrayList<LevelChunk>();
+                    var local = storageRequest(level, Mth.floor(Math.min(a.x, b.x)), Mth.floor(Math.min(a.y, b.y)),
+                            Mth.floor(Math.min(a.z, b.z)), loaded);
+                    faceChunks.add(loaded);
+                    clientChunks.addAll(loaded);
+                    requests.add(local);
+                }
+            }
+            if (!request.matches(this.requested) || !clientChunks.equals(this.requestedClientChunks)
+                    || folded != this.requestedFolded) {
+                this.requestedFolded = folded;
                 this.requested = request;
                 this.requestedClientChunks = clientChunks;
                 if (request.firstSectionY <= request.lastSectionY) {
                     if (this.pixels == null) this.pixels = MemoryUtil.memAllocShort(this.side * this.side * this.side);
                     var blockIds = WorldRenderingSettings.INSTANCE.getBlockStateIds();
-                    var liveSections = snapshotClientSections(clientChunks, request);
+                    var snapshots = new IdentityHashMap<LevelChunkSection, ClientSection>();
+                    var liveSections = requests.isEmpty() ? snapshotClientSections(clientChunks, request, snapshots)
+                            : List.<ClientSection>of();
+                    var faces = new ArrayList<FoldedFace>();
+                    for (int i = 0; i < requests.size(); i++) {
+                        var local = requests.get(i);
+                        var frame = frames.get(i);
+                        faces.add(new FoldedFace(i, frame.getFirst(), frame.getSecond(), local,
+                                snapshotClientSections(faceChunks.get(i), local, snapshots)));
+                    }
+                    this.previousSections = snapshots;
                     var previous = this.uploaded;
                     var previousPixels = this.uploadedPixels;
                     // For smaller volumes, a full shifted upload costs less than a copy and several uploads.
                     boolean moveIncrementally = this.side >= 256 && GL.getCapabilities().glCopyImageSubData != 0;
                     this.pending = CompletableFuture.supplyAsync(() -> {
-                        if (!this.read(request, blockIds, liveSections)) return null;
+                        boolean filled = faces.isEmpty() ? this.read(request, blockIds, liveSections)
+                                : this.readFolded(request, faces, blockIds);
+                        if (!filled) return null;
                         if (previous == null || previousPixels == null) return LpvUploadPlan.FULL;
                         int dx = request.x - previous.x;
                         int dy = request.y - previous.y;
@@ -176,9 +218,93 @@ public final class VoxyLpvVolume implements AutoCloseable {
         return this.texture;
     }
 
-    private List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request) {
+    private Request storageRequest(ClientLevel level, int x, int y, int z, List<LevelChunk> loaded) {
+        var chunks = (ICheekyClientChunkCache) level.getChunkSource();
+        return new Request(x, y, z, side, changes.get(), level.getMinBuildHeight(), level.getMaxBuildHeight(), key -> {
+            var chunk = chunks.voxy$cheekyGetChunk(ChunkPos.getX(key), ChunkPos.getZ(key));
+            if (chunk == null) return false;
+            loaded.add(chunk);
+            return true;
+        });
+    }
+
+    private record FoldedFace(int index, AABB bounds, Matrix4dc matrix, Request area, List<ClientSection> live) {
+        boolean copy(int bx, int by, int bz, int width, Request grid, ShortBuffer pixels, IntUnaryOperator material) {
+            int minX = Math.max(Math.max(area.x, (int) bounds.minX), bx);
+            int minY = Math.max(Math.max(area.y, (int) bounds.minY), by);
+            int minZ = Math.max(Math.max(area.z, (int) bounds.minZ), bz);
+            int maxX = Math.min(Math.min(area.x + area.side, (int) bounds.maxX), bx + width);
+            int maxY = Math.min(Math.min(area.y + area.side, (int) bounds.maxY), by + width);
+            int maxZ = Math.min(Math.min(area.z + area.side, (int) bounds.maxZ), bz + width);
+            var cell = new Vector3d();
+            boolean written = false;
+            for (int z = minZ; z < maxZ; z++) {
+                for (int y = minY; y < maxY; y++) {
+                    matrix.transformPosition(cell.set(minX + 0.5, y + 0.5, z + 0.5));
+                    int cx = (int) cell.x, cy = (int) cell.y, cz = (int) cell.z;
+                    for (int x = minX; x < maxX; x++, cx += (int) matrix.m00(), cy += (int) matrix.m01(), cz += (int) matrix.m02()) {
+                        if (width == 32 && !area.needsCachedChunk(x >> 4, z >> 4)) continue;
+                        if (index != 6 && owner(cx, cy, cz) != index) continue;
+                        int id = material.applyAsInt(x - bx + width * (z - bz + width * (y - by)));
+                        if (id == 0) continue;
+                        int to = cx - grid.x + grid.side * (cy - grid.y + grid.side * (cz - grid.z));
+                        pixels.put(to, (short) id);
+                        written = true;
+                    }
+                }
+            }
+            return written;
+        }
+
+        private static int owner(int x, int y, int z) {
+            int ax = Math.abs(x), ay = Math.abs(y), az = Math.abs(z);
+            if (ay >= ax && ay >= az) return y >= 0 ? 0 : 2;
+            if (ax >= az) return x >= 0 ? 1 : 3;
+            return z >= 0 ? 4 : 5;
+        }
+    }
+
+    private boolean readFolded(Request grid, List<FoldedFace> faces, Object2IntMap<BlockState> blockIds) {
+        MemoryUtil.memSet(pixels, 0);
+        boolean filled = false;
+        var mapper = world.getMapper();
+        for (var face : faces) {
+            for (var section : face.live) {
+                if (closing) return false;
+                filled |= face.copy(section.x, section.y, section.z, 16, grid, pixels,
+                        i -> getMaterial(section.states.get(i & 15, i >> 8, (i >> 4) & 15), blockIds));
+            }
+            var area = face.area;
+            for (int sy = area.firstSectionY; sy <= area.lastSectionY; sy++) {
+                for (int sz = area.z >> 5; sz <= (area.z + side - 1) >> 5; sz++) {
+                    for (int sx = area.x >> 5; sx <= (area.x + side - 1) >> 5; sx++) {
+                        if (closing) return false;
+                        if (!area.intersectsCachedChunks(sx, sz)) continue;
+                        var tile = world.acquireIfExists(0, sx, sy, sz);
+                        if (tile == null) continue;
+                        try {
+                            synchronized (tile) {
+                                if (tile.getNonEmptyBlockCount() == 0) continue;
+                                var data = tile._unsafeGetRawDataArray();
+                                filled |= face.copy(sx << 5, sy << 5, sz << 5, 32, grid, pixels, i -> {
+                                    int id = Mapper.getBlockId(data[i]);
+                                    return id == 0 ? 0 : cachedMaterials.computeIfAbsent(id,
+                                            (int key) -> getMaterial(mapper.getBlockStateFromBlockId(key), blockIds));
+                                });
+                            }
+                        } finally {
+                            tile.release();
+                        }
+                    }
+                }
+            }
+        }
+        return filled;
+    }
+
+    private List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request,
+            IdentityHashMap<LevelChunkSection, ClientSection> current) {
         var sections = new ArrayList<ClientSection>();
-        var current = this.blockRuns == null ? this.previousSections : new IdentityHashMap<LevelChunkSection, ClientSection>();
         for (var chunk : chunks) {
             int firstY = Math.max(chunk.getMinSection(), request.y >> 4);
             int lastY = Math.min(chunk.getMaxSection() - 1, (request.y + request.side - 1) >> 4);
@@ -202,7 +328,6 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 sections.add(snapshot);
             }
         }
-        this.previousSections = current;
         return sections;
     }
 
