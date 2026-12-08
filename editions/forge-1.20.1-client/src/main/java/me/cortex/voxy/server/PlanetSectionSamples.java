@@ -1,0 +1,126 @@
+package me.cortex.voxy.server;
+
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.function.BiConsumer;
+import java.util.function.Function;
+import java.util.function.LongConsumer;
+import java.util.function.LongFunction;
+import java.util.function.LongUnaryOperator;
+import me.cortex.voxy.common.voxelization.VoxelizedSection;
+import me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper;
+import me.cortex.voxy.common.world.WorldEngine;
+import me.cortex.voxy.common.world.WorldSection;
+import me.cortex.voxy.common.world.other.Mapper;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.SectionPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.event.lifecycle.InterModProcessEvent;
+
+@Mod.EventBusSubscriber(modid = "voxy", bus = Mod.EventBusSubscriber.Bus.MOD)
+public final class PlanetSectionSamples {
+    private static Function<ChunkGenerator, LongFunction<LongUnaryOperator>> layouts = generator -> null;
+
+    private static Function<ChunkGenerator, BiConsumer<BlockPos, LongConsumer>> images = generator -> null;
+
+    static BiConsumer<BlockPos, LongConsumer> paddedColumns(ChunkGenerator generator) {
+        return images.apply(generator);
+    }
+
+    private PlanetSectionSamples() {}
+
+    @SubscribeEvent
+    @SuppressWarnings("unchecked")
+    public static void connect(InterModProcessEvent event) {
+        event.getIMCStream("cubism_padded_columns_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> images = (Function<ChunkGenerator, BiConsumer<BlockPos, LongConsumer>>)
+                        message.messageSupplier().get());
+        event.getIMCStream("cubism_section_owners_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> layouts = (Function<ChunkGenerator, LongFunction<LongUnaryOperator>>)
+                        message.messageSupplier().get());
+    }
+
+    static LongFunction<LongUnaryOperator> forGenerator(ChunkGenerator generator) {
+        return layouts.apply(generator);
+    }
+
+    static Long2ObjectOpenHashMap<ServerChunkSnapshot.Section> capture(ServerLevel level, LevelChunk chunk,
+            LongFunction<LongUnaryOperator> owners) {
+        var neighbors = new Long2ObjectOpenHashMap<ServerChunkSnapshot.Section>();
+        var heights = new Long2ObjectOpenHashMap<int[]>();
+        int bx = chunk.getPos().getMinBlockX(), bz = chunk.getPos().getMinBlockZ();
+        for (int sy = chunk.getMinSection(); sy < chunk.getMaxSection(); sy++) {
+            var owner = owners.apply(SectionPos.asLong(chunk.getPos().x, sy, chunk.getPos().z));
+            if (owner == null) continue;
+            for (int i = 0; i < 4096; i++) {
+                long here = BlockPos.asLong(bx + (i & 15), (sy << 4) + (i >> 8), bz + ((i >> 4) & 15));
+                long target = owner.applyAsLong(here);
+                if (target == here || level.isOutsideBuildHeight(BlockPos.getY(target))) continue;
+                long key = SectionPos.blockToSection(target);
+                if (neighbors.containsKey(key)) continue;
+                var real = level.getChunkSource().getChunkNow(SectionPos.x(key), SectionPos.z(key));
+                if (real == null || !real.isLightCorrect()) {
+                    neighbors.put(key, null);
+                    continue;
+                }
+                long column = ChunkPos.asLong(SectionPos.x(key), SectionPos.z(key));
+                if (!heights.containsKey(column)) heights.put(column, ServerChunkSnapshot.heights(level, real));
+                neighbors.put(key, ServerChunkSnapshot.copySection(level, real, SectionPos.y(key), heights.get(column)));
+            }
+        }
+        return neighbors;
+    }
+
+    /** The column writer serializes edits. Read canonical LOD-0 cells under the same writer lock. */
+    static void fill(WorldEngine world, VoxelizedSection section, LongUnaryOperator owner,
+                     Long2ObjectOpenHashMap<ServerChunkSnapshot.Section> neighbors) {
+        if (owner == null) return;
+        var tiles = new Long2ObjectOpenHashMap<WorldSection>();
+        boolean changed = false;
+        try {
+            for (int i = 0; i < 4096; i++) {
+                long here = BlockPos.asLong((section.x << 4) + (i & 15), (section.y << 4) + (i >> 8),
+                        (section.z << 4) + ((i >> 4) & 15));
+                long target = owner.applyAsLong(here);
+                if (target == here) continue;
+                long previous = section.section[i];
+                var live = neighbors == null ? null : neighbors.get(SectionPos.blockToSection(target));
+                long sample;
+                if (live != null) {
+                    int x = BlockPos.getX(target) & 15, y = BlockPos.getY(target) & 15, z = BlockPos.getZ(target) & 15;
+                    sample = world.getMapper().getBaseId(live.light().supply(x, y, z), live.blocks().get(x, y, z),
+                            live.biomes().get(x >> 2, y >> 2, z >> 2));
+                } else {
+                    sample = read(world, tiles, target, -1L);
+                }
+                // An absent owner must not erase an already populated seam during a later edit.
+                if (sample == -1L) sample = read(world, tiles, here, previous);
+                if (sample == previous) continue;
+                section.section[i] = sample;
+                section.lvl0NonAirCount += (Mapper.isAir(previous) ? 1 : 0) - (Mapper.isAir(sample) ? 1 : 0);
+                changed = true;
+            }
+            if (changed) WorldVoxilizedSectionMipper.mipSection(section, world.getMapper());
+        } finally {
+            for (var tile : tiles.values()) if (tile != null) tile.release();
+        }
+    }
+
+    private static long read(WorldEngine world, Long2ObjectOpenHashMap<WorldSection> tiles, long pos, long fallback) {
+        int x = BlockPos.getX(pos), y = BlockPos.getY(pos), z = BlockPos.getZ(pos);
+        long key = SectionPos.asLong(x >> 5, y >> 5, z >> 5);
+        var tile = tiles.get(key);
+        if (tile == null && !tiles.containsKey(key)) {
+            tile = world.acquireIfExists(0, x >> 5, y >> 5, z >> 5);
+            tiles.put(key, tile);
+        }
+        int index = WorldSection.getIndex(x & 31, y & 31, z & 31);
+        return tile != null && tile.getSurfaceData().isKnownVoxel(index) ? tile._unsafeGetRawDataArray()[index] : fallback;
+    }
+}

@@ -107,7 +107,7 @@ final class ServerLodStreams {
                 var dimension = this.service.dimension(player.serverLevel());
                 stream = new Stream(player, dimension, ++this.nextScope, radius, playerRate);
                 this.streams.put(player.getUUID(), stream);
-                LodChannel.send(player, new LodChannel.Scope(this.service.worldId, this.session,
+                LodChannel.send(player, new LodChannel.Scope(dimension.streamWorld(), this.session,
                         stream.level.dimension().location(), stream.scope, radius));
             }
             stream.budget.tick(playerRate);

@@ -28,11 +28,16 @@ import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 
 /** Only owned palettes and lights cross from the chunk lifecycle into the Voxy storage worker. */
-record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections) {
+record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections,
+                           Long2ObjectOpenHashMap<Section> neighbors) {
+    ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections) {
+        this(position, minSection, sections, null);
+    }
     private static final Codec<PalettedContainer<BlockState>> STATES = PalettedContainer.codecRW(
             Block.BLOCK_STATE_REGISTRY, BlockState.CODEC, PalettedContainer.Strategy.SECTION_STATES,
             Blocks.AIR.defaultBlockState());
@@ -41,11 +46,14 @@ record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections
                    ILightingSupplier light) {}
 
     static final class Prepared implements AutoCloseable {
+        final Long2ObjectOpenHashMap<Section> neighbors;
         private final ChunkPos position;
         private final VoxelizedSection[] sections;
         private final ArrayBlockingQueue<VoxelizedSection> buffers;
 
-        private Prepared(ChunkPos position, int count, ArrayBlockingQueue<VoxelizedSection> buffers) {
+        private Prepared(ChunkPos position, int count, ArrayBlockingQueue<VoxelizedSection> buffers,
+                         Long2ObjectOpenHashMap<Section> neighbors) {
+            this.neighbors = neighbors;
             this.position = position;
             this.sections = new VoxelizedSection[count];
             this.buffers = buffers;
@@ -76,24 +84,32 @@ record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections
         var minSection = level.getMinSection();
         var source = chunk.getSections();
         var sections = new Section[source.length];
-        boolean hasSky = level.dimensionType().hasSkyLight();
-        int[] heights = hasSky ? new int[256] : null;
-        if (heights != null) {
-            for (int z = 0; z < 16; z++) {
-                for (int x = 0; x < 16; x++) heights[x | z << 4] = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + 1;
-            }
-        }
-        var engine = level.getLightEngine();
+        var heights = heights(level, chunk);
         for (int index = 0; index < source.length; index++) {
-            var original = source[index];
-            int y = minSection + index;
-            var location = SectionPos.of(position, y);
-            var block = engine.getLayerListener(LightLayer.BLOCK).getDataLayerData(location);
-            var sky = hasSky ? engine.getLayerListener(LightLayer.SKY).getDataLayerData(location) : null;
-            sections[index] = new Section(original.getStates().copy(), copyBiomes(level, original.getBiomes()),
-                    lightSampler(block == null ? null : block.copy(), sky == null ? null : sky.copy(), heights, y << 4));
+            sections[index] = copySection(level, chunk, minSection + index, heights);
         }
-        return new ServerChunkSnapshot(position, minSection, sections);
+        var owners = PlanetSectionSamples.forGenerator(level.getChunkSource().getGenerator());
+        var neighbors = owners == null ? null : PlanetSectionSamples.capture(level, chunk, owners);
+        return new ServerChunkSnapshot(position, minSection, sections, neighbors);
+    }
+
+    static int[] heights(ServerLevel level, LevelChunk chunk) {
+        if (!level.dimensionType().hasSkyLight()) return null;
+        var heights = new int[256];
+        for (int z = 0; z < 16; z++) {
+            for (int x = 0; x < 16; x++) heights[x | z << 4] = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + 1;
+        }
+        return heights;
+    }
+
+    static Section copySection(ServerLevel level, LevelChunk chunk, int y, int[] heights) {
+        var original = chunk.getSection(level.getSectionIndexFromSectionY(y));
+        var location = SectionPos.of(chunk.getPos(), y);
+        var engine = level.getLightEngine();
+        var block = engine.getLayerListener(LightLayer.BLOCK).getDataLayerData(location);
+        var sky = heights == null ? null : engine.getLayerListener(LightLayer.SKY).getDataLayerData(location);
+        return new Section(original.getStates().copy(), copyBiomes(level, original.getBiomes()),
+                lightSampler(block == null ? null : block.copy(), sky == null ? null : sky.copy(), heights, y << 4));
     }
 
     private static PalettedContainerRO<Holder<Biome>> copyBiomes(ServerLevel level,
@@ -182,7 +198,7 @@ record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections
     }
 
     Prepared voxelize(Mapper mapper, ArrayBlockingQueue<VoxelizedSection> buffers) {
-        var prepared = new Prepared(this.position, this.sections.length, buffers);
+        var prepared = new Prepared(this.position, this.sections.length, buffers, this.neighbors);
         try {
             for (int i = 0; i < this.sections.length; i++) {
                 var section = this.sections[i];

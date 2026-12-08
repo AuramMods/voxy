@@ -31,6 +31,7 @@ import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
 
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
@@ -50,7 +51,7 @@ import java.util.concurrent.atomic.AtomicReference;
 @Mod.EventBusSubscriber(modid = "voxy", bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ServerLodService implements AutoCloseable {
     private static final boolean REPORT_SECTION_CACHE = Boolean.getBoolean("voxy.reportSectionCache");
-    record Dimension(WorldEngine world, LodSectionStorage storage, ServerColumnWriter writer) {}
+    record Dimension(WorldEngine world, LodSectionStorage storage, ServerColumnWriter writer, UUID streamWorld) {}
 
     private static volatile ServerLodService current;
 
@@ -112,19 +113,30 @@ public final class ServerLodService implements AutoCloseable {
         return this.dimension(level.dimension());
     }
 
-    private Path storagePath(ResourceKey<Level> key) {
-        return DimensionType.getStorageFolder(key, this.root).resolve("voxy-server").resolve("lod.sqlite");
+    private record Cache(Path path, UUID streamWorld) {}
+
+    private Cache cache(ResourceKey<Level> key) {
+        var directory = DimensionType.getStorageFolder(key, this.root).resolve("voxy-server");
+        var level = this.server.getLevel(key);
+        var encoding = level == null ? null : PlanetCacheEncoding.of(level.getChunkSource().getGenerator());
+        if (encoding == null) return new Cache(directory.resolve("lod.sqlite"), this.worldId);
+        var streamWorld = UUID.nameUUIDFromBytes((this.worldId + "/" + key.location() + "/" + encoding)
+                .getBytes(StandardCharsets.UTF_8));
+        return new Cache(directory.resolve(encoding.toString()).resolve("lod.sqlite"), streamWorld);
     }
 
     private Dimension dimension(ResourceKey<Level> dimension) {
         return this.worlds.computeIfAbsent(dimension, key -> {
-            var path = this.storagePath(key);
+            var cache = this.cache(key);
+            var path = cache.path();
             try {
                 Files.createDirectories(path.getParent());
                 var storage = new LodSectionStorage(path);
                 try {
                     var world = new WorldEngine(storage);
-                    return new Dimension(world, storage, new ServerColumnWriter(world, storage, this.premeshCompression));
+                    var level = this.server.getLevel(key);
+                    var owners = level == null ? null : PlanetSectionSamples.forGenerator(level.getChunkSource().getGenerator());
+                    return new Dimension(world, storage, new ServerColumnWriter(world, storage, this.premeshCompression, owners), cache.streamWorld());
                 } catch (RuntimeException | Error ex) {
                     storage.close();
                     throw ex;
@@ -158,7 +170,7 @@ public final class ServerLodService implements AutoCloseable {
     private LocalLodTerrain openLocalTerrain(ResourceKey<Level> key) {
         var dimension = this.dimension(key);
         try {
-            var terrain = new LocalLodTerrain(key, LodSectionStorage.openReadOnly(this.storagePath(key)),
+            var terrain = new LocalLodTerrain(key, LodSectionStorage.openReadOnly(this.cache(key).path()),
                     dimension.world().getMapper(), this.localTerrain, this.worker);
             this.localTerrain.set(terrain);
             Logger.info("Reading Voxy LODs directly from the local save for " + key.location());
@@ -191,6 +203,13 @@ public final class ServerLodService implements AutoCloseable {
         var service = forServer(level.getServer());
         if (service != null && level.getServer().isSameThread()) {
             service.edits.blockChanged(level, new ChunkPos(position));
+            var images = PlanetSectionSamples.paddedColumns(level.getChunkSource().getGenerator());
+            if (images != null) images.accept(position, column -> {
+                if (level.getChunkSource().getChunkNow(ChunkPos.getX(column), ChunkPos.getZ(column)) != null
+                        || service.dimension(level).storage().hasColumn(column)) {
+                    service.edits.markDirty(level, column, level.getServer().getTickCount());
+                }
+            });
         }
     }
 
@@ -361,7 +380,7 @@ public final class ServerLodService implements AutoCloseable {
             var target = dimension.target();
             if (target == null) continue;
             try {
-                counts.put(key, GenerationCoverage.read(this.storagePath(key), target.bounds(), target.areas()));
+                counts.put(key, GenerationCoverage.read(this.cache(key).path(), target.bounds(), target.areas()));
             } catch (SQLException | RuntimeException failure) {
                 Logger.warn("Could not read Voxy generation coverage for " + key.location(), failure);
             }

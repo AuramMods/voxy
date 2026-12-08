@@ -4,6 +4,7 @@ import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.SharedConstants;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.HolderOwner;
 import net.minecraft.core.IdMapper;
@@ -66,6 +67,31 @@ class ServerColumnWriterTest {
             assertNull(duplicate.join());
             assertEquals(1, fixture.storage.revision(parent));
             assertEquals(3, fixture.buffers.size());
+        }
+    }
+
+    @Test
+    void retainsTheFoldedSampleWhenTheOwnerHasNoCoverage(@TempDir Path temp) throws Exception {
+        try (var fixture = new Fixture(temp.resolve("planet.sqlite"))) {
+            long here = BlockPos.asLong(4, 7, 9);
+            long owner = BlockPos.asLong(67, 7, 9);
+            long stone;
+            try (var input = fixture.prepare(4, 0, 1)) {
+                stone = input.sections()[0].get(0, 3, 7, 9);
+                assertNotNull(fixture.writer.commit(input, false, () -> true));
+            }
+            var missing = new java.util.concurrent.atomic.AtomicBoolean();
+            var writer = new ServerColumnWriter(fixture.world, fixture.storage, fixture.compression,
+                    section -> pos -> pos != here ? pos : missing.get() ? BlockPos.asLong(4099, 7, 9) : owner);
+            for (boolean unavailable : new boolean[]{false, true}) {
+                missing.set(unavailable);
+                try (var input = fixture.prepare(0, 0, 1)) {
+                    assertNotEquals(stone, input.sections()[0].get(0, 4, 7, 9));
+                    assertNotNull(writer.commit(input, false, () -> true));
+                    assertEquals(stone, input.sections()[0].get(0, 4, 7, 9));
+                    assertEquals(2, input.sections()[0].lvl0NonAirCount);
+                }
+            }
         }
     }
 

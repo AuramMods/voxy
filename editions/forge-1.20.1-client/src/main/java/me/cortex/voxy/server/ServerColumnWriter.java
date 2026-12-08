@@ -15,6 +15,9 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.function.BooleanSupplier;
+import java.util.function.LongFunction;
+import java.util.function.LongUnaryOperator;
+import net.minecraft.core.SectionPos;
 
 /** Serializes dimension writes and coalesces section snapshots shared by ready premesh columns. */
 final class ServerColumnWriter {
@@ -28,8 +31,15 @@ final class ServerColumnWriter {
     private final ThreadPoolExecutor compression;
     private final ArrayDeque<Queued> pending = new ArrayDeque<>();
     private boolean draining;
+    private final LongFunction<LongUnaryOperator> sectionOwners;
 
     ServerColumnWriter(WorldEngine world, LodSectionStorage storage, ThreadPoolExecutor compression) {
+        this(world, storage, compression, null);
+    }
+
+    ServerColumnWriter(WorldEngine world, LodSectionStorage storage, ThreadPoolExecutor compression,
+                       LongFunction<LongUnaryOperator> sectionOwners) {
+        this.sectionOwners = sectionOwners;
         this.world = world;
         this.storage = storage;
         this.compression = compression;
@@ -111,7 +121,11 @@ final class ServerColumnWriter {
                     keys.add(section.key);
                     if (changed.putIfAbsent(section.key, section) == null) section.acquire();
                 });
-                for (var section : write.chunk().sections()) WorldUpdater.insertUpdate(this.world, section);
+                for (var section : write.chunk().sections()) {
+                    if (this.sectionOwners != null) PlanetSectionSamples.fill(this.world, section,
+                            this.sectionOwners.apply(SectionPos.asLong(section.x, section.y, section.z)), write.chunk().neighbors);
+                    WorldUpdater.insertUpdate(this.world, section);
+                }
                 changedForColumn[index] = keys.toLongArray();
                 columns.add(column);
             }

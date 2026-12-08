@@ -148,7 +148,7 @@ final class ServerLodEdits {
         }
     }
 
-    private void markDirty(ServerLevel level, long position, int now) {
+    void markDirty(ServerLevel level, long position, int now) {
         var column = new Column(level, position);
         var edit = this.pending.get(column);
         if (edit == null) this.pending.put(column, new Pending(now));
