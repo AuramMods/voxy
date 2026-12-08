@@ -28,7 +28,6 @@ public abstract class MixinStandardMacros {
     private static ImmutableList<StringPair> voxy$injectVoxyDefine(Collection<StringPair> list, Operation<ImmutableList<StringPair>> original) {
         if (VoxyConfig.CONFIG.isRenderingEnabled() && IrisUtil.SHADER_SUPPORT) {
             define((List<StringPair>) list, "VOXY", Integer.toString(IrisShaderPatch.SHADER_DEFINE_VERSION));
-            define((List<StringPair>) list, "VOXY_SUBMITTED_NEAR_COVERAGE");
             define((List<StringPair>) list, "VOXY_LPV_OCCUPANCY");
             /*
             if (IrisShaderPatch.IMPERSONATE_DISTANT_HORIZONS) {

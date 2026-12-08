@@ -226,13 +226,12 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         writeNative(ptr, viewport.innerTranslation); ptr += 4*3;
         MemoryUtil.memPutFloat(ptr, this.fluidDatumY); ptr += 4;
         float near = Math.max(16, Minecraft.getInstance().options.getEffectiveRenderDistance() * 16);
-        MemoryUtil.memPutFloat(ptr, Math.max(near - 16, 0)); ptr += 4;
-        MemoryUtil.memPutInt(ptr, viewport.nearTerrainTime); ptr += 4;
         float streamedRadius = me.cortex.voxy.client.network.ClientLodStream.clampRadius(
                 me.cortex.voxy.client.config.VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
         MemoryUtil.memPutFloat(ptr, me.cortex.voxy.client.network.ClientLodStream.hasScope()
                 ? streamedRadius * streamedRadius : -1.0f); ptr += 4;
         MemoryUtil.memPutInt(ptr, viewport.isShadowPass() ? HierarchicalOcclusionTraverser.MAX_SHADOW_SECTIONS : 0); ptr += 4;
+        ptr += 8; // std140 aligns worldCurveData to 16 bytes.
         int curveRatio = me.cortex.voxy.client.config.VoxyConfig.CONFIG.earthCurveRatio;
         MemoryUtil.memPutFloat(ptr, curveRatio >= 50 ? 6371000.0f / curveRatio : 0.0f); ptr += 4;
         MemoryUtil.memPutFloat(ptr, Math.max(near - 16, 16)); ptr += 4;
@@ -284,7 +283,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         this.terrainShader.bind();
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindOpaque(viewport);
-        boolean shaderTestsNearDepth = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainTransition();
+        boolean shaderTestsNearDepth = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainDepthTest();
         int nearMask = shaderTestsNearDepth ? 0 : 1;
         if (temporal) {
             // Fill newly visible pixels without replacing part of the previous

@@ -36,8 +36,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     public final DepthFramebuffer fbTranslucent;
 
     private final FullscreenBlit shaderDepthHackFixTransformBlit;
-    private final boolean waterTransition;
-    private final boolean terrainTransition;
+    private final boolean waterDepthTest;
+    private final boolean terrainDepthTest;
     private int nearOpaqueDepth;
 
     private final GlBuffer shaderUniforms;
@@ -46,8 +46,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         return this.data.shadowPositionPatch;
     }
 
-    public boolean hasTerrainTransition() {
-        return this.terrainTransition;
+    public boolean hasTerrainDepthTest() {
+        return this.terrainDepthTest;
     }
 
     public IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
@@ -91,9 +91,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             } else {
                 this.shaderDepthHackFixTransformBlit = null;
             }
-            this.terrainTransition = data.terrainTransition && this.shaderDepthHackFixTransformBlit != null
+            this.terrainDepthTest = data.terrainDepthTest && this.shaderDepthHackFixTransformBlit != null
                     && !data.renderToVanillaDepth && !properties.isZero2One() && !properties.isReverseZ();
-            this.waterTransition = data.waterTransition && this.shaderDepthHackFixTransformBlit != null && !data.renderToVanillaDepth;
+            this.waterDepthTest = data.waterDepthTest && this.shaderDepthHackFixTransformBlit != null && !data.renderToVanillaDepth;
 
             this.depthBlit = new FullscreenBlit(properties, "voxy:post/blit_texture_depth_cutout.frag");
         } catch (RuntimeException | Error failure) {
@@ -152,7 +152,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             srcHeight = viewport.height;
         }
         this.nearOpaqueDepth = this.initDepthStencil(viewport, sourceFramebuffer, this.fb.framebuffer.id,
-                srcWidth, srcHeight, viewport.width, viewport.height, this.terrainTransition);
+                srcWidth, srcHeight, viewport.width, viewport.height, this.terrainDepthTest);
         return this.fb.getDepthTex().id;
     }
 
@@ -227,9 +227,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void setupAndBindOpaque(Viewport<?> viewport) {
         this.fb.bind();
-        if (this.terrainTransition) {
+        if (this.terrainDepthTest) {
             glStencilFunc(GL_ALWAYS, 1, 0xFF);
-            this.bindNearOpaqueDepth();
         }
         this.doBindings();
     }
@@ -242,7 +241,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void setupAndBindTranslucent(Viewport<?> viewport) {
         this.fbTranslucent.bind();
-        if (this.waterTransition) {
+        if (this.waterDepthTest) {
             // The water shader compares against the real opaque depth. The stencil
             // only records that an opaque surface exists somewhere on the ray.
             glStencilFunc(GL_ALWAYS, 1, 0xFF);
@@ -291,9 +290,6 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         var builder = this.buildGenericShaderHeader(renderer, input);
         var patch = this.data.opaqueFragPatch();
 
-        if (this.terrainTransition) {
-            builder.insert(input.indexOf('\n') + 1, "#define VOXY_TERRAIN_TRANSITION\n");
-        }
         return finishFragmentPatch(builder, input, patch);
     }
 
@@ -303,7 +299,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         if (patch == null) return null;
 
         var builder = this.buildGenericShaderHeader(renderer, input);
-        if (this.waterTransition) {
+        if (this.waterDepthTest) {
             builder.insert(input.indexOf('\n') + 1, "#define VOXY_WATER_DEPTH_TEST\n");
         }
         return finishFragmentPatch(builder, input, patch);

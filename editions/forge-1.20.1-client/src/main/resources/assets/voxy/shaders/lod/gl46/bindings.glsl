@@ -4,8 +4,6 @@ layout(binding = 0, std140) uniform SceneUniform {
     uint frameId;
     vec3 cameraSubPos;
     float fluidDatumY;
-    float nearInteriorRadius;
-    uint nearTerrainTime;
     float streamedTerrainRadiusSquared;
     uint shadowSectionLimit;
     vec4 worldCurveData;

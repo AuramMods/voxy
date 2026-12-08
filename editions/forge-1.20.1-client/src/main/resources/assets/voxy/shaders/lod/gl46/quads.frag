@@ -105,10 +105,6 @@ bool useBalancedLeafCutout() {
     return ((interData.x >> 1u) & 1u) == 1u;
 }
 
-bool useIndependentWaterBoundary() {
-    return ((interData.w >> 12u) & 1u) == 1u;
-}
-
 bool useOriginalLeafHandoff() {
     return useBalancedLeafCutout() || modelIsLeaf();
 }
@@ -203,14 +199,9 @@ struct VoxyFragmentParameters {
 };
 
 void voxy_emitFragment(VoxyFragmentParameters parameters);
-#if defined VOXY_TERRAIN_TRANSITION || defined VOXY_WATER_DEPTH_TEST
-layout(binding = 3) uniform sampler2D nearOpaqueDepthTex;
-#endif
-#ifdef VOXY_TERRAIN_TRANSITION
-bool voxy_keepOpaqueWithNearDepth(float nearDepth, float nearReadiness);
-#endif
 #if defined TRANSLUCENT && defined VOXY_WATER_DEPTH_TEST
-bool voxy_keepWaterWithNearDepth(float nearDepth);
+layout(binding = 3) uniform sampler2D nearOpaqueDepthTex;
+bool voxy_inFrontOfNearDepth(float nearDepth);
 #endif
 #else
 
@@ -263,24 +254,6 @@ bool hasNearTranslucentSection() {
     return slots != 0u && lookupNearSection(fragmentBlock() >> 4, slots - 1u, nearTerrainHeader.x + 1u) != 0;
 }
 #endif
-
-float nearSectionReadiness() {
-    vec3 offset = trackLocalPosition - cameraSubPos;
-    float overlap = nearInteriorRadius + 24.0;
-    if (dot(offset.xz, offset.xz) >= overlap * overlap) return -1.0;
-    int state = nearSectionState();
-    if (state == 0) return -1.0;
-    uint elapsed = (nearTerrainTime - uint(state)) & 0x7fffffffu;
-    float progress = smoothstep(0.0, float(nearTerrainHeader.y), float(elapsed));
-    return state < 0 ? 1.0 - progress : progress;
-}
-
-bool submittedNearInterior(float readiness) {
-    // Keep the overlap and freshly submitted terrain until the handoff has settled.
-    vec3 offset = trackLocalPosition - cameraSubPos;
-    float interior = nearInteriorRadius;
-    return readiness >= 1.0 && dot(offset.xz, offset.xz) < interior * interior && abs(offset.y) < interior;
-}
 
 bool hasDedicatedTrack() {
     if (trackReplacement.x < 0.5 || ((interData.w >> 15u) & 1u) == 0u) return false;
@@ -343,6 +316,26 @@ void main() {
     if ((interData.x & (1u << 7u)) != 0u && getFace() != faceTowardViewer(getFace())) discard;
     #endif
 
+    #ifdef VOXY_SHADOW_PASS
+    if (nearSectionState() != 0) discard;
+    #ifdef VOXY_SHADOW_BOUNDS
+    if (shadowTileResolution != 0
+            && dirtyShadowTiles[shadowTileIndex(ivec2(gl_FragCoord.xy), shadowTileResolution)] == 0u) discard;
+    #endif
+    #else
+    #ifdef TRANSLUCENT
+    if (hasNearTranslucentSection()) discard;
+    #ifdef VOXY_WATER_DEPTH_TEST
+    float nearDepth = texelFetch(nearOpaqueDepthTex, ivec2(gl_FragCoord.xy), 0).r;
+    if (!voxy_inFrontOfNearDepth(nearDepth)) discard;
+    #endif
+    #else
+    if (nearSectionState() != 0) discard;
+    #endif
+
+
+    #endif
+
     vec2 texPos = baseUV + clamp(localUV, 0.5 / faceSize, 1.0 - 0.5 / faceSize) * faceScale;
     #ifdef VOXY_SHADOW_PASS
     // Only balanced leaf cutouts use filtered alpha when writing depth.
@@ -386,45 +379,7 @@ void main() {
     }
 
     #ifdef VOXY_SHADOW_PASS
-    if (nearSectionState() != 0) discard;
-    #ifdef VOXY_SHADOW_BOUNDS
-    if (shadowTileResolution != 0
-            && dirtyShadowTiles[shadowTileIndex(ivec2(gl_FragCoord.xy), shadowTileResolution)] == 0u) discard;
-    #endif
     if (!useDiscard()) return;
-    #else
-    #ifdef TRANSLUCENT
-    // Glass has no near opaque depth and may be the only mesh in its section.
-    // Water still uses the shader pack's depth-aware overlap.
-    if (!useIndependentWaterBoundary() && hasNearTranslucentSection()) discard;
-    #endif
-    ivec2 pixel = ivec2(gl_FragCoord.xy);
-    float nearReadiness = nearSectionReadiness();
-    bool coveredByNearSection = submittedNearInterior(nearReadiness);
-    #if defined TRANSLUCENT && defined PATCHED_SHADER && defined VOXY_WATER_DEPTH_TEST
-    float nearDepth = texelFetch(nearOpaqueDepthTex, pixel, 0).r;
-    bool hasNearOpaque = abs(nearDepth - FAR) >= 1e-5;
-    if (coveredByNearSection || hasNearOpaque) {
-        if (!useIndependentWaterBoundary() || getFace() != 1u || !voxy_keepWaterWithNearDepth(nearDepth)) {
-            discard;
-            return;
-        }
-    }
-    #elif defined VOXY_TERRAIN_TRANSITION
-    float nearDepth = texelFetch(nearOpaqueDepthTex, pixel, 0).r;
-    bool hasNearSurface = nearDepth < 1.0 - 1e-5;
-    if (hasNearSurface ? !voxy_keepOpaqueWithNearDepth(nearDepth, nearReadiness) : coveredByNearSection) {
-        discard;
-        return;
-    }
-    #else
-    if (coveredByNearSection) {
-        discard;
-        return;
-    }
-    #endif
-
-
     #endif
 
     //Also, small quad is really fking over the mipping level somehow

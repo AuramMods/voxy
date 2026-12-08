@@ -56,8 +56,8 @@ public class IrisVoxyRenderPipelineData {
     public final String TAA;
     public final boolean useViewportDims;
     public final boolean deferTranslucency;
-    public final boolean waterTransition;
-    public final boolean terrainTransition;
+    public final boolean waterDepthTest;
+    public final boolean terrainDepthTest;
     public boolean skipShaderDepthHackFix;
 
     private IrisVoxyRenderPipelineData(IrisShaderPatch patch, int[] opaqueDrawTargets, int[] translucentDrawTargets, StructLayout uniformSet, Runnable blendingSetup, ImageSet imageSet, SSBOSet ssboSet) {
@@ -75,8 +75,8 @@ public class IrisVoxyRenderPipelineData {
         this.resolutionScale = patch.getRenderScale();
         this.useViewportDims = patch.useViewportDims();
         this.deferTranslucency = patch.deferedTranslucentRendering();
-        this.waterTransition = patch.hasWaterTransition();
-        this.terrainTransition = patch.hasTerrainTransition();
+        this.waterDepthTest = patch.hasWaterDepthTest();
+        this.terrainDepthTest = patch.hasTerrainDepthTest();
         this.skipShaderDepthHackFix = patch.skipShaderDepthHackFix();
     }
 

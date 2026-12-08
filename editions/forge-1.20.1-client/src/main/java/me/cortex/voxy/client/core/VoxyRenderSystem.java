@@ -109,10 +109,6 @@ public class VoxyRenderSystem {
     private IrisVoxyRenderPipelineData shaderData;
     private IrisVoxyRenderPipelineData failedShaderData;
 
-    public NearTerrainCoverage getTerrainTransitionCoverage() {
-        return this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainTransition()
-                ? this.nearTerrainCoverage : null;
-    }
 
     public void refreshVanillaCoverage() {
         this.nearTerrainCoverage.invalidateDraws();

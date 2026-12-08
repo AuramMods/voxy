@@ -189,8 +189,8 @@ public class IrisShaderPatch {
         public float[] renderScale;
         public boolean useViewportDims;
         public boolean skipShaderDepthHackFix;
-        public boolean waterTransition;
-        public boolean terrainTransition;
+        public boolean waterDepthTest;
+        public boolean terrainDepthTest;
         //public boolean deferTranslucentRendering;
         public String checkValid() {
             if (this.blending != null) {
@@ -311,12 +311,12 @@ public class IrisShaderPatch {
         return !this.patchData.excludeLodsFromVanillaDepth;
     }
 
-    public boolean hasTerrainTransition() {
-        return this.patchData.terrainTransition;
+    public boolean hasTerrainDepthTest() {
+        return this.patchData.terrainDepthTest;
     }
 
-    public boolean hasWaterTransition() {
-        return this.patchData.waterTransition;
+    public boolean hasWaterDepthTest() {
+        return this.patchData.waterDepthTest;
     }
 
     public float[] getRenderScale() {
