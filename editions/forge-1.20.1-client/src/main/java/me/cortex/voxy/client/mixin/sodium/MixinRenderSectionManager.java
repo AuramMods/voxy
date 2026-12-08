@@ -4,9 +4,11 @@ import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
+import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.gl.device.CommandList;
+import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.executor.ChunkBuilder;
@@ -14,6 +16,8 @@ import me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 import me.jellysquid.mods.sodium.client.render.chunk.map.ChunkTrackerHolder;
 //? if 1.21.1
 //import me.jellysquid.mods.sodium.client.render.chunk.translucent_sorting.SortBehavior;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.SectionPos;
 import net.minecraft.world.level.ChunkPos;
@@ -44,6 +48,15 @@ public class MixinRenderSectionManager {
         CallbackInfo ci
     ) {
         this.bottomSectionY = this.level.getMinBuildHeight()>>4;
+    }
+
+    @Inject(method = "renderLayer", at = @At("HEAD"))
+    private void voxy$beginTerrainCoverage(ChunkRenderMatrices matrices, TerrainRenderPass pass,
+                                          double x, double y, double z, CallbackInfo ci) {
+        // A folded solid layer submits several face batches before the cutout handoff.
+        if (pass != DefaultTerrainRenderPasses.SOLID || IrisUtil.irisShadowActive()) return;
+        var system = ((IGetVoxyRenderSystem) this.level.levelRenderer).voxy$getRenderSystem();
+        if (system != null) system.nearTerrainCoverage.beginSolidPass();
     }
 
     @Inject(method = "onChunkRemoved", at = @At("HEAD"))

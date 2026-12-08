@@ -47,7 +47,6 @@ public class MixinNearTerrainCoverage {
             voxy$opaquePass = renderer.getShadowTerrainCoverage();
         } else if (pass == DefaultTerrainRenderPasses.SOLID) {
             voxy$opaquePass = renderer.nearTerrainCoverage;
-            voxy$opaquePass.beginSolidPass();
         } else if (pass == DefaultTerrainRenderPasses.CUTOUT) {
             voxy$collectTranslucentSections(lists, camera, renderer.nearTerrainCoverage);
         }
