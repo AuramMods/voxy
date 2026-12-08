@@ -4,6 +4,7 @@ import com.mojang.blaze3d.vertex.PoseStack;
 import com.simibubi.create.content.contraptions.AbstractContraptionEntity;
 import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
 import me.cortex.voxy.client.compat.LodPipelineHooks;
+import me.cortex.voxy.client.compat.PlanetTerrainBatches;
 import me.cortex.voxy.client.compat.distant.DistantBlockShader;
 import me.cortex.voxy.client.compat.distant.DistantMesh;
 import me.cortex.voxy.client.compat.distant.DistantVertexCapture;
@@ -12,6 +13,7 @@ import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.commonImpl.compat.create.CreateShapeRevision;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -20,7 +22,10 @@ import net.minecraft.world.level.Level;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
+import org.joml.Matrix4d;
+import org.joml.Matrix4dc;
 import org.joml.Matrix4f;
+import org.joml.Vector3d;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -187,15 +192,14 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             if (seen.contains(entry.getKey())) return false;
             if (snapshot.live) this.save(mc.level, entry.getKey(), snapshot);
             snapshot.live = false;
-            double dx = snapshot.x - camera.x;
-            double dy = snapshot.y - camera.y;
-            double dz = snapshot.z - camera.z;
-            if (now - snapshot.lastSeen >= 2000 && dx * dx + dy * dy + dz * dz < reachSq) {
+            var position = ViewPosition.of(level, snapshot.x, snapshot.y, snapshot.z, camera.x, camera.y, camera.z);
+            double distanceSq = position.distanceSquared();
+            if (now - snapshot.lastSeen >= 2000 && distanceSq < reachSq) {
                 if (snapshot.mesh != null) snapshot.mesh.free();
                 return true;
             }
             double max = distanceFor(snapshot) + 32.0;
-            if (dx * dx + dy * dy + dz * dz > max * max) {
+            if (distanceSq > max * max) {
                 if (snapshot.mesh != null) snapshot.mesh.free();
                 return true;
             }
@@ -269,10 +273,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                             .translate(-0.5f, -0.5f, -0.5f);
                 }
             }
-            double dx = worldX - viewport.cameraX;
-            double dy = worldY - viewport.cameraY;
-            double dz = worldZ - viewport.cameraZ;
-            double distanceSq = dx * dx + dy * dy + dz * dz;
+            var position = ViewPosition.of(mc.level, worldX, worldY, worldZ, viewport.cameraX, viewport.cameraY, viewport.cameraZ);
+            double distanceSq = position.distanceSquared();
             double max = distanceFor(snapshot);
             boolean liveOwns = entity instanceof AbstractContraptionEntity
                     && !entity.isRemoved()
@@ -296,7 +298,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
                 bound = true;
             }
-            transform.set(viewport.MVP).translate((float) dx, (float) dy, (float) dz).mul(local);
+            position.apply(transform.set(viewport.MVP)).mul(local);
             DistantBlockShader.uploadTransform(transform);
             DistantBlockShader.uploadLight(snapshot.light);
             snapshot.mesh.draw();
@@ -323,8 +325,37 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         if (snapshot.train ? !VoxyConfig.CONFIG.distantTrains : !VoxyConfig.CONFIG.distantContraptions) return false;
         double reach = Math.max(16.0, mc.options.getEffectiveRenderDistance() * 16.0);
         double max = distanceFor(snapshot);
-        double distanceSq = entity.position().distanceToSqr(camera);
+        double distanceSq = ViewPosition.of(mc.level, entity.getX(), entity.getY(), entity.getZ(),
+                camera.x, camera.y, camera.z).distanceSquared();
         return distanceSq >= reach * reach && distanceSq <= max * max;
+    }
+
+    /** Snapshot positions stay in storage coordinates until a camera takes ownership of the draw. */
+    private record ViewPosition(double x, double y, double z, Matrix4d rotation) {
+        static ViewPosition of(ClientLevel level, double x, double y, double z, double eyeX, double eyeY, double eyeZ) {
+            Matrix4dc observer = null, source = null;
+            for (var frame : PlanetTerrainBatches.frames(level)) {
+                var bounds = frame.getFirst();
+                if (eyeX >= bounds.minX && eyeX < bounds.maxX && eyeZ >= bounds.minZ && eyeZ < bounds.maxZ)
+                    observer = frame.getSecond();
+                if (x >= bounds.minX && x < bounds.maxX && z >= bounds.minZ && z < bounds.maxZ)
+                    source = frame.getSecond();
+            }
+            if (source == observer || source == null || observer == null)
+                return new ViewPosition(x - eyeX, y - eyeY, z - eyeZ, null);
+            var basis = observer.invert(new Matrix4d()).mul(source);
+            var point = basis.transformPosition(new Vector3d(x, y, z)).sub(eyeX, eyeY, eyeZ);
+            return new ViewPosition(point.x, point.y, point.z, basis.setTranslation(0, 0, 0));
+        }
+
+        double distanceSquared() {
+            return x * x + y * y + z * z;
+        }
+
+        Matrix4f apply(Matrix4f model) {
+            model.translate((float)x, (float)y, (float)z);
+            return rotation == null ? model : model.mul(new Matrix4f(rotation));
+        }
     }
 
     private static double distanceFor(Snapshot snapshot) {
@@ -356,9 +387,8 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             double z = net.minecraft.util.Mth.lerp(amount, previous.z(), current.z());
             float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(current.yaw() - previous.yaw()) * amount;
             float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-            model.identity()
-                    .translate((float) (x - viewport.cameraX), (float) (y - viewport.cameraY + 0.5),
-                            (float) (z - viewport.cameraZ))
+            ViewPosition.of(Minecraft.getInstance().level, x, y + 0.5, z, viewport.cameraX, viewport.cameraY, viewport.cameraZ)
+                    .apply(model.identity())
                     .rotateY((float) Math.toRadians(yaw))
                     .rotateX((float) Math.toRadians(pitch));
             if (current.upsideDown()) model.rotateZ((float) Math.PI);
