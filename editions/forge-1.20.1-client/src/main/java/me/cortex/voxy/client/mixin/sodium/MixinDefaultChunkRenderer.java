@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.mixin.sodium;
 
 import me.cortex.voxy.client.VoxyClient;
+import me.cortex.voxy.client.compat.PlanetTerrainBatches;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.util.IrisUtil;
@@ -35,7 +36,7 @@ public abstract class MixinDefaultChunkRenderer extends ShaderChunkRenderer {
         CallbackInfo ci) {
         if (VoxyClient.disableSodiumChunkRender() && !IrisUtil.irisShadowActive()) {
             super.begin(renderPass);
-            this.doRender(matrices, renderPass, camera);
+            this.doRender(matrices, renderPass, camera, renderLists);
             super.end(renderPass);
             ci.cancel();
         }
@@ -46,15 +47,15 @@ public abstract class MixinDefaultChunkRenderer extends ShaderChunkRenderer {
         //? if 1.21.1
         //boolean indexedRenderingEnabled,
         CallbackInfo ci) {
-        this.doRender(matrices, renderPass, camera);
+        this.doRender(matrices, renderPass, camera, renderLists);
     }
 
     @Unique
-    private void doRender(ChunkRenderMatrices matrices, TerrainRenderPass renderPass, CameraTransform camera) {
+    private void doRender(ChunkRenderMatrices matrices, TerrainRenderPass renderPass, CameraTransform camera, ChunkRenderListIterable lists) {
         if (IrisUtil.irisShadowActive()) {
             return;
         }
-        if (renderPass == DefaultTerrainRenderPasses.CUTOUT) {
+        if (renderPass == DefaultTerrainRenderPasses.CUTOUT && !PlanetTerrainBatches.isAuxiliary(lists)) {
             var renderer = ((IGetVoxyRenderSystem) Minecraft.getInstance().levelRenderer).voxy$getRenderSystem();
             if (renderer != null) {
                 Viewport<?> viewport;
