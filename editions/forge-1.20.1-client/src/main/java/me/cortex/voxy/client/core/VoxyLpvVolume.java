@@ -16,6 +16,10 @@ import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.util.SimpleBitStorage;
+import net.minecraft.util.ZeroBitStorage;
 import net.minecraft.world.level.chunk.PalettedContainer;
 import org.lwjgl.opengl.GL;
 import org.lwjgl.system.MemoryUtil;
@@ -24,6 +28,8 @@ import java.nio.ShortBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.IdentityHashMap;
+import java.util.HashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
@@ -57,6 +63,12 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private ShortBuffer pixels;
     private ShortBuffer uploadedPixels;
     private CompletableFuture<LpvUploadPlan> pending;
+    private IdentityHashMap<LevelChunkSection, ClientSection> previousSections = new IdentityHashMap<>();
+    // Worker-owned, bounded to the preceding request. Identity ties reused live blocks to an exact palette snapshot.
+    private IdentityHashMap<ClientSection, Boolean> liveResults = new IdentityHashMap<>();
+    private HashMap<Long, CachedSection> cachedResults = new HashMap<>();
+    private Request lastRead;
+    private final int[] blockRuns;
     private Request requested;
     private List<LevelChunk> requestedClientChunks = List.of();
     private Request uploaded;
@@ -75,6 +87,8 @@ public final class VoxyLpvVolume implements AutoCloseable {
                     case "8" -> 256;
                     default -> 0;
                 }).orElse(0);
+        // Keep the existing direct rebuild for the cheaper 64³ and 128³ volumes.
+        this.blockRuns = this.side == 256 ? new int[WorldSection.SECTION_VOLUME] : null;
     }
 
     void invalidate() {
@@ -162,20 +176,52 @@ public final class VoxyLpvVolume implements AutoCloseable {
         return this.texture;
     }
 
-    private static List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request) {
+    private List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request) {
         var sections = new ArrayList<ClientSection>();
+        var current = this.blockRuns == null ? this.previousSections : new IdentityHashMap<LevelChunkSection, ClientSection>();
         for (var chunk : chunks) {
             int firstY = Math.max(chunk.getMinSection(), request.y >> 4);
             int lastY = Math.min(chunk.getMaxSection() - 1, (request.y + request.side - 1) >> 4);
             for (int y = firstY; y <= lastY; y++) {
                 var section = chunk.getSection(y - chunk.getMinSection());
                 if (section.hasOnlyAir()) continue;
-                // Copy the packed palette on the client thread. The worker reads no mutable chunk state.
-                sections.add(new ClientSection(chunk.getPos().getMinBlockX(), y << 4,
-                        chunk.getPos().getMinBlockZ(), section.getStates().copy()));
+                var states = section.getStates();
+                var snapshot = this.previousSections.get(section);
+                int x = chunk.getPos().getMinBlockX();
+                int z = chunk.getPos().getMinBlockZ();
+                if (snapshot == null || snapshot.x != x || snapshot.y != (y << 4) || snapshot.z != z
+                        || !sameStates(states, snapshot.states)) {
+                    // SingleValuePalette.copy() shares its palette. Packet reads can replace that value.
+                    var copy = states.data.storage instanceof ZeroBitStorage
+                            ? new PalettedContainer<>(Block.BLOCK_STATE_REGISTRY, states.get(0, 0, 0),
+                                    PalettedContainer.Strategy.SECTION_STATES)
+                            : states.copy();
+                    snapshot = new ClientSection(x, y << 4, z, copy);
+                }
+                if (this.blockRuns != null) current.put(section, snapshot);
+                sections.add(snapshot);
             }
         }
+        this.previousSections = current;
         return sections;
+    }
+
+    private static boolean sameStates(PalettedContainer<BlockState> live, PalettedContainer<BlockState> saved) {
+        var a = live.data;
+        var b = saved.data;
+        if (a.storage instanceof ZeroBitStorage) {
+            return b.storage instanceof ZeroBitStorage && live.get(0, 0, 0) == saved.get(0, 0, 0);
+        }
+        if (!(a.storage instanceof SimpleBitStorage) || !(b.storage instanceof SimpleBitStorage)
+                || a.storage.getBits() != b.storage.getBits()
+                || !Arrays.equals(a.storage.getRaw(), b.storage.getRaw())) return false;
+        if (a.palette == b.palette) return true;
+        int entries = a.palette.getSize();
+        if (entries != b.palette.getSize()) return false;
+        for (int id = 0; id < entries; id++) {
+            if (a.palette.valueFor(id) != b.palette.valueFor(id)) return false;
+        }
+        return true;
     }
 
     private record ClientSection(int x, int y, int z, PalettedContainer<BlockState> states) {}
@@ -185,12 +231,24 @@ public final class VoxyLpvVolume implements AutoCloseable {
         var mapper = this.world.getMapper();
         IntUnaryOperator shaderMaterial = blockId -> this.cachedMaterials.computeIfAbsent(blockId,
                 (int id) -> this.getMaterial(mapper.getBlockStateFromBlockId(id), blockIds));
+        var previous = this.uploaded == this.lastRead ? this.lastRead : null;
+        var currentLive = this.blockRuns == null ? this.liveResults : new IdentityHashMap<ClientSection, Boolean>();
+        var currentCached = this.blockRuns == null ? this.cachedResults : new HashMap<Long, CachedSection>();
         boolean nonEmpty = false;
         for (var section : liveSections) {
             if (this.closing) return false;
-            nonEmpty |= copyClientSection(section.x, section.y, section.z, request,
-                    index -> this.getMaterial(section.states.get(index & 15, index >> 8, (index >> 4) & 15), blockIds),
-                    this.pixels);
+            Boolean prior = this.liveResults.get(section);
+            boolean written;
+            if (previous != null && prior != null && sameClip(previous, request, section.x, section.y, section.z, 16)) {
+                written = prior;
+                if (written) copyPrevious(previous, request, section.x, section.y, section.z, 16);
+            } else {
+                written = copyClientSection(section.x, section.y, section.z, request,
+                        index -> this.getMaterial(section.states.get(index & 15, index >> 8, (index >> 4) & 15), blockIds),
+                        this.pixels);
+            }
+            nonEmpty |= written;
+            if (this.blockRuns != null) currentLive.put(section, written);
         }
         for (int y = request.firstSectionY; y <= request.lastSectionY; y++) {
             for (int z = request.z >> 5; z <= (request.z + this.side - 1) >> 5; z++) {
@@ -202,8 +260,26 @@ public final class VoxyLpvVolume implements AutoCloseable {
                     try {
                         synchronized (section) {
                             if (section.getNonEmptyBlockCount() != 0) {
-                                nonEmpty |= copySection(section._unsafeGetRawDataArray(), x << 5, y << 5, z << 5,
-                                        request, shaderMaterial, this.pixels);
+                                long[] data = section._unsafeGetRawDataArray();
+                                if (this.blockRuns == null) {
+                                    nonEmpty |= copySection(data, x << 5, y << 5, z << 5, request, shaderMaterial, this.pixels);
+                                    continue;
+                                }
+                                var cached = this.cachedResults.get(section.key);
+                                int owner = request.cachedMask(x, z);
+                                boolean sameInput = cached != null && cached.matches(data);
+                                if (previous != null && sameInput && cached.owner == owner
+                                        && sameClip(previous, request, x << 5, y << 5, z << 5, 32)) {
+                                    if (cached.written) {
+                                        copyCachedArea(previous, request, x, y, z, owner);
+                                    }
+                                } else {
+                                    boolean written = copySection(data, x << 5, y << 5, z << 5,
+                                            request, shaderMaterial, this.pixels);
+                                    cached = new CachedSection(sameInput ? cached.runs : encodeBlockRuns(data, this.blockRuns), owner, written);
+                                }
+                                nonEmpty |= cached.written;
+                                currentCached.put(section.key, cached);
                             }
                         }
                     } finally {
@@ -212,7 +288,77 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 }
             }
         }
+        this.liveResults = currentLive;
+        this.cachedResults = currentCached;
+        this.lastRead = request;
         return nonEmpty;
+    }
+
+    // Only block IDs feed the lighting material lookup. A run stores the 20-bit ID and a 12-bit length minus one.
+    record CachedSection(int[] runs, int owner, boolean written) {
+        boolean matches(long[] voxels) {
+            int offset = 0;
+            for (int run : runs) {
+                int blockId = run >>> 12;
+                int end = offset + (run & 4095) + 1;
+                while (offset < end) {
+                    if (Mapper.getBlockId(voxels[offset++]) != blockId) return false;
+                }
+            }
+            return true;
+        }
+    }
+
+    static int[] encodeBlockRuns(long[] voxels, int[] scratch) {
+        int count = 0;
+        int offset = 0;
+        while (offset < voxels.length) {
+            int start = offset;
+            int blockId = Mapper.getBlockId(voxels[offset++]);
+            int limit = Math.min(start + 4096, voxels.length);
+            while (offset < limit && Mapper.getBlockId(voxels[offset]) == blockId) offset++;
+            scratch[count++] = (blockId << 12) | (offset - start - 1);
+        }
+        return Arrays.copyOf(scratch, count);
+    }
+
+    private static boolean sameClip(Request a, Request b, int x, int y, int z, int width) {
+        return sameRange(a.x, b.x, x, width, b.side) && sameRange(a.y, b.y, y, width, b.side)
+                && sameRange(a.z, b.z, z, width, b.side);
+    }
+
+    private static boolean sameRange(int before, int after, int origin, int width, int side) {
+        return Math.max(before, origin) == Math.max(after, origin)
+                && Math.min(before + side, origin + width) == Math.min(after + side, origin + width);
+    }
+
+    private void copyCachedArea(Request previous, Request request, int x, int y, int z, int owner) {
+        if (owner == 15) {
+            copyPrevious(previous, request, x << 5, y << 5, z << 5, 32);
+            return;
+        }
+        for (int dz = 0; dz < 2; dz++) {
+            for (int dx = 0; dx < 2; dx++) {
+                if ((owner & (1 << (dx + 2 * dz))) == 0) continue;
+                for (int dy = 0; dy < 2; dy++) {
+                    copyPrevious(previous, request, (x << 5) + dx * 16,
+                            (y << 5) + dy * 16, (z << 5) + dz * 16, 16);
+                }
+            }
+        }
+    }
+
+    private void copyPrevious(Request before, Request after, int x, int y, int z, int width) {
+        int left = Math.max(after.x, x);
+        int length = Math.min(after.x + side, x + width) - left;
+        if (length <= 0) return;
+        for (int iz = Math.max(after.z, z); iz < Math.min(after.z + side, z + width); iz++) {
+            for (int iy = Math.max(after.y, y); iy < Math.min(after.y + side, y + width); iy++) {
+                int src = left - before.x + side * (iy - before.y + side * (iz - before.z));
+                int dst = left - after.x + side * (iy - after.y + side * (iz - after.z));
+                this.pixels.put(dst, this.uploadedPixels, src, length);
+            }
+        }
     }
 
     static boolean copySection(long[] data, int originX, int originY, int originZ, Request request,
@@ -409,6 +555,13 @@ public final class VoxyLpvVolume implements AutoCloseable {
             int dz = z - this.firstChunkZ;
             return dx >= 0 && dx < this.chunksX && dz >= 0 && dz < this.chunksZ
                     && this.cachedChunks[dx + dz * this.chunksX];
+        }
+
+        int cachedMask(int sectionX, int sectionZ) {
+            int x = sectionX << 1;
+            int z = sectionZ << 1;
+            return (needsCachedChunk(x, z) ? 1 : 0) | (needsCachedChunk(x + 1, z) ? 2 : 0)
+                    | (needsCachedChunk(x, z + 1) ? 4 : 0) | (needsCachedChunk(x + 1, z + 1) ? 8 : 0);
         }
 
         boolean intersectsCachedChunks(int sectionX, int sectionZ) {
