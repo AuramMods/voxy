@@ -31,6 +31,8 @@ layout(location = 1) out vec2 uv;
 #endif
 layout(location = 2) out float boundaryDistanceSquared;
 layout(location = 3) out vec3 trackLocalPosition;
+layout(location = 6) flat out ivec4 storageSection;
+
 
 #ifdef VOXY_DIRECT_TARGETS
 #define DIRECT_COVER_BINDING 7
@@ -69,12 +71,15 @@ void main() {
     uint cornerId = gl_VertexID&3;
 
     trackLocalPosition = getQuadCornerPoint(quad, cornerId);
+    ivec3 origin = (getLoDPosition(pos) << getLoDLevel(pos)) * 32;
+    int face = planetFaceCount > 0 ? planetFaceAt(origin.xz + ivec2(extractPos(quadData[uint(gl_VertexID)>>2]).xz) * (1 << getLoDLevel(pos))) : -1;
+    storageSection = ivec4(origin, face);
     #ifdef VOXY_DIRECT_TARGETS
     uint detail = getLoDLevel(pos);
-    coverLocalPosition = trackLocalPosition - vec3(((getLoDPosition(pos) << detail) - baseSectionPos) * 32);
+    coverLocalPosition = planetFaceCount > 0 ? trackLocalPosition : trackLocalPosition - vec3(((getLoDPosition(pos) << detail) - baseSectionPos) * 32);
     coverMask = ivec2(lookupCoverMask(pos), 1 << detail);
     #endif
-    vec3 boundaryOffset = trackLocalPosition - cameraSubPos;
+    vec3 boundaryOffset = face >= 0 ? planetRelative(face, origin, trackLocalPosition) : trackLocalPosition - cameraSubPos;
     boundaryDistanceSquared = dot(boundaryOffset, boundaryOffset);
 
     gl_Position =
@@ -84,6 +89,14 @@ void main() {
     #endif
     #endif
     (getQuadCornerPos(quad, cornerId));
+    if (planetFaceCount > 0) {
+        if (face < 0) {
+            gl_Position = vec4(2, 2, 2, 1);
+        } else {
+            gl_Position = MVP * vec4(boundaryOffset + cameraSubPos, 1.0);
+            gl_Position.xy += taaOffset * gl_Position.w;
+        }
+    }
     #ifdef VOXY_SHADOW_PASS
         gl_Position = voxyShadowPosition(gl_Position);
     #endif

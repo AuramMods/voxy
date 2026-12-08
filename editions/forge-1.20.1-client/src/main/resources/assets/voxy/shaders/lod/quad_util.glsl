@@ -210,7 +210,7 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
     uint lodLevel = getLoDLevel(sPos);
     float lodScale = 1<<lodLevel;
     ivec3 lodPos = getLoDPosition(sPos);
-    ivec3 baseSection = (lodPos<<lodLevel) - baseSectionPos;
+    ivec3 baseSection = planetFaceCount > 0 ? ivec3(0) : (lodPos<<lodLevel) - baseSectionPos;
 
     uint face = extractFace(rawQuad);
     uint modelId = extractStateId(rawQuad);

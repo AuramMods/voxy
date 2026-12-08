@@ -22,6 +22,7 @@ layout(location = 1) in vec2 uv;
 #endif
 layout(location = 2) in float boundaryDistanceSquared;
 layout(location = 3) in vec3 trackLocalPosition;
+layout(location = 6) flat in ivec4 storageSection;
 #ifdef VOXY_DIRECT_TARGETS
 layout(binding = 7, std430) readonly buffer DirectCoverBuffer { uint coverWords[]; };
 layout(location = 4) in vec3 coverLocalPosition;
@@ -230,7 +231,7 @@ ivec3 fragmentBlock() {
     vec3 inside = trackLocalPosition;
     uint axis = face < 2u ? 1u : (face < 4u ? 2u : 0u);
     inside[axis] += (face & 1u) == 0u ? 0.001 : -0.001;
-    return ivec3(floor(inside)) + baseSectionPos * 32;
+    return ivec3(floor(inside)) + (planetFaceCount > 0 ? storageSection.xyz : baseSectionPos * 32);
 }
 
 int lookupNearSection(ivec3 section, uint mask, uint offset) {
@@ -286,6 +287,18 @@ void main() {
     #endif
     #endif
 
+    int strip = storageSection.w;
+    if (planetFaceCount > 0 && strip >= 0 && strip < 6) {
+        ivec3 block = fragmentBlock();
+        ivec4 region = planetRegion[strip];
+        int x = abs(block.x - (region.x + region.z) / 2);
+        int z = abs(block.z);
+        int y = block.y - planetEye[strip].w;
+        // For equal components canonical ownership prefers vertical faces, then east/west.
+        bool vertical = strip == 0 || strip == 2;
+        bool eastWest = strip == 1 || strip == 3;
+        if (y < max(x,z) || (!vertical && y == x) || (!vertical && !eastWest && y == z)) discard;
+    }
     uint leafHash = 0u;
     vec2 localUV = modf(uv, tile);
     if (useBalancedLeafCutout()) {
@@ -374,7 +387,7 @@ void main() {
     }
 
     if (streamedTerrainRadiusSquared > 0.0) {
-        vec2 offset = trackLocalPosition.xz - cameraSubPos.xz;
+        vec2 offset = strip >= 0 ? (vec2(storageSection.xz - planetEye[strip].xz) + trackLocalPosition.xz) : trackLocalPosition.xz - cameraSubPos.xz;
         if (dot(offset, offset) > streamedTerrainRadiusSquared) discard;
     }
 
@@ -444,6 +457,11 @@ void main() {
     #endif
 
     uint face = faceTowardViewer(getFace());
+    if (strip >= 0) {
+        vec3 normal = vec3(face >= 4u, face < 2u, face >= 2u && face < 4u) * ((face & 1u) == 0u ? -1.0 : 1.0);
+        normal = mat3(planetRotation[strip]) * normal;
+        face = (abs(normal.y) > 0.5 ? 0u : abs(normal.z) > 0.5 ? 2u : 4u) + uint(normal.x + normal.y + normal.z > 0.0);
+    }
     voxy_emitFragment(VoxyFragmentParameters(colour, tile, texPos, face, modelId, getLightmapUv(interData.y), tint, model.customId));
 
     #endif

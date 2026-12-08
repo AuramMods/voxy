@@ -20,7 +20,9 @@ layout(binding = SCENE_UNIFORM_BINDING, std140) uniform SceneUniform {
     float renderDistance;
     bool shadowPass;
     float lodDistanceScaleSquared;
+#import <voxy:lod/planet_uniforms.glsl>
 };
+#import <voxy:lod/planet_position.glsl>
 
 #import <voxy:lod/hierarchical/queue.glsl>
 #import <voxy:lod/hierarchical/node.glsl>
@@ -195,7 +197,7 @@ void main() {
         unpackNode(node, nodeId);
 
         //Check if were inside the render distastance before traversince
-        if (isWithinRenderDistance(node)) {
+        if (planetFaceCount > 0 || isWithinRenderDistance(node)) {
             traverse(node);
         }
 

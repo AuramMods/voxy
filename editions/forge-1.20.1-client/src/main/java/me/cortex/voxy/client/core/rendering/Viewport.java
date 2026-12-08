@@ -16,6 +16,7 @@ import java.lang.reflect.Field;
 public abstract class Viewport <A extends Viewport<A>> {
     //public final HiZBuffer2 hiZBuffer = new HiZBuffer2();
     public final HiZBuffer hiZBuffer;
+    public final PlanetFrameUniforms planetFrames = new PlanetFrameUniforms();
     public GlBuffer nearTerrainSections;
     public float shadowCasterRange;
 
@@ -104,6 +105,7 @@ public abstract class Viewport <A extends Viewport<A>> {
     }
 
     public A update() {
+        planetFrames.update(cameraX, cameraY, cameraZ);
         //MVP
         this.projection.mul(this.modelView, this.MVP);
 

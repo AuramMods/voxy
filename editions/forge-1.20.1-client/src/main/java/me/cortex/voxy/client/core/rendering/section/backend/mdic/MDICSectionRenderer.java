@@ -209,6 +209,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     private void uploadUniformBuffer(MDICViewport viewport) {
         long ptr = UploadStream.INSTANCE.upload(this.uniform, 0, 1024);
+        viewport.planetFrames.write(ptr);
 
         var mat = viewport.isShadowPass()
                 ? viewport.vanillaProjection.mul(viewport.modelView, new Matrix4f())

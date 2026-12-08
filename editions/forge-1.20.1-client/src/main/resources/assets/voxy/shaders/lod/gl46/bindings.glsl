@@ -11,7 +11,19 @@ layout(binding = 0, std140) uniform SceneUniform {
     uint lodDebugTint;
     vec4 shadowReceiverPlanes[4];
     int shadowTileResolution;
+#import <voxy:lod/planet_uniforms.glsl>
 };
+#import <voxy:lod/planet_position.glsl>
+
+ivec3 cameraRelativeSection(ivec3 storage, uint detail) {
+    ivec3 relative = storage - (baseSectionPos >> detail);
+    if (planetFaceCount == 0) return relative;
+    ivec3 origin = (storage << detail) * 32;
+    int size = 32 << detail;
+    int face = planetFaceAt(origin.xz);
+    if (face < 0 || planetFaceAt(origin.xz + size - 1) != face) return ivec3(0);
+    return storage - (planetEye[face].xyz >> int(5u + detail));
+}
 
 //TODO: see if making the stride 2*4*4 bytes or something cause you get that 16 byte write
 struct DrawCommand {

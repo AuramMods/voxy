@@ -203,6 +203,7 @@ public class HierarchicalOcclusionTraverser {
 
     private int uploadUniform(Viewport<?> viewport) {
         long ptr = UploadStream.INSTANCE.upload(this.uniformBuffer, 0, 1024);
+        viewport.planetFrames.write(ptr);
 
         writeNative(ptr, viewport.MVP); ptr += 4*4*4;
 

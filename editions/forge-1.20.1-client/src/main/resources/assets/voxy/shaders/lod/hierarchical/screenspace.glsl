@@ -76,6 +76,19 @@ void setupScreenspace(in UnpackedNode node) {
 
     vec3 basePos = vec3(((node.pos<<node.lodLevel)-camSecPos)<<5)-camSubSecPos;
 
+    if (planetFaceCount > 0) {
+        ivec3 origin = (node.pos << node.lodLevel) * 32;
+        int size = 32 << node.lodLevel;
+        int face = planetFaceAt(origin.xz);
+        if (face < 0 || planetFaceAt(origin.xz + size - 1) != face) {
+            // A coarse section can intersect multiple storage regions. Its quads select their own frame.
+            _frustumCulled = false;
+            return;
+        }
+        vec3 a = planetRelative(face, origin, vec3(0.0));
+        vec3 b = planetRelative(face, origin, vec3(size));
+        basePos = min(a, b);
+    }
     _frustumCulled = outsideFrustum(frustum, basePos, float(32<<node.lodLevel));
 
     //Fast exit

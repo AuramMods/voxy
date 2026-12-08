@@ -41,7 +41,7 @@ void main() {
     SectionMeta meta = sectionData[indirectLookup[drawId]];
     uint detail = extractDetail(meta);
 
-    uvec3 rel = abs(extractPosition(meta)-(baseSectionPos>>detail));
+    uvec3 rel = abs(cameraRelativeSection(extractPosition(meta), detail));
     uint dist = (rel.x+rel.y+rel.z)<<detail;
     //The -1 is because we want 0 to TRANSLUCENT_WRITE_BASE, exclusive of ending, not inclusive (0->1023)
     dist = (TRANSLUCENT_WRITE_BASE-1)-min(dist, (TRANSLUCENT_WRITE_BASE-1));
