@@ -15,6 +15,9 @@ import org.lwjgl.system.MemoryUtil;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.LongFunction;
+import java.util.function.LongConsumer;
+import java.util.function.Consumer;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -32,10 +35,11 @@ public final class DirectLodTerrain {
     private static final long[] NO_SECTIONS = {};
     private static final int RETENTION_LIMIT = 32_768;
     private static final int CACHED_PARENT_LIMIT = 64;
-    private static final int WARM_TILE_LIMIT = 512;
+    private static final int WARM_TILE_LIMIT = 4096;
     private static final int WARM_SCAN_BUDGET = 64;
     private static final float WARM_RADIUS = 2048;
-    private static final long NO_WARM_JOB = LodStageScheduler.NO_DOWNGRADE;
+    private static final int WARM_FETCH_LIMIT = 16;
+    private static final int WARM_BUILD_LIMIT = 8;
     private static final long VIEW_INTERVAL = TimeUnit.MILLISECONDS.toNanos(50);
     private static final long MESH_DEMAND_INTERVAL = TimeUnit.MILLISECONDS.toNanos(100);
     private static final long DOWNGRADE_INTERVAL = TimeUnit.SECONDS.toNanos(1);
@@ -46,7 +50,7 @@ public final class DirectLodTerrain {
     private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
     private record Selection(LodDemandView view, LodTargetPlan plan, LongOpenHashSet keys) {}
-    private record WarmPlan(Selection selection, long[] keys) {}
+    private record WarmPlan(Selection selection, long[] keys, LongOpenHashSet members) {}
     private enum Tile { WAITING, DRAWABLE, EMPTY, UNAVAILABLE, REMOVING }
 
     private final AsyncNodeManager nodes;
@@ -85,7 +89,7 @@ public final class DirectLodTerrain {
     private int meshDemand;
     private Selection requestedWarmPlan;
     private int warmCursor;
-    private long warmJob = NO_WARM_JOB;
+    private WarmPlan activeWarmPlan;
     private long nextMeshDemandSample = System.nanoTime();
     private boolean masksDirty;
 
@@ -114,7 +118,10 @@ public final class DirectLodTerrain {
                 else {
                     var keys = LodTargetPlan.offscreen(selection.view, WARM_RADIUS, selection.keys::contains,
                             () -> this.pending.get() != null || this.completed != selection || !this.running);
-                    if (keys != null) this.warmPlan = new WarmPlan(selection, keys);
+                    if (keys != null) {
+                        if (keys.length > WARM_TILE_LIMIT) keys = Arrays.copyOf(keys, WARM_TILE_LIMIT);
+                        this.warmPlan = new WarmPlan(selection, keys, new LongOpenHashSet(keys));
+                    }
                 }
                 continue;
             }
@@ -220,6 +227,10 @@ public final class DirectLodTerrain {
             LodWorkTrace.section("directRetry", key, 0, this.viewId);
         }
 
+        var warm = this.warmPlan;
+        boolean warmPlanChanged = warm != null && warm.selection == this.current && warm != this.activeWarmPlan;
+        if (warmPlanChanged) this.activeWarmPlan = warm;
+
         boolean underPressure = this.tiles.size() > RETENTION_LIMIT
                 || this.nodes.getUsedGeometryCapacity() > this.nodes.getGeometryCapacity() * 3 / 4;
         if (underPressure && (changedView || !this.changedTiles.isEmpty())) {
@@ -261,7 +272,7 @@ public final class DirectLodTerrain {
             capacity = this.network == null ? 0 : this.network.capacity();
             primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
             this.stage = primary.detail();
-            if (this.network != null && this.network.preempt(this.current.keys, this.stage, LodStageScheduler.LOOKAHEAD_LIMIT)) {
+            if (this.stage >= 0 && this.network != null && this.network.preempt(this.current.keys, this.stage, LodStageScheduler.LOOKAHEAD_LIMIT)) {
                 capacity = this.network.capacity();
                 primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
                 this.stage = primary.detail();
@@ -271,7 +282,7 @@ public final class DirectLodTerrain {
 
         this.revealOrder.release(now, changedView || !this.changedTiles.isEmpty() || restored, this.revealCenter,
                 this::readyToReveal, this::revealIfWanted);
-        if (changedView || !this.changedTiles.isEmpty() || restored) {
+        if (changedView || warmPlanChanged || !this.changedTiles.isEmpty() || restored) {
             int cached = 0;
             var entries = this.tiles.long2ObjectEntrySet().fastIterator();
             while (entries.hasNext()) {
@@ -280,7 +291,8 @@ public final class DirectLodTerrain {
                 var tile = entry.getValue();
                 if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
                 if (this.warmTiles.contains(key)) {
-                    if (!underPressure && tile != Tile.UNAVAILABLE && this.current.view.inRetentionRange(key)
+                    if (!underPressure && this.current.view.inRetentionRange(key)
+                            && (!warmPlanChanged || warm.members.contains(key))
                             && (!changedView || tile != Tile.WAITING)) continue;
                     this.warmTiles.remove(key);
                 }
@@ -311,7 +323,7 @@ public final class DirectLodTerrain {
             this.nodes.setAdmittedDetail(WorldEngine.MAX_LOD_LAYER, false);
             long[] connected = this.connectedDemand(capacity);
             if (connected.length != 0) this.network.fetch(connected, connected);
-            if (!underPressure && !this.nodes.hasQueuedMeshWork()) this.warmOffscreen();
+            if (!underPressure) this.warmOffscreen(WARM_FETCH_LIMIT, WorldEngine.MAX_LOD_LAYER);
             return;
         }
         int adjacent = this.stage + 1;
@@ -352,38 +364,62 @@ public final class DirectLodTerrain {
             var demand = LodStageScheduler.orderFetches(near, next);
             if (demand.length != 0) this.network.fetch(demand, connected);
         }
+        if (!underPressure && primary.fetch().length == 0 && preview.fetch().length == 0
+                && primary.build().length == 0 && preview.build().length == 0) {
+            this.warmOffscreen(LodStageScheduler.LOOKAHEAD_LIMIT, this.stage);
+        }
     }
 
-    private void warmOffscreen() {
-        if (this.warmJob != NO_WARM_JOB) {
-            if (this.status(this.warmJob) == LodStageScheduler.State.WAITING) return;
-            this.warmJob = NO_WARM_JOB;
-        }
-        if (this.warmTiles.size() >= WARM_TILE_LIMIT || (this.network != null && this.network.capacity() == 0)) return;
+    private void warmOffscreen(int fetchLimit, int admittedDetail) {
         if (this.requestedWarmPlan != this.current) {
             this.requestedWarmPlan = this.current;
             this.pendingWarmPlan.set(this.current);
             LockSupport.unpark(this.planner);
             return;
         }
-        var plan = this.warmPlan;
-        if (plan == null || plan.selection != this.current) return;
-        int end = Math.min(plan.keys.length, this.warmCursor + WARM_SCAN_BUDGET);
-        while (this.warmCursor < end) {
-            long key = plan.keys[this.warmCursor++];
-            switch (this.status(key)) {
-                case NEEDS_DATA -> this.network.fetch(new long[]{key}, NO_SECTIONS);
-                case NEEDS_MESH -> {
+        var plan = this.activeWarmPlan;
+        if (plan == null || plan.selection != this.current || this.warmCursor >= plan.keys.length) return;
+        // Reserve most of the connection for a new view. Local builds do not need a network slot.
+        int fetchSlots = this.network == null ? 0 : Math.max(0, fetchLimit - this.network.inFlight());
+        int buildSlots = WARM_BUILD_LIMIT;
+        for (int pending : this.waiting) buildSlots -= pending;
+        this.warmCursor = admitWarmWindow(plan.keys, this.warmCursor, fetchSlots, buildSlots, admittedDetail,
+                this::status, key -> {
                     this.warmTiles.add(key);
                     this.enqueueBuild(key);
+                    LodWorkTrace.section("directOffscreenWarmup", key, 0, this.viewId);
+                }, keys -> this.network.fetch(keys, NO_SECTIONS));
+    }
+
+    static int admitWarmWindow(long[] keys, int cursor, int fetchSlots, int buildSlots, int admittedDetail,
+                               LongFunction<LodStageScheduler.State> status,
+                               LongConsumer build, Consumer<long[]> request) {
+        LongArrayList fetch = null;
+        int end = Math.min(keys.length, cursor + WARM_SCAN_BUDGET);
+        int firstPending = end;
+        for (int i = cursor; i < end; i++) {
+            long key = keys[i];
+            switch (status.apply(key)) {
+                case NEEDS_DATA -> {
+                    firstPending = Math.min(firstPending, i);
+                    if (fetchSlots > 0) {
+                        if (fetch == null) fetch = new LongArrayList(fetchSlots);
+                        fetch.add(key);
+                        fetchSlots--;
+                    }
                 }
-                default -> { continue; }
+                case NEEDS_MESH -> {
+                    if (buildSlots > 0 && WorldEngine.getLevel(key) <= admittedDetail) {
+                        build.accept(key);
+                        buildSlots--;
+                    } else firstPending = Math.min(firstPending, i);
+                }
+                case WAITING -> firstPending = Math.min(firstPending, i);
+                default -> {}
             }
-            this.warmJob = key;
-            LodWorkTrace.section("directOffscreenWarmup", key, 0, this.viewId);
-            if (!this.warmTiles.contains(key)) this.warmCursor--;
-            break;
         }
+        if (fetch != null) request.accept(fetch.toLongArray());
+        return firstPending;
     }
 
     private boolean isLateDowngrade(LodTargetPlan.Target target) {

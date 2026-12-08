@@ -144,10 +144,6 @@ public class AsyncNodeManager {
         this.renderService.setPlannedMeshDemand(count);
     }
 
-    public boolean hasQueuedMeshWork() {
-        return this.renderService.getQueuedMeshJobs() != 0;
-    }
-
     public boolean usesDirectTargets() {
         return this.directPublication != null;
     }

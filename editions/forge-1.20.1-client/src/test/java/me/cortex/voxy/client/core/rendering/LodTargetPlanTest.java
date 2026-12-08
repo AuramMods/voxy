@@ -12,6 +12,32 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class LodTargetPlanTest {
     @Test
+    void offscreenWindowBatchesDownloadsAndBuildsWhileEarlierDataIsPending() {
+        long[] keys = new long[6];
+        for (int i = 0; i < keys.length; i++) keys[i] = WorldEngine.getWorldSectionId(0, i, 0, 0);
+        var states = new LodStageScheduler.State[]{LodStageScheduler.State.WAITING,
+                LodStageScheduler.State.NEEDS_DATA, LodStageScheduler.State.NEEDS_DATA,
+                LodStageScheduler.State.NEEDS_DATA, LodStageScheduler.State.NEEDS_MESH,
+                LodStageScheduler.State.NEEDS_MESH};
+        var builds = new java.util.ArrayList<Long>();
+        var requests = new java.util.ArrayList<long[]>();
+        int cursor = DirectLodTerrain.admitWarmWindow(keys, 0, 2, 1, 0,
+                key -> states[WorldEngine.getX(key)], builds::add, requests::add);
+        assertEquals(0, cursor);
+        assertEquals(java.util.List.of(keys[4]), builds);
+        assertEquals(1, requests.size());
+        assertArrayEquals(new long[]{keys[1], keys[2]}, requests.get(0));
+
+        java.util.Arrays.fill(states, LodStageScheduler.State.EMPTY);
+        states[5] = LodStageScheduler.State.NEEDS_MESH;
+        cursor = DirectLodTerrain.admitWarmWindow(keys, cursor, 0, 1, 0,
+                key -> states[WorldEngine.getX(key)], builds::add, requests::add);
+        assertEquals(keys.length, cursor);
+        assertEquals(java.util.List.of(keys[4], keys[5]), builds);
+        assertEquals(1, requests.size());
+    }
+
+    @Test
     void warmsNearestHiddenTilesWithinRangeThatCanBeReusedWhenTurning() {
         var projection = new Matrix4f().perspective(1.2f, 1.5f, 0.1f, 2048);
         var view = new LodDemandView(4, 10, 12, 0, 32, 512, 1, new FrustumIntersection(projection));

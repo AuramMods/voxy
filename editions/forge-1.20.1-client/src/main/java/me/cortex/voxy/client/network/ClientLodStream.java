@@ -111,6 +111,10 @@ public final class ClientLodStream {
             if (this.data.get(key) == Data.UNAVAILABLE) this.data.remove(key);
         }
 
+        public int inFlight() {
+            return this.waiting.size();
+        }
+
         public int capacity() {
             return LodChannel.MAX_OFFER - this.waiting.size();
         }
