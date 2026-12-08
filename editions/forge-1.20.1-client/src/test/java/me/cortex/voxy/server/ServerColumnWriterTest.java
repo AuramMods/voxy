@@ -82,7 +82,7 @@ class ServerColumnWriterTest {
             }
             var missing = new java.util.concurrent.atomic.AtomicBoolean();
             var writer = new ServerColumnWriter(fixture.world, fixture.storage, fixture.compression,
-                    section -> pos -> pos != here ? pos : missing.get() ? BlockPos.asLong(4099, 7, 9) : owner);
+                    section -> pos -> pos != here ? pos : missing.get() ? BlockPos.asLong(4099, 7, 9) : owner, null);
             for (boolean unavailable : new boolean[]{false, true}) {
                 missing.set(unavailable);
                 try (var input = fixture.prepare(0, 0, 1)) {
@@ -91,6 +91,31 @@ class ServerColumnWriterTest {
                     assertEquals(stone, input.sections()[0].get(0, 4, 7, 9));
                     assertEquals(2, input.sections()[0].lvl0NonAirCount);
                 }
+            }
+        }
+    }
+
+    @Test
+    void publishesPreviouslyMissingPaddingWithItsOwner(@TempDir Path temp) throws Exception {
+        try (var fixture = new Fixture(temp.resolve("planet.sqlite"))) {
+            long here = BlockPos.asLong(4, 7, 9), owner = BlockPos.asLong(67, 7, 9);
+            long target = net.minecraft.core.SectionPos.blockToSection(here);
+            var writer = new ServerColumnWriter(fixture.world, fixture.storage, fixture.compression,
+                    section -> pos -> pos == here ? owner : pos,
+                    (section, emit) -> { if (section == net.minecraft.core.SectionPos.blockToSection(owner)) emit.accept(target); });
+            long base = WorldEngine.getWorldSectionId(0, 0, 0, 0);
+            int index = me.cortex.voxy.common.world.WorldSection.getIndex(4, 7, 9);
+            long before;
+            try (var neighbor = fixture.prepare(0, 0, 1)) {
+                writer.commit(neighbor, true, () -> true);
+                before = fixture.storage.read(base).section().voxels()[index];
+            }
+            try (var source = fixture.prepare(4, 0, 1)) {
+                long value = source.sections()[0].get(0, 3, 7, 9);
+                assertNotEquals(before, value);
+                var keys = writer.commit(source, true, () -> true);
+                assertTrue(Arrays.stream(keys).anyMatch(key -> key == base));
+                assertEquals(value, fixture.storage.read(base).section().voxels()[index]);
             }
         }
     }

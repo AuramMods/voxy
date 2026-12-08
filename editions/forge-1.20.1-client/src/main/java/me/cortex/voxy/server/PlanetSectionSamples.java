@@ -31,11 +31,21 @@ public final class PlanetSectionSamples {
         return images.apply(generator);
     }
 
+    private static Function<ChunkGenerator, BiConsumer<Long, LongConsumer>> sections = generator -> null;
+
+    static BiConsumer<Long, LongConsumer> paddedSections(ChunkGenerator generator) {
+        return sections.apply(generator);
+    }
+
     private PlanetSectionSamples() {}
 
     @SubscribeEvent
     @SuppressWarnings("unchecked")
     public static void connect(InterModProcessEvent event) {
+        event.getIMCStream("cubism_padded_sections_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> sections = (Function<ChunkGenerator, BiConsumer<Long, LongConsumer>>)
+                        message.messageSupplier().get());
         event.getIMCStream("cubism_padded_columns_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))
                 .forEach(message -> images = (Function<ChunkGenerator, BiConsumer<BlockPos, LongConsumer>>)
@@ -109,6 +119,43 @@ public final class PlanetSectionSamples {
             if (changed) WorldVoxilizedSectionMipper.mipSection(section, world.getMapper());
         } finally {
             for (var tile : tiles.values()) if (tile != null) tile.release();
+        }
+    }
+
+    /** Repair an already stored neighbor in the same transaction as its newly available owner. */
+    static void refresh(WorldEngine world, VoxelizedSection source, long targetSection, LongUnaryOperator owner,
+                        VoxelizedSection scratch) {
+        int sx = SectionPos.x(targetSection), sy = SectionPos.y(targetSection), sz = SectionPos.z(targetSection);
+        var tile = world.acquireIfExists(0, sx >> 1, sy >> 1, sz >> 1);
+        if (tile == null) return;
+        int bx = sx << 4, by = sy << 4, bz = sz << 4;
+        boolean changed = false;
+        long sourceSection = SectionPos.asLong(source.x, source.y, source.z);
+        scratch.setPosition(sx, sy, sz);
+        scratch.lvl0NonAirCount = 0;
+        try {
+            int first = WorldSection.getIndex(bx & 31, by & 31, bz & 31);
+            // LOD-0 coverage is stored per Minecraft section. Leave ungenerated terrain absent.
+            if (!tile.getSurfaceData().isKnownVoxel(first)) return;
+            long[] stored = tile._unsafeGetRawDataArray();
+            for (int i = 0; i < 4096; i++) {
+                int x = bx + (i & 15), y = by + (i >> 8), z = bz + ((i >> 4) & 15);
+                long pos = owner.applyAsLong(BlockPos.asLong(x, y, z));
+                long value = stored[WorldSection.getIndex(x & 31, y & 31, z & 31)];
+                if (SectionPos.blockToSection(pos) == sourceSection) {
+                    long canonical = source.get(0, BlockPos.getX(pos) & 15, BlockPos.getY(pos) & 15, BlockPos.getZ(pos) & 15);
+                    changed |= value != canonical;
+                    value = canonical;
+                }
+                scratch.section[i] = value;
+                if (!Mapper.isAir(value)) scratch.lvl0NonAirCount++;
+            }
+        } finally {
+            tile.release();
+        }
+        if (changed) {
+            WorldVoxilizedSectionMipper.mipSection(scratch, world.getMapper());
+            me.cortex.voxy.common.world.WorldUpdater.insertUpdate(world, scratch);
         }
     }
 

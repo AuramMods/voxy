@@ -136,7 +136,8 @@ public final class ServerLodService implements AutoCloseable {
                     var world = new WorldEngine(storage);
                     var level = this.server.getLevel(key);
                     var owners = level == null ? null : PlanetSectionSamples.forGenerator(level.getChunkSource().getGenerator());
-                    return new Dimension(world, storage, new ServerColumnWriter(world, storage, this.premeshCompression, owners), cache.streamWorld());
+                    var padded = level == null ? null : PlanetSectionSamples.paddedSections(level.getChunkSource().getGenerator());
+                    return new Dimension(world, storage, new ServerColumnWriter(world, storage, this.premeshCompression, owners, padded), cache.streamWorld());
                 } catch (RuntimeException | Error ex) {
                     storage.close();
                     throw ex;

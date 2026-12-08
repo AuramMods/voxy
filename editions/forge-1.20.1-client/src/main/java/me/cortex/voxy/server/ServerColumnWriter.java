@@ -14,6 +14,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
+import me.cortex.voxy.common.voxelization.VoxelizedSection;
+import java.util.function.BiConsumer;
+import java.util.function.LongConsumer;
 import java.util.function.BooleanSupplier;
 import java.util.function.LongFunction;
 import java.util.function.LongUnaryOperator;
@@ -32,13 +35,17 @@ final class ServerColumnWriter {
     private final ArrayDeque<Queued> pending = new ArrayDeque<>();
     private boolean draining;
     private final LongFunction<LongUnaryOperator> sectionOwners;
+    private final BiConsumer<Long, LongConsumer> paddedSections;
+    private final VoxelizedSection paddedScratch;
 
     ServerColumnWriter(WorldEngine world, LodSectionStorage storage, ThreadPoolExecutor compression) {
-        this(world, storage, compression, null);
+        this(world, storage, compression, null, null);
     }
 
     ServerColumnWriter(WorldEngine world, LodSectionStorage storage, ThreadPoolExecutor compression,
-                       LongFunction<LongUnaryOperator> sectionOwners) {
+                       LongFunction<LongUnaryOperator> sectionOwners, BiConsumer<Long, LongConsumer> paddedSections) {
+        this.paddedSections = paddedSections;
+        this.paddedScratch = paddedSections == null ? null : VoxelizedSection.createEmpty();
         this.sectionOwners = sectionOwners;
         this.world = world;
         this.storage = storage;
@@ -125,6 +132,10 @@ final class ServerColumnWriter {
                     if (this.sectionOwners != null) PlanetSectionSamples.fill(this.world, section,
                             this.sectionOwners.apply(SectionPos.asLong(section.x, section.y, section.z)), write.chunk().neighbors);
                     WorldUpdater.insertUpdate(this.world, section);
+                    if (this.paddedSections != null) {
+                        this.paddedSections.accept(SectionPos.asLong(section.x, section.y, section.z), target ->
+                                PlanetSectionSamples.refresh(this.world, section, target, this.sectionOwners.apply(target), this.paddedScratch));
+                    }
                 }
                 changedForColumn[index] = keys.toLongArray();
                 columns.add(column);
