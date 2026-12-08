@@ -12,6 +12,23 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class LodTargetPlanTest {
     @Test
+    void sharesOneFrontierAcrossDistantStorageStrips() {
+        var views = new java.util.ArrayList<LodDemandView>();
+        for (int x : new int[]{0, 640, -10000000}) {
+            var bounds = new net.minecraft.world.phys.AABB(x - 32, 0, -32, x + 32, 32, 32);
+            views.add(new LodDemandView(x, 16, 0, 0, 32, 96, 8, null, bounds, java.util.List.of()));
+        }
+        var combined = new LodDemandView(0, 16, 0, 0, 32, 96, 8, null, null, views);
+        var plan = LodTargetPlan.select(combined, () -> false);
+        var expected = new HashSet<Long>();
+        for (var view : views) expected.addAll(keys(LodTargetPlan.select(view, () -> false)));
+        assertEquals(12, expected.size());
+        assertEquals(expected, keys(plan));
+        assertEquals(12, plan.stage(0).size());
+        assertEquals(0, LodTargetPlan.offscreen(combined, 96, expected::contains, () -> false).length);
+    }
+
+    @Test
     void offscreenWindowBatchesDownloadsAndBuildsWhileEarlierDataIsPending() {
         long[] keys = new long[6];
         for (int i = 0; i < keys.length; i++) keys[i] = WorldEngine.getWorldSectionId(0, i, 0, 0);

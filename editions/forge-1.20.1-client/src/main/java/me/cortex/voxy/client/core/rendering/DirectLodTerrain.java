@@ -150,7 +150,7 @@ public final class DirectLodTerrain {
         if (!next.equals(this.signature) && now >= this.nextView) {
             this.signature = next;
             this.nextView = now + VIEW_INTERVAL;
-            this.requested = LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision);
+            this.requested = LodDemandView.captureFolded(viewport, this.minY, this.maxY, radius, subdivision);
             this.pending.set(this.requested);
             LockSupport.unpark(this.planner);
         }

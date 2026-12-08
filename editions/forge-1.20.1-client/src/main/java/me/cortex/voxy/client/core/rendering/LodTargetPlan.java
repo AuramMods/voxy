@@ -36,16 +36,27 @@ public final class LodTargetPlan {
         for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) targets.add(new ArrayList<>());
         int detail = WorldEngine.MAX_LOD_LAYER;
         int size = LodDemandView.sectionSize(detail);
-        int minX = firstSection(view.x() - view.radius(), size);
-        int maxX = lastSection(view.x() + view.radius(), size);
-        int minZ = firstSection(view.z() - view.radius(), size);
-        int maxZ = lastSection(view.z() + view.radius(), size);
-        int minY = Math.floorDiv(view.minY(), size);
-        int maxY = Math.floorDiv(view.maxY() - 1, size);
-        for (int z = minZ; z <= maxZ; z++) {
-            for (int x = minX; x <= maxX; x++) {
-                if (superseded.getAsBoolean()) return null;
-                for (int y = minY; y <= maxY; y++) addVisible(view, targets, detail, x, y, z, rejections);
+        var roots = view.faces().isEmpty() ? null : new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+        for (var face : view.faces().isEmpty() ? List.of(view) : view.faces()) {
+            var bounds = face.bounds();
+            double minBlockX = face.x() - face.radius(), maxBlockX = face.x() + face.radius();
+            double minBlockZ = face.z() - face.radius(), maxBlockZ = face.z() + face.radius();
+            if (bounds != null) {
+                minBlockX = Math.max(minBlockX, bounds.minX);
+                maxBlockX = Math.min(maxBlockX, bounds.maxX);
+                minBlockZ = Math.max(minBlockZ, bounds.minZ);
+                maxBlockZ = Math.min(maxBlockZ, bounds.maxZ);
+                if (minBlockX > maxBlockX || minBlockZ > maxBlockZ) continue;
+            }
+            for (int z = firstSection(minBlockZ, size); z <= lastSection(maxBlockZ, size); z++) {
+                for (int x = firstSection(minBlockX, size); x <= lastSection(maxBlockX, size); x++) {
+                    if (superseded.getAsBoolean()) return null;
+                    for (int y = Math.floorDiv(face.minY(), size); y <= Math.floorDiv(face.maxY() - 1, size); y++) {
+                        if (roots == null || roots.add(WorldEngine.getWorldSectionId(detail, x, y, z))) {
+                            addVisible(view, targets, detail, x, y, z, rejections);
+                        }
+                    }
+                }
             }
         }
         var stages = new ArrayList<List<Target>>(targets.size());

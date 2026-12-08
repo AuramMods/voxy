@@ -1,6 +1,12 @@
 package me.cortex.voxy.client.compat;
 
+import com.mojang.datafixers.util.Pair;
+import java.util.List;
+import java.util.function.Function;
 import java.util.function.Predicate;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.phys.AABB;
+import org.joml.Matrix4dc;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
@@ -10,11 +16,20 @@ import net.minecraftforge.fml.event.lifecycle.InterModProcessEvent;
 public final class PlanetTerrainBatches {
     private static Predicate<Object> auxiliary = list -> false;
 
+    private static Function<ClientLevel, List<Pair<AABB, Matrix4dc>>> frames = level -> List.of();
+
+    public static List<Pair<AABB, Matrix4dc>> frames(ClientLevel level) {
+        return level == null ? List.of() : frames.apply(level);
+    }
+
     private PlanetTerrainBatches() {}
 
     @SubscribeEvent
     @SuppressWarnings("unchecked")
     public static void connect(InterModProcessEvent event) {
+        event.getIMCStream("cubism_storage_frames_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> frames = (Function<ClientLevel, List<Pair<AABB, Matrix4dc>>>) message.messageSupplier().get());
         event.getIMCStream("cubism_auxiliary_batch_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))
                 .forEach(message -> auxiliary = (Predicate<Object>) message.messageSupplier().get());
