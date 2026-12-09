@@ -25,6 +25,7 @@ import net.minecraftforge.eventbus.api.SubscribeEvent;
 import org.joml.Matrix4d;
 import org.joml.Matrix4dc;
 import org.joml.Matrix4f;
+import org.joml.Quaternionf;
 import org.joml.Vector3d;
 
 import java.util.HashMap;
@@ -243,9 +244,11 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     || !snapshotId(candidate).equals(entry.getKey())) entity = null;
             if (entity instanceof AbstractContraptionEntity contraptionEntity && !entity.isRemoved()) {
                 float partial = mc.getFrameTime();
-                worldX = net.minecraft.util.Mth.lerp(partial, entity.xOld, entity.getX());
-                worldY = net.minecraft.util.Mth.lerp(partial, entity.yOld, entity.getY());
-                worldZ = net.minecraft.util.Mth.lerp(partial, entity.zOld, entity.getZ());
+                var point = InterpolatedPosition.of(mc.level, partial, entity.xOld, entity.yOld, entity.zOld,
+                        entity.getX(), entity.getY(), entity.getZ());
+                worldX = point.x;
+                worldY = point.y;
+                worldZ = point.z;
                 POSE.pushPose();
                 try {
                     contraptionEntity.applyLocalTransforms(POSE, partial);
@@ -259,19 +262,12 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 var previous = snapshot.remoteTrack.previous == null ? current : snapshot.remoteTrack.previous;
                 float amount = Math.max(0.0f, Math.min(1.25f,
                         (float) (System.nanoTime() - current.receivedNanos()) / snapshot.remoteTrack.intervalNanos));
-                worldX = net.minecraft.util.Mth.lerp(amount, previous.x(), current.x());
-                worldY = net.minecraft.util.Mth.lerp(amount, previous.y(), current.y());
-                worldZ = net.minecraft.util.Mth.lerp(amount, previous.z(), current.z());
-                if (current.train()) {
-                    float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(
-                            current.yaw() - previous.yaw()) * amount;
-                    float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-                    local = liveLocal.identity().translate(0.0f, 0.5f, 0.0f)
-                            .rotateY((float) Math.toRadians(-yaw))
-                            .rotateZ((float) Math.toRadians(pitch))
-                            .rotateY((float) Math.toRadians(current.initialYaw()))
-                            .translate(-0.5f, -0.5f, -0.5f);
-                }
+                var point = InterpolatedPosition.of(mc.level, amount, previous.x(), previous.y(), previous.z(),
+                        current.x(), current.y(), current.z());
+                worldX = point.x;
+                worldY = point.y;
+                worldZ = point.z;
+                if (current.train()) local = point.trainModel(liveLocal, previous, current, amount);
             }
             var position = ViewPosition.of(mc.level, worldX, worldY, worldZ, viewport.cameraX, viewport.cameraY, viewport.cameraZ);
             double distanceSq = position.distanceSquared();
@@ -330,6 +326,48 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         return distanceSq >= reach * reach && distanceSq <= max * max;
     }
 
+    /** Intermediate samples stay in the receiving face, including when the storage strips are far apart. */
+    private record InterpolatedPosition(double x, double y, double z, Matrix4d previousBasis) {
+        static InterpolatedPosition of(ClientLevel level, float t, double oldX, double oldY, double oldZ,
+                                       double x, double y, double z) {
+            var previous = ViewPosition.of(level, oldX, oldY, oldZ, x, y, z);
+            if (previous.rotation != null) {
+                oldX = x + previous.x;
+                oldY = y + previous.y;
+                oldZ = z + previous.z;
+            }
+            return new InterpolatedPosition(net.minecraft.util.Mth.lerp(t, oldX, x),
+                    net.minecraft.util.Mth.lerp(t, oldY, y), net.minecraft.util.Mth.lerp(t, oldZ, z), previous.rotation);
+        }
+
+        Matrix4f trainModel(Matrix4f model, IntegratedContraptionTracker.Pose previous,
+                            IntegratedContraptionTracker.Pose current, float t) {
+            model.identity().translate(0, 0.5f, 0);
+            rotate(model, -previous.yaw(), previous.pitch(), -current.yaw(), current.pitch(), t, true);
+            return model.rotateY((float)Math.toRadians(current.initialYaw())).translate(-0.5f, -0.5f, -0.5f);
+        }
+
+        void rotate(Matrix4f model, float oldYaw, float oldPitch, float yaw, float pitch, float t, boolean body) {
+            if (previousBasis == null) {
+                model.rotateY((float)Math.toRadians(oldYaw + net.minecraft.util.Mth.wrapDegrees(yaw - oldYaw) * t));
+                float angle = (float)Math.toRadians(net.minecraft.util.Mth.lerp(t, oldPitch, pitch));
+                if (body) model.rotateZ(angle);
+                else model.rotateX(angle);
+                return;
+            }
+            var before = new Quaternionf().setFromNormalized(previousBasis).rotateY((float)Math.toRadians(oldYaw));
+            var after = new Quaternionf().rotateY((float)Math.toRadians(yaw));
+            if (body) {
+                before.rotateZ((float)Math.toRadians(oldPitch));
+                after.rotateZ((float)Math.toRadians(pitch));
+            } else {
+                before.rotateX((float)Math.toRadians(oldPitch));
+                after.rotateX((float)Math.toRadians(pitch));
+            }
+            model.rotate(before.slerp(after, t));
+        }
+    }
+
     /** Snapshot positions stay in storage coordinates until a camera takes ownership of the draw. */
     private record ViewPosition(double x, double y, double z, Matrix4d rotation) {
         static ViewPosition of(ClientLevel level, double x, double y, double z, double eyeX, double eyeY, double eyeZ) {
@@ -382,15 +420,12 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             if (mesh == null) continue;
             var current = snapshot.currentBogeys.get(i);
             var previous = i < snapshot.previousBogeys.size() ? snapshot.previousBogeys.get(i) : current;
-            double x = net.minecraft.util.Mth.lerp(amount, previous.x(), current.x());
-            double y = net.minecraft.util.Mth.lerp(amount, previous.y(), current.y());
-            double z = net.minecraft.util.Mth.lerp(amount, previous.z(), current.z());
-            float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(current.yaw() - previous.yaw()) * amount;
-            float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-            ViewPosition.of(Minecraft.getInstance().level, x, y + 0.5, z, viewport.cameraX, viewport.cameraY, viewport.cameraZ)
-                    .apply(model.identity())
-                    .rotateY((float) Math.toRadians(yaw))
-                    .rotateX((float) Math.toRadians(pitch));
+            var level = Minecraft.getInstance().level;
+            var point = InterpolatedPosition.of(level, amount, previous.x(), previous.y() + 0.5, previous.z(),
+                    current.x(), current.y() + 0.5, current.z());
+            ViewPosition.of(level, point.x, point.y, point.z, viewport.cameraX, viewport.cameraY, viewport.cameraZ)
+                    .apply(model.identity());
+            point.rotate(model, previous.yaw(), previous.pitch(), current.yaw(), current.pitch(), amount, false);
             if (current.upsideDown()) model.rotateZ((float) Math.PI);
             DistantBlockShader.uploadTransform(transform.set(viewport.MVP).mul(model));
             mesh.draw();
@@ -795,18 +830,13 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 Pose previous = track.previous == null ? current : track.previous;
                 float amount = Math.max(0.0f, Math.min(1.0f,
                         (float) (now - current.receivedNanos()) / track.intervalNanos));
-                snapshot.x = net.minecraft.util.Mth.lerp(amount, previous.x(), current.x());
-                snapshot.y = net.minecraft.util.Mth.lerp(amount, previous.y(), current.y());
-                snapshot.z = net.minecraft.util.Mth.lerp(amount, previous.z(), current.z());
+                var point = InterpolatedPosition.of(level, amount, previous.x(), previous.y(), previous.z(),
+                        current.x(), current.y(), current.z());
+                snapshot.x = point.x;
+                snapshot.y = point.y;
+                snapshot.z = point.z;
                 if (current.train()) {
-                    float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(
-                            current.yaw() - previous.yaw()) * amount;
-                    float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-                    snapshot.local.identity().translate(0.0f, 0.5f, 0.0f)
-                            .rotateY((float) Math.toRadians(-yaw))
-                            .rotateZ((float) Math.toRadians(pitch))
-                            .rotateY((float) Math.toRadians(current.initialYaw()))
-                            .translate(-0.5f, -0.5f, -0.5f);
+                    point.trainModel(snapshot.local, previous, current, amount);
                 } else if (current.matrix() != null) {
                     snapshot.local.set(current.matrix());
                 } else {
@@ -990,11 +1020,10 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             var trailing = bogey.trailing();
             if (leading.edge == null || trailing.edge == null || !dimension.equals(bogey.getDimension())) return false;
             var first = leading.getPosition(train.graph);
-            var second = trailing.getPosition(train.graph);
-            var anchor = first.add(second).scale(0.5);
-            double dx = first.x - second.x;
-            double dy = first.y - second.y;
-            double dz = first.z - second.z;
+            var anchor = bogey.getAnchorPosition();
+            double dx = first.x - anchor.x;
+            double dy = first.y - anchor.y;
+            double dz = first.z - anchor.z;
             float yRot = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) + 90.0f;
             float xRot = (float) (Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * (180.0 / Math.PI));
             result.add(new BogeyPose(anchor.x, anchor.y, anchor.z, -yRot, xRot, bogey.isUpsideDown()));
