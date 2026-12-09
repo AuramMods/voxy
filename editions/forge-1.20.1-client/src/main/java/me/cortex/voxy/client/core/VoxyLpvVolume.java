@@ -61,6 +61,31 @@ public final class VoxyLpvVolume implements AutoCloseable {
             GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SWAP_BYTES
     };
 
+    // Iris can draw with the sampler active before a level or its first occupancy upload exists.
+    private static int emptyTexture;
+
+    public static int bindEmpty(int program, int boundsLocation) {
+        glProgramUniform4i(program, boundsLocation, 0, 0, 0, 0);
+        if (emptyTexture == 0) {
+            int previousTexture = glGetInteger(GL_TEXTURE_BINDING_3D);
+            int unpack = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
+            try {
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+                // The zero bounds exclude all reads. Only sampler completeness requires storage.
+                emptyTexture = allocateTexture(1, null);
+            } finally {
+                glBindTexture(GL_TEXTURE_3D, previousTexture);
+                glBindBuffer(GL_PIXEL_UNPACK_BUFFER, unpack);
+            }
+        }
+        return emptyTexture;
+    }
+
+    public static void closeEmptyTexture() {
+        if (emptyTexture != 0) glDeleteTextures(emptyTexture);
+        emptyTexture = 0;
+    }
+
     private final WorldEngine world;
     private final int side;
     private final Int2IntOpenHashMap cachedMaterials = new Int2IntOpenHashMap();
@@ -105,8 +130,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
     public int bind(int program, int boundsLocation) {
         var minecraft = Minecraft.getInstance();
         if (this.side == 0 || minecraft.level == null || this.closing) {
-            glProgramUniform4i(program, boundsLocation, 0, 0, 0, 0);
-            return 0;
+            return bindEmpty(program, boundsLocation);
         }
 
         if (this.pending != null && this.pending.isDone()) {
@@ -210,8 +234,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
         }
 
         if (this.uploaded == null) {
-            glProgramUniform4i(program, boundsLocation, 0, 0, 0, 0);
-            return 0;
+            return bindEmpty(program, boundsLocation);
         }
         glProgramUniform4i(program, boundsLocation, x - this.uploaded.x, y - this.uploaded.y,
                 z - this.uploaded.z, this.side);
@@ -574,7 +597,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 glPixelStorei(UNPACK_PARAMETERS[i], i == 0 ? 2 : 0);
             }
             if (this.texture == 0) {
-                this.texture = this.allocateTexture(this.pixels);
+                this.texture = allocateTexture(this.side, this.pixels);
                 written = this.side * this.side * this.side;
             } else if (plan.full()) {
                 glBindTexture(GL_TEXTURE_3D, this.texture);
@@ -588,7 +611,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 boolean shifted = dx != 0 || dy != 0 || dz != 0;
                 int target = this.texture;
                 if (shifted) {
-                    if (this.spareTexture == 0) this.spareTexture = this.allocateTexture(null);
+                    if (this.spareTexture == 0) this.spareTexture = allocateTexture(this.side, null);
                     target = this.spareTexture;
                     for (var area : plan.copies()) {
                         glCopyImageSubData(this.texture, GL_TEXTURE_3D, 0, area.x() + dx, area.y() + dy, area.z() + dz,
@@ -620,12 +643,12 @@ public final class VoxyLpvVolume implements AutoCloseable {
         if (LodWorkTrace.ENABLED) LodWorkTrace.section("lpvUpload", 0, (long) written * Short.BYTES, plan.uploads().size());
     }
 
-    private int allocateTexture(ShortBuffer initial) {
+    private static int allocateTexture(int side, ShortBuffer initial) {
         int id = glGenTextures();
         glBindTexture(GL_TEXTURE_3D, id);
         glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
         glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, this.side, this.side, this.side, 0,
+        glTexImage3D(GL_TEXTURE_3D, 0, GL_R16UI, side, side, side, 0,
                 GL_RED_INTEGER, GL_UNSIGNED_SHORT, initial);
         return id;
     }

@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.mixin.iris;
 
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
+import me.cortex.voxy.client.core.VoxyLpvVolume;
 import net.irisshaders.iris.gl.program.ProgramSamplers;
 import net.irisshaders.iris.gl.texture.TextureType;
 import org.spongepowered.asm.mixin.Final;
@@ -11,7 +12,6 @@ import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfoReturnable;
 
 import static org.lwjgl.opengl.GL20C.glGetUniformLocation;
-import static org.lwjgl.opengl.GL41C.glProgramUniform4i;
 
 @Mixin(value = ProgramSamplers.Builder.class, remap = false)
 abstract class MixinProgramSamplers {
@@ -28,8 +28,7 @@ abstract class MixinProgramSamplers {
         builder.addDynamicSampler(TextureType.TEXTURE_3D, () -> {
             var renderer = IGetVoxyRenderSystem.getNullable();
             if (renderer != null) return renderer.getLpvVolume().bind(programId, bounds);
-            glProgramUniform4i(programId, bounds, 0, 0, 0, 0);
-            return 0;
+            return VoxyLpvVolume.bindEmpty(programId, bounds);
         }, null, name);
     }
 }

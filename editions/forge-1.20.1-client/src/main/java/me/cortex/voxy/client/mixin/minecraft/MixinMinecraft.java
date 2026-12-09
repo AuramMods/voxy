@@ -3,6 +3,7 @@ package me.cortex.voxy.client.mixin.minecraft;
 import me.cortex.voxy.client.ClientSessionEvents;
 import me.cortex.voxy.client.compat.GlaAtlasUploads;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
+import me.cortex.voxy.client.core.VoxyLpvVolume;
 import net.minecraft.client.Minecraft;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
@@ -18,8 +19,9 @@ public class MixinMinecraft {
     }
 
     @Inject(method = "close", at = @At("HEAD"), remap = false)
-    private void voxy$freeAtlasUploadResources(CallbackInfo ci) {
+    private void voxy$freeRenderResources(CallbackInfo ci) {
         GlaAtlasUploads.close();
+        VoxyLpvVolume.closeEmptyTexture();
     }
 
     // 暂停菜单直接调用带 Screen 的重载，不能只挂无参入口。
