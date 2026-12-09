@@ -572,7 +572,10 @@ public final class DirectLodTerrain {
             long key = entry.getLongKey();
             int high = (int) (key >>> 32);
             int low = (int) key;
-            int slot = (high * 73856093 ^ low * 19349663) & (slots - 1);
+            // Fold the upper coordinate and LOD bits into the slot index, matching direct_cover.glsl.
+            int hash = high ^ (low * 0x9e3779b9);
+            hash = (hash ^ (hash >>> 16)) * 0x85ebca6b;
+            int slot = (hash ^ (hash >>> 13)) & (slots - 1);
             long address;
             while (MemoryUtil.memGetInt((address = base + 16L + slot * 16L) + 8) != 0) {
                 slot = (slot + 1) & (slots - 1);
