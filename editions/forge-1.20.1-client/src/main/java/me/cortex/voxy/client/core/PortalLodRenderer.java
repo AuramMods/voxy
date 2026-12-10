@@ -79,6 +79,12 @@ public final class PortalLodRenderer implements AutoCloseable {
         }
     }
 
+    /** Keeps the existing destination in memory while the aperture is covered, without starting a traversal. */
+    public void keepResident(UUID path, int frame) {
+        var view = views.get(path);
+        if (view != null) views.put(path, new UsedView(view.renderer(), frame, null));
+    }
+
     /** Reuses the draw list of this frame's opaque destination view after ownership has settled. */
     public void renderTranslucent(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
                                   float depthProjection, long[] nearSections) {
