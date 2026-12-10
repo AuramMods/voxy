@@ -31,6 +31,7 @@ public abstract class MixinStandardMacros {
             define((List<StringPair>) list, "VOXY_LPV_OCCUPANCY");
             define((List<StringPair>) list, "VOXY_PORTAL_GBUFFER");
             define((List<StringPair>) list, "VOXY_PORTAL_TRANSLUCENCY");
+            define((List<StringPair>) list, "VOXY_PORTAL_ANCESTORS");
             /*
             if (IrisShaderPatch.IMPERSONATE_DISTANT_HORIZONS) {
                 define((List<StringPair>) list, "DISTANT_HORIZONS");
