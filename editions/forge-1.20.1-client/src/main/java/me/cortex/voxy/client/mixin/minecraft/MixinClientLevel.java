@@ -62,7 +62,7 @@ public abstract class MixinClientLevel {
         if (old == updated) return;
 
         var renderer = IGetVoxyRenderSystem.getNullable();
-        if (renderer != null) renderer.invalidateLpv();
+        if (renderer != null) renderer.editLpv(pos);
 
         //TODO: is this _really_ needed, we should have enough processing power to not need todo it if its only a
         // block removal

@@ -1,15 +1,12 @@
 package me.cortex.voxy.client.core;
 
+import com.mojang.datafixers.util.Pair;
 import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.Object2IntMap;
 import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.compat.PlanetTerrainBatches;
-import net.minecraft.client.multiplayer.ClientLevel;
-import net.minecraft.world.phys.AABB;
-import org.joml.Matrix4d;
-import org.joml.Matrix4dc;
-import org.joml.Vector3d;
 import me.cortex.voxy.client.LodWorkTrace;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -18,6 +15,8 @@ import me.cortex.voxy.common.world.other.Mapper;
 import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.core.BlockPos;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.state.BlockState;
@@ -27,7 +26,12 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.util.SimpleBitStorage;
 import net.minecraft.util.ZeroBitStorage;
 import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.phys.AABB;
+import org.joml.Matrix4d;
+import org.joml.Matrix4dc;
+import org.joml.Vector3d;
 import org.lwjgl.opengl.GL;
+import org.lwjgl.system.MemoryStack;
 import org.lwjgl.system.MemoryUtil;
 
 import java.nio.ShortBuffer;
@@ -56,6 +60,7 @@ import static org.lwjgl.opengl.GL43C.glCopyImageSubData;
 /** Exact block material IDs from client chunks and cached LOD 0 for light propagation. */
 public final class VoxyLpvVolume implements AutoCloseable {
     private static final long REFRESH_INTERVAL = TimeUnit.MILLISECONDS.toNanos(750);
+    private static final int MAX_LIVE_EDITS = 64;
     private static final int[] UNPACK_PARAMETERS = {
             GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH, GL_UNPACK_IMAGE_HEIGHT,
             GL_UNPACK_SKIP_PIXELS, GL_UNPACK_SKIP_ROWS, GL_UNPACK_SKIP_IMAGES, GL_UNPACK_SWAP_BYTES
@@ -91,6 +96,9 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private final Int2IntOpenHashMap cachedMaterials = new Int2IntOpenHashMap();
     private final Reference2IntOpenHashMap<BlockState> liveMaterials = new Reference2IntOpenHashMap<>();
     private final AtomicLong changes = new AtomicLong();
+    // Keep point uploads separate from the immutable snapshots used by the volume worker.
+    private final LongOpenHashSet liveEdits = new LongOpenHashSet();
+    private final LongOpenHashSet liveOverrides = new LongOpenHashSet();
     private ShortBuffer pixels;
     private ShortBuffer uploadedPixels;
     private CompletableFuture<LpvUploadPlan> pending;
@@ -101,7 +109,6 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private Request lastRead;
     private final int[] blockRuns;
     private Request requested;
-    private boolean requestedFolded;
     private List<LevelChunk> requestedClientChunks = List.of();
     private Request uploaded;
     private long lastRequest;
@@ -127,6 +134,17 @@ public final class VoxyLpvVolume implements AutoCloseable {
         this.changes.incrementAndGet();
     }
 
+    void edit(BlockPos pos) {
+        this.invalidate();
+        if ((this.uploaded == null || this.uploaded.indexOf(pos) < 0)
+                && (this.requested == null || this.requested.indexOf(pos) < 0)) return;
+        long key = pos.asLong();
+        if (this.liveEdits.size() + this.liveOverrides.size() < MAX_LIVE_EDITS
+                || this.liveOverrides.contains(key)) {
+            this.liveEdits.add(key);
+        }
+    }
+
     public int bind(int program, int boundsLocation) {
         var minecraft = Minecraft.getInstance();
         if (this.side == 0 || minecraft.level == null || this.closing) {
@@ -136,6 +154,11 @@ public final class VoxyLpvVolume implements AutoCloseable {
         if (this.pending != null && this.pending.isDone()) {
             try {
                 var plan = this.pending.join();
+                boolean hasEdits = !this.liveEdits.isEmpty() || !this.liveOverrides.isEmpty();
+                // Avoid overlapping a shifted GL copy and a later CPU patch on macOS.
+                if (hasEdits && (plan == null || !plan.copies().isEmpty())) {
+                    plan = LpvUploadPlan.FULL;
+                }
                 if (plan != null) {
                     this.upload(plan);
                     this.uploaded = this.requested;
@@ -152,8 +175,10 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 this.lastRequest = System.nanoTime();
             } finally {
                 this.pending = null;
+                this.liveEdits.addAll(this.liveOverrides);
             }
         }
+        this.publishLiveEdits(minecraft.level);
 
         var camera = minecraft.gameRenderer.getMainCamera().getPosition();
         var frames = PlanetTerrainBatches.frames(minecraft.level);
@@ -177,7 +202,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
             var requests = new ArrayList<Request>();
             var faceChunks = new ArrayList<List<LevelChunk>>();
             var request = folded
-                    ? new Request(x, y, z, side, changes.get(), y, y + side, key -> false)
+                    ? new Request(x, y, z, side, changes.get(), y, y + side, key -> false, frames)
                     : storageRequest(level, x, y, z, clientChunks);
             if (folded) {
                 for (var frame : frames) {
@@ -193,9 +218,7 @@ public final class VoxyLpvVolume implements AutoCloseable {
                     requests.add(local);
                 }
             }
-            if (!request.matches(this.requested) || !clientChunks.equals(this.requestedClientChunks)
-                    || folded != this.requestedFolded) {
-                this.requestedFolded = folded;
+            if (!request.matches(this.requested) || !clientChunks.equals(this.requestedClientChunks)) {
                 this.requested = request;
                 this.requestedClientChunks = clientChunks;
                 if (request.firstSectionY <= request.lastSectionY) {
@@ -220,7 +243,9 @@ public final class VoxyLpvVolume implements AutoCloseable {
                         boolean filled = faces.isEmpty() ? this.read(request, blockIds, liveSections)
                                 : this.readFolded(request, faces, blockIds);
                         if (!filled) return null;
-                        if (previous == null || previousPixels == null) return LpvUploadPlan.FULL;
+                        if (previous == null || previousPixels == null || !request.frames.equals(previous.frames)) {
+                            return LpvUploadPlan.FULL;
+                        }
                         int dx = request.x - previous.x;
                         int dy = request.y - previous.y;
                         int dz = request.z - previous.z;
@@ -323,6 +348,42 @@ public final class VoxyLpvVolume implements AutoCloseable {
             }
         }
         return filled;
+    }
+
+    private void publishLiveEdits(ClientLevel level) {
+        if (this.uploaded == null || this.liveEdits.isEmpty()) return;
+        var chunks = (ICheekyClientChunkCache) level.getChunkSource();
+        var ids = WorldRenderingSettings.INSTANCE.getBlockStateIds();
+        var pos = new BlockPos.MutableBlockPos();
+        try (var stack = MemoryStack.stackPush(); var unpack = new PixelUnpack()) {
+            var word = stack.mallocShort(1);
+            glBindTexture(GL_TEXTURE_3D, this.texture);
+            for (var edits = this.liveEdits.iterator(); edits.hasNext();) {
+                long key = edits.nextLong();
+                pos.set(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key));
+                int index = this.uploaded.indexOf(pos);
+                if (index >= 0) {
+                    int x = index % this.side;
+                    int y = index / this.side % this.side;
+                    int z = index / (this.side * this.side);
+                    short snapshot = this.uploadedPixels.get(index);
+                    var chunk = chunks.voxy$cheekyGetChunk(pos.getX() >> 4, pos.getZ() >> 4);
+                    short material = chunk == null ? snapshot : (short) resolveMaterial(chunk.getBlockState(pos), ids);
+                    // An edit can restore the CPU value while the GPU still holds the prior edit.
+                    if (material != snapshot || this.liveOverrides.contains(key)) {
+                        glTexSubImage3D(GL_TEXTURE_3D, 0, x, y, z, 1, 1, 1, GL_RED_INTEGER, GL_UNSIGNED_SHORT,
+                                word.put(0, material));
+                    }
+                    if (material != snapshot) this.liveOverrides.add(key);
+                    else this.liveOverrides.remove(key);
+                } else if (this.pending != null && this.requested.indexOf(pos) >= 0) {
+                    this.liveOverrides.add(key);
+                } else {
+                    this.liveOverrides.remove(key);
+                }
+            }
+        }
+        this.liveEdits.clear();
     }
 
     private List<ClientSection> snapshotClientSections(List<LevelChunk> chunks, Request request,
@@ -571,10 +632,14 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private int getMaterial(BlockState state, Object2IntMap<BlockState> blockIds) {
         int material = this.liveMaterials.getOrDefault(state, -1);
         if (material >= 0) return material;
-        material = state.isAir() ? 0 : materialId(blockIds == null ? -1 : blockIds.getOrDefault(state, -1),
-                state.getLightEmission(), state.canOcclude());
+        material = resolveMaterial(state, blockIds);
         this.liveMaterials.put(state, material);
         return material;
+    }
+
+    private static int resolveMaterial(BlockState state, Object2IntMap<BlockState> blockIds) {
+        return state.isAir() ? 0 : materialId(blockIds == null ? -1 : blockIds.getOrDefault(state, -1),
+                state.getLightEmission(), state.canOcclude());
     }
 
     static int materialId(int mapped, int emission, boolean occludes) {
@@ -586,16 +651,8 @@ public final class VoxyLpvVolume implements AutoCloseable {
     private void upload(LpvUploadPlan plan) {
         if (!plan.full() && plan.uploads().isEmpty()) return;
 
-        int previousTexture = glGetInteger(GL_TEXTURE_BINDING_3D);
-        int previousUnpackBuffer = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
-        int[] unpack = new int[UNPACK_PARAMETERS.length];
         int written;
-        try {
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-            for (int i = 0; i < UNPACK_PARAMETERS.length; i++) {
-                unpack[i] = glGetInteger(UNPACK_PARAMETERS[i]);
-                glPixelStorei(UNPACK_PARAMETERS[i], i == 0 ? 2 : 0);
-            }
+        try (var unpack = new PixelUnpack()) {
             if (this.texture == 0) {
                 this.texture = allocateTexture(this.side, this.pixels);
                 written = this.side * this.side * this.side;
@@ -635,12 +692,29 @@ public final class VoxyLpvVolume implements AutoCloseable {
                     this.texture = target;
                 }
             }
-        } finally {
-            glBindTexture(GL_TEXTURE_3D, previousTexture);
-            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, previousUnpackBuffer);
-            for (int i = 0; i < UNPACK_PARAMETERS.length; i++) glPixelStorei(UNPACK_PARAMETERS[i], unpack[i]);
         }
         if (LodWorkTrace.ENABLED) LodWorkTrace.section("lpvUpload", 0, (long) written * Short.BYTES, plan.uploads().size());
+    }
+
+    private static final class PixelUnpack implements AutoCloseable {
+        private final int texture = glGetInteger(GL_TEXTURE_BINDING_3D);
+        private final int buffer = glGetInteger(GL_PIXEL_UNPACK_BUFFER_BINDING);
+        private final int[] parameters = new int[UNPACK_PARAMETERS.length];
+
+        private PixelUnpack() {
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+            for (int i = 0; i < UNPACK_PARAMETERS.length; i++) {
+                this.parameters[i] = glGetInteger(UNPACK_PARAMETERS[i]);
+                glPixelStorei(UNPACK_PARAMETERS[i], i == 0 ? 2 : 0);
+            }
+        }
+
+        @Override
+        public void close() {
+            glBindTexture(GL_TEXTURE_3D, this.texture);
+            glBindBuffer(GL_PIXEL_UNPACK_BUFFER, this.buffer);
+            for (int i = 0; i < UNPACK_PARAMETERS.length; i++) glPixelStorei(UNPACK_PARAMETERS[i], this.parameters[i]);
+        }
     }
 
     private static int allocateTexture(int side, ShortBuffer initial) {
@@ -669,9 +743,16 @@ public final class VoxyLpvVolume implements AutoCloseable {
         private final long revision;
         private final int firstChunkX, firstChunkZ, chunksX, chunksZ;
         private final boolean[] cachedChunks;
+        private final List<Pair<AABB, Matrix4dc>> frames;
 
         Request(int x, int y, int z, int side, long revision, int minBuildHeight, int maxBuildHeight,
                 LongPredicate vanillaChunkLoaded) {
+            this(x, y, z, side, revision, minBuildHeight, maxBuildHeight, vanillaChunkLoaded, List.of());
+        }
+
+        private Request(int x, int y, int z, int side, long revision, int minBuildHeight, int maxBuildHeight,
+                LongPredicate vanillaChunkLoaded, List<Pair<AABB, Matrix4dc>> frames) {
+            this.frames = frames;
             this.x = x;
             this.y = y;
             this.z = z;
@@ -695,7 +776,31 @@ public final class VoxyLpvVolume implements AutoCloseable {
 
         boolean matches(Request other) {
             return other != null && this.x == other.x && this.y == other.y && this.z == other.z
-                    && this.revision == other.revision && Arrays.equals(this.cachedChunks, other.cachedChunks);
+                    && this.revision == other.revision && this.frames.equals(other.frames)
+                    && Arrays.equals(this.cachedChunks, other.cachedChunks);
+        }
+
+        int indexOf(BlockPos storage) {
+            if (this.frames.isEmpty()) return indexOf(storage.getX(), storage.getY(), storage.getZ());
+            // An edit can arrive from a different storage strip than the observer. Use the same
+            // canonical cell and ownership rule as the background volume read.
+            double x = storage.getX() + 0.5;
+            double y = storage.getY() + 0.5;
+            double z = storage.getZ() + 0.5;
+            for (int i = 0; i < this.frames.size(); i++) {
+                var frame = this.frames.get(i);
+                if (!frame.getFirst().contains(x, y, z)) continue;
+                var cube = frame.getSecond().transformPosition(new Vector3d(x, y, z));
+                int cx = (int) cube.x, cy = (int) cube.y, cz = (int) cube.z;
+                return i == 6 || FoldedFace.owner(cx, cy, cz) == i ? indexOf(cx, cy, cz) : -1;
+            }
+            return -1;
+        }
+
+        private int indexOf(int x, int y, int z) {
+            int dx = x - this.x, dy = y - this.y, dz = z - this.z;
+            if (dx < 0 || dx >= this.side || dy < 0 || dy >= this.side || dz < 0 || dz >= this.side) return -1;
+            return dx + this.side * (dy + this.side * dz);
         }
 
         boolean needsCachedChunk(int x, int z) {
