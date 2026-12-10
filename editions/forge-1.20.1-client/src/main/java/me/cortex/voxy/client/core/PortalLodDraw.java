@@ -13,12 +13,23 @@ import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 /** Render-thread inputs for a single Optics aperture in the main Bliss G-buffer. */
 public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int owner, int stamp, int query,
                             int x, int y, int width, int height, int targetWidth, int targetHeight,
-                            Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane) {
-    public Matrix4f croppedProjection(Matrix4fc projection) {
-        return new Matrix4f().translation((targetWidth - 2.0f * x - width) / width,
-                        (targetHeight - 2.0f * y - height) / height, 0)
-                .scale((float) targetWidth / width, (float) targetHeight / height, 1)
-                .mul(projection);
+                            Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
+    public TraversalBounds traversalBounds() {
+        // A few conservative pixels keep the cull frustum stable through subpixel jitter.
+        return new TraversalBounds(Math.max(0, (x - 2) & ~7), Math.max(0, (y - 2) & ~7),
+                Math.min(targetWidth, (x + width + 9) & ~7), Math.min(targetHeight, (y + height + 9) & ~7),
+                targetWidth, targetHeight);
+    }
+
+    public record TraversalBounds(int left, int bottom, int right, int top, int screenWidth, int screenHeight) {
+        public Matrix4f croppedProjection(Matrix4fc projection) {
+            int width = right - left;
+            int height = top - bottom;
+            return new Matrix4f().translation((screenWidth - 2.0f * left - width) / width,
+                            (screenHeight - 2.0f * bottom - height) / height, 0)
+                    .scale((float) screenWidth / width, (float) screenHeight / height, 1)
+                    .mul(projection);
+        }
     }
 
     public void bind(Shader shader, int portalId) {

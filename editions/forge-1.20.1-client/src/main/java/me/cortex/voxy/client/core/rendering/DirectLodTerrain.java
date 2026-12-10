@@ -5,6 +5,7 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import me.cortex.voxy.client.LodWorkTrace;
+import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
@@ -55,7 +56,7 @@ public final class DirectLodTerrain {
 
     private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
-    private record PortalSignature(ViewSignature camera, int x, int y, int width, int height) {}
+    private record PortalSignature(ViewSignature camera, PortalLodDraw.TraversalBounds bounds) {}
     private record PortalCamera(PortalSignature signature, LodDemandView view) {}
     private record ShadowCamera(Matrix4fc lightSpace, LodDemandView view) {}
     private record Selection(LodDemandSet demand, LodTargetPlan plan, LongOpenHashSet keys) {}
@@ -166,8 +167,7 @@ public final class DirectLodTerrain {
 
     public void capturePortal(UUID path, Viewport<?> viewport, float radius, float subdivision) {
         var draw = viewport.portalDraw;
-        var next = new PortalSignature(signature(viewport, radius, subdivision), draw.x() / 8, draw.y() / 8,
-                draw.width() / 8, draw.height() / 8);
+        var next = new PortalSignature(signature(viewport, radius, subdivision), draw.traversalBounds());
         var previous = this.portalCameras.get(path);
         long now = System.nanoTime();
         if (previous == null || !next.equals(previous.signature())) {

@@ -423,14 +423,16 @@ public class VoxyRenderSystem {
         eyeY += portalSectorHeight(sector);
         var renderer = (MDICSectionRenderer) iris.sectionRenderer;
         if (!renderer.supportsPortalDraw()) return false;
-        var viewport = this.viewportSelector.getPortal(path);
+        var viewport = (MDICViewport) this.viewportSelector.getPortal(path);
+        var traversalBounds = draw.traversalBounds();
+        var changes = this.nodeManager.trackShadowChanges();
         viewport.portalDraw = draw;
         viewport.setProjection(new Matrix4f(projection));
         viewport.setModelView(view);
         viewport.setCamera(eyeX, eyeY, eyeZ);
         viewport.setScreenSize(draw.targetWidth(), draw.targetHeight());
         viewport.update();
-        viewport.frustum.set(draw.croppedProjection(viewport.MVP));
+        viewport.frustum.set(traversalBounds.croppedProjection(new Matrix4f(draw.cullingProjection()).mul(view)));
         viewport.frameId++;
 
         if (this.portalNearCoverage == null) this.portalNearCoverage = new NearTerrainCoverage();
@@ -450,8 +452,10 @@ public class VoxyRenderSystem {
         if (this.geometryData.getSectionCount() == 0) return false;
 
         iris.preSetup(viewport);
-        this.traversal.doTraversal(viewport);
-        renderer.buildDrawCalls((MDICViewport) viewport);
+        if (viewport.needsPortalTraversal(traversalBounds, changes.revision())) {
+            this.traversal.doTraversal(viewport);
+            renderer.buildDrawCalls(viewport);
+        }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw.framebuffer());
         glViewport(0, 0, draw.targetWidth(), draw.targetHeight());
         glEnable(GL_SCISSOR_TEST);
@@ -461,11 +465,15 @@ public class VoxyRenderSystem {
         glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
         try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
             glClearBufferfv(GL_DEPTH, 0, stack.floats(this.properties.clearDepth()));
-            renderer.renderOpaque((MDICViewport) viewport);
+            renderer.renderOpaque(viewport);
         } finally {
             glEndConditionalRender();
         }
         return true;
+    }
+
+    long portalListBuilds(UUID path) {
+        return ((MDICViewport) this.viewportSelector.getPortal(path)).portalListBuilds();
     }
 
     void renderPortalTranslucent(UUID path, PortalLodDraw draw, int target, int opaqueDepth, int lodDistances,

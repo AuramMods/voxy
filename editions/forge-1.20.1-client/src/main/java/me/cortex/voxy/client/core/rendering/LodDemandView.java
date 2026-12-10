@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core.rendering;
 
 import me.cortex.voxy.common.world.WorldEngine;
 import org.joml.FrustumIntersection;
+import org.joml.Matrix4f;
 
 /** A camera snapshot for selecting LODs independently of mesh or voxel residency. */
 public record LodDemandView(double x, double y, double z, int minY, int maxY, float radius,
@@ -11,7 +12,8 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
         return new LodDemandView(viewport.cameraX, viewport.cameraY, viewport.cameraZ, minY, maxY, radius,
                 viewport.getLodDistanceScaleSquared(subdivisionSize),
                 viewport.portalDraw == null ? new FrustumIntersection(viewport.MVP)
-                        : new FrustumIntersection(viewport.portalDraw.croppedProjection(viewport.MVP)));
+                        : new FrustumIntersection(viewport.portalDraw.traversalBounds().croppedProjection(
+                                new Matrix4f(viewport.portalDraw.cullingProjection()).mul(viewport.modelView))));
     }
 
     LodDemandView omnidirectional(float maxRadius) {

@@ -51,7 +51,7 @@ public final class PortalLodRenderer implements AutoCloseable {
     private int lastStamp;
 
     public int render(UUID path, ResourceLocation dimension, int minY, int maxY, int frame, int stamp,
-                      Matrix4fc projection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
+                      Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
                       Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
                       int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query) {
         var shaderData = RenderPipelineFactory.currentShaderData();
@@ -65,7 +65,8 @@ public final class PortalLodRenderer implements AutoCloseable {
             if (stamp < lastStamp) clearDistances();
             lastStamp = stamp;
             var draw = new PortalLodDraw(framebuffer, owners, nearDepth, owner, stamp, query,
-                    bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight, nearClip, toSource, exitPlane);
+                    bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight,
+                    nearClip, toSource, exitPlane, cullingProjection);
             var destination = this.destinations.get(dimension);
             float configuredRadius = VoxyConfig.CONFIG.getLodRenderDistanceBlocks();
             float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
@@ -73,7 +74,7 @@ public final class PortalLodRenderer implements AutoCloseable {
             boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ, radius);
             this.views.put(path, new UsedView(renderer, frame, submitted ? draw : null));
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
-                probe(dimension, draw, projection);
+                probe(dimension, draw, projection, renderer.portalListBuilds(path));
             }
             return submitted ? distance : 0;
         }
@@ -152,7 +153,7 @@ public final class PortalLodRenderer implements AutoCloseable {
         }
     }
 
-    private void probe(ResourceLocation dimension, PortalLodDraw draw, Matrix4fc projection) {
+    private void probe(ResourceLocation dimension, PortalLodDraw draw, Matrix4fc projection, long listBuilds) {
         int pack = glGetInteger(GL_PIXEL_PACK_BUFFER_BINDING);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer);
@@ -166,7 +167,8 @@ public final class PortalLodRenderer implements AutoCloseable {
             y = Math.max(draw.y(), Math.min(draw.y() + draw.height() - 1, y));
             glReadPixels(x, y, 1, 1, GL_RG, GL_FLOAT, sample);
             Logger.info("Optics Voxy portal probe " + dimension + " distance="
-                    + (sample.get(1) == draw.stamp() ? sample.get(0) : 0.0f) + " gl=" + glGetError());
+                    + (sample.get(1) == draw.stamp() ? sample.get(0) : 0.0f) + " gl=" + glGetError()
+                    + " listBuilds=" + listBuilds);
         } finally {
             glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
         }

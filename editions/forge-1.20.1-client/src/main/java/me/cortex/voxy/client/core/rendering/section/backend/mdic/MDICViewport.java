@@ -1,9 +1,11 @@
 package me.cortex.voxy.client.core.rendering.section.backend.mdic;
 
+import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.RenderProperties;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
+import org.joml.Matrix4f;
 
 public class MDICViewport extends Viewport<MDICViewport> {
     public GlBuffer shadowDirtyTiles;
@@ -13,6 +15,8 @@ public class MDICViewport extends Viewport<MDICViewport> {
     public final GlBuffer positionScratchBuffer;
     public final GlBuffer indirectLookupBuffer;
     public final GlBuffer visibilityBuffer;
+    private PortalSelection portalSelection;
+    private long portalListBuilds;
 
     public MDICViewport(RenderProperties properties, int maxSectionCount) {
         this(properties, maxSectionCount, false);
@@ -45,4 +49,22 @@ public class MDICViewport extends Viewport<MDICViewport> {
     public GlBuffer getRenderList() {
         return this.indirectLookupBuffer;
     }
+
+    public boolean needsPortalTraversal(PortalLodDraw.TraversalBounds bounds, long revision) {
+        var previous = this.portalSelection;
+        if (previous != null && previous.revision == revision && previous.bounds.equals(bounds)
+                && previous.x == this.cameraX && previous.y == this.cameraY && previous.z == this.cameraZ
+                && previous.projection.equals(this.portalDraw.cullingProjection()) && previous.view.equals(this.modelView)) return false;
+        this.portalSelection = new PortalSelection(revision, bounds, this.cameraX, this.cameraY, this.cameraZ,
+                new Matrix4f(this.portalDraw.cullingProjection()), new Matrix4f(this.modelView));
+        this.portalListBuilds++;
+        return true;
+    }
+
+    public long portalListBuilds() {
+        return this.portalListBuilds;
+    }
+
+    private record PortalSelection(long revision, PortalLodDraw.TraversalBounds bounds, double x, double y, double z,
+                                   Matrix4f projection, Matrix4f view) {}
 }
