@@ -6,6 +6,7 @@ import me.cortex.voxy.client.compat.distant.DistantMesh;
 import me.cortex.voxy.client.compat.distant.DistantVertexCapture;
 import me.cortex.voxy.common.Logger;
 import net.minecraft.client.renderer.LightTexture;
+import net.minecraft.client.renderer.MultiBufferSource;
 import net.minecraft.client.renderer.texture.OverlayTexture;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
@@ -15,7 +16,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 
-final class DistantBogeyMeshes {
+public final class DistantBogeyMeshes {
     private record Key(ResourceLocation style, ResourceLocation size, CompoundTag data) {}
     private static final Map<Key, DistantMesh> CACHE = new HashMap<>();
     private static final Set<Key> CAPTURING = new HashSet<>();
@@ -32,22 +33,13 @@ final class DistantBogeyMeshes {
         int captureGeneration = generation;
         DistantMesh mesh = null;
         try {
-            var style = AllBogeyStyles.BOGEY_STYLES.get(styleId);
-            if (style != null) {
-                var size = style.validSizes().stream().filter(candidate -> candidate.id().equals(sizeId))
-                        .findFirst().orElseGet(() -> style.validSizes().stream().findFirst().orElse(null));
-                if (size != null) {
-                    var builder = new DistantMesh.Builder();
-                    try {
-                        var capture = new DistantVertexCapture(builder, false);
-                        style.render(size, 0.0f, new PoseStack(), capture, LightTexture.FULL_BRIGHT,
-                                OverlayTexture.NO_OVERLAY, 0.0f, data.copy(), true);
-                        mesh = builder.build();
-                    } catch (Throwable t) {
-                        builder.discard();
-                        throw t;
-                    }
+            var builder = new DistantMesh.Builder();
+            try {
+                if (capture(styleId, sizeId, data, new DistantVertexCapture(builder, false))) {
+                    mesh = builder.build();
                 }
+            } finally {
+                builder.discard();
             }
         } catch (Throwable t) {
             if (captureGeneration == generation && !errored) {
@@ -63,6 +55,19 @@ final class DistantBogeyMeshes {
         }
         CACHE.put(key, mesh);
         return mesh;
+    }
+
+    /** Uses Create's current style model with the caller's vertex format. */
+    public static boolean capture(ResourceLocation styleId, ResourceLocation sizeId, CompoundTag data,
+                                  MultiBufferSource output) {
+        var style = AllBogeyStyles.BOGEY_STYLES.get(styleId);
+        if (style == null) return false;
+        var size = style.validSizes().stream().filter(candidate -> candidate.id().equals(sizeId))
+                .findFirst().orElseGet(() -> style.validSizes().stream().findFirst().orElse(null));
+        if (size == null) return false;
+        style.render(size, 0.0F, new PoseStack(), output, LightTexture.FULL_BRIGHT,
+                OverlayTexture.NO_OVERLAY, 0.0F, data.copy(), true);
+        return true;
     }
 
     static boolean isCapturing() {

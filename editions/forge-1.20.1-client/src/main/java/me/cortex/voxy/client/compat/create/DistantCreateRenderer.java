@@ -10,12 +10,14 @@ import me.cortex.voxy.client.compat.distant.DistantVertexCapture;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.rendering.Viewport;
+import me.cortex.voxy.commonImpl.compat.create.CreateCarriageData;
+import me.cortex.voxy.commonImpl.compat.create.CreateCarriageData.BogeyInfo;
+import me.cortex.voxy.commonImpl.compat.create.CreateCarriageData.BogeyPose;
 import me.cortex.voxy.commonImpl.compat.create.CreateShapeRevision;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
-import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.Level;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
@@ -74,13 +76,13 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
         int entityId = -1;
         int light = net.minecraft.client.renderer.LightTexture.FULL_BRIGHT;
         long lightSampledAt;
-        List<IntegratedContraptionTracker.BogeyInfo> bogeyInfo = List.of();
-        List<IntegratedContraptionTracker.BogeyInfo> capturedBogeyInfo;
+        List<BogeyInfo> bogeyInfo = List.of();
+        List<BogeyInfo> capturedBogeyInfo;
         DistantMesh[] bogeyMeshes;
         boolean[] bogeyResolved;
         int bogeyMeshGeneration;
-        List<IntegratedContraptionTracker.BogeyPose> previousBogeys = List.of();
-        List<IntegratedContraptionTracker.BogeyPose> currentBogeys = List.of();
+        List<BogeyPose> previousBogeys = List.of();
+        List<BogeyPose> currentBogeys = List.of();
         long bogeyReceivedNanos;
         long bogeyIntervalNanos = 250_000_000L;
         IntegratedContraptionTracker.Track remoteTrack;
@@ -262,11 +264,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(
                             current.yaw() - previous.yaw()) * amount;
                     float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-                    local = liveLocal.identity().translate(0.0f, 0.5f, 0.0f)
-                            .rotateY((float) Math.toRadians(-yaw))
-                            .rotateZ((float) Math.toRadians(pitch))
-                            .rotateY((float) Math.toRadians(current.initialYaw()))
-                            .translate(-0.5f, -0.5f, -0.5f);
+                    local = CreateCarriageData.bodyTransform(liveLocal, yaw, pitch, current.initialYaw());
                 }
             }
             double dx = worldX - viewport.cameraX;
@@ -335,7 +333,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
 
     private static UUID snapshotId(AbstractContraptionEntity entity) {
         if (entity instanceof CarriageContraptionEntity carriage && carriage.trainId != null) {
-            return IntegratedContraptionTracker.carriageId(carriage.trainId, carriage.carriageIndex);
+            return CreateCarriageData.id(carriage.trainId, carriage.carriageIndex);
         }
         return entity.getUUID();
     }
@@ -663,8 +661,6 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                             boolean train, int light, List<BogeyPose> bogeys, long receivedNanos) {}
         private record RemoteBlock(int x, int y, int z, net.minecraft.world.level.block.state.BlockState state) {}
         private record RemoteShape(long signature, List<RemoteBlock> blocks) {}
-        private record BogeyInfo(ResourceLocation styleId, ResourceLocation sizeId, CompoundTag data) {}
-        private record BogeyPose(double x, double y, double z, float yaw, float pitch, boolean upsideDown) {}
 
         private static final class Track {
             volatile Pose previous;
@@ -772,11 +768,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                     float yaw = previous.yaw() + net.minecraft.util.Mth.wrapDegrees(
                             current.yaw() - previous.yaw()) * amount;
                     float pitch = net.minecraft.util.Mth.lerp(amount, previous.pitch(), current.pitch());
-                    snapshot.local.identity().translate(0.0f, 0.5f, 0.0f)
-                            .rotateY((float) Math.toRadians(-yaw))
-                            .rotateZ((float) Math.toRadians(pitch))
-                            .rotateY((float) Math.toRadians(current.initialYaw()))
-                            .translate(-0.5f, -0.5f, -0.5f);
+                    CreateCarriageData.bodyTransform(snapshot.local, yaw, pitch, current.initialYaw());
                 } else if (current.matrix() != null) {
                     snapshot.local.set(current.matrix());
                 } else {
@@ -834,24 +826,15 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                                     var carriageData = train.carriages.get(carriageIndex);
                                     var dimensional = carriageData.getDimensionalIfPresent(level.dimension());
                                     if (dimensional == null || dimensional.positionAnchor == null) continue;
-                                    UUID id = carriageId(train.id, carriageIndex);
+                                    UUID id = CreateCarriageData.id(train.id, carriageIndex);
                                     if (!sampledCarriages.add(id)) continue;
                                     RemoteShape shape = shapeFor(sampling, level, carriageData, id);
-                                    var leading = dimensional.rotationAnchors.getFirst();
-                                    var trailing = dimensional.rotationAnchors.getSecond();
-                                    float yaw = 0;
-                                    float pitch = 0;
-                                    if (leading != null && trailing != null) {
-                                        var diff = leading.subtract(trailing);
-                                        yaw = (float) (Math.atan2(diff.z, diff.x) * (180.0 / Math.PI)) + 180.0f;
-                                        pitch = (float) (-Math.atan2(diff.y,
-                                                Math.sqrt(diff.x * diff.x + diff.z * diff.z)) * (180.0 / Math.PI));
-                                    }
-                                    List<BogeyInfo> info = bogeyInfo(carriageData);
-                                    List<BogeyPose> bogeys = bogeyPoses(train, carriageData, level.dimension());
+                                    var orientation = CreateCarriageData.angles(dimensional);
+                                    List<BogeyInfo> info = CreateCarriageData.bogeyInfo(carriageData);
+                                    List<BogeyPose> bogeys = CreateCarriageData.bogeyPoses(train, carriageData, level.dimension());
                                     var anchor = dimensional.positionAnchor;
                                     Pose pose = new Pose(level.dimension(), anchor.x, anchor.y, anchor.z,
-                                            (byte) -1, 0.0f, yaw, pitch, initialYaw(carriageData), null, true,
+                                            (byte) -1, 0.0f, orientation.yaw(), orientation.pitch(), CreateCarriageData.initialYaw(carriageData), null, true,
                                             serverLight(level, BlockPos.containing(anchor)), bogeys, now);
                                     publish(sampling, id, pose, shape, info);
                                 }
@@ -881,7 +864,7 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
             if (sampling.remainingShapeBuilds <= 0 || sampling.ticks < source.retryAfterTick) return null;
             sampling.remainingShapeBuilds--;
             try {
-                var contraption = live == null ? resolveContraption(level, carriage) : live;
+                var contraption = live == null ? CreateCarriageData.resolve(level, carriage) : live;
                 if (contraption == null || contraption.getBlocks().isEmpty()) return null;
                 var copied = new java.util.ArrayList<RemoteBlock>(contraption.getBlocks().size());
                 for (var block : contraption.getBlocks().entrySet()) {
@@ -920,97 +903,6 @@ public final class DistantCreateRenderer implements LodPipelineHooks.Renderer {
                 if (bogeyInfo != null) track.bogeyInfo = bogeyInfo;
                 return track;
             });
-        }
-
-        static UUID carriageId(UUID trainId, int carriageIndex) {
-            return UUID.nameUUIDFromBytes((trainId + ":" + carriageIndex)
-                    .getBytes(java.nio.charset.StandardCharsets.UTF_8));
-        }
-
-        private static List<BogeyInfo> bogeyInfo(com.simibubi.create.content.trains.entity.Carriage carriage) {
-            var result = new java.util.ArrayList<BogeyInfo>(2);
-            addBogeyInfo(carriage.bogeys.getFirst(), result);
-            if (carriage.isOnTwoBogeys()) addBogeyInfo(carriage.bogeys.getSecond(), result);
-            return List.copyOf(result);
-        }
-
-        private static void addBogeyInfo(com.simibubi.create.content.trains.entity.CarriageBogey bogey,
-                                         java.util.List<BogeyInfo> result) {
-            var style = bogey.getStyle();
-            var size = bogey.getSize();
-            result.add(new BogeyInfo(style.id, size.id(),
-                    bogey.bogeyData == null ? new CompoundTag() : bogey.bogeyData.copy()));
-        }
-
-        private static List<BogeyPose> bogeyPoses(com.simibubi.create.content.trains.entity.Train train,
-                                                   com.simibubi.create.content.trains.entity.Carriage carriage,
-                                                   ResourceKey<Level> dimension) {
-            if (train.derailed || train.graph == null) return List.of();
-            var result = new java.util.ArrayList<BogeyPose>(2);
-            if (!addBogeyPose(train, carriage.bogeys.getFirst(), dimension, result)) return List.of();
-            if (carriage.isOnTwoBogeys()
-                    && !addBogeyPose(train, carriage.bogeys.getSecond(), dimension, result)) return List.of();
-            return List.copyOf(result);
-        }
-
-        private static boolean addBogeyPose(com.simibubi.create.content.trains.entity.Train train,
-                                             com.simibubi.create.content.trains.entity.CarriageBogey bogey,
-                                             ResourceKey<Level> dimension, java.util.List<BogeyPose> result) {
-            var leading = bogey.leading();
-            var trailing = bogey.trailing();
-            if (leading.edge == null || trailing.edge == null || !dimension.equals(bogey.getDimension())) return false;
-            var first = leading.getPosition(train.graph);
-            var second = trailing.getPosition(train.graph);
-            var anchor = first.add(second).scale(0.5);
-            double dx = first.x - second.x;
-            double dy = first.y - second.y;
-            double dz = first.z - second.z;
-            float yRot = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) + 90.0f;
-            float xRot = (float) (Math.atan2(dy, Math.sqrt(dx * dx + dz * dz)) * (180.0 / Math.PI));
-            result.add(new BogeyPose(anchor.x, anchor.y, anchor.z, -yRot, xRot, bogey.isUpsideDown()));
-            return true;
-        }
-
-        private static java.lang.reflect.Field serializedEntity;
-
-        private static com.simibubi.create.content.contraptions.Contraption resolveContraption(
-                net.minecraft.server.level.ServerLevel level,
-                com.simibubi.create.content.trains.entity.Carriage carriage) {
-            try {
-                var entity = carriage.anyAvailableEntity();
-                if (entity != null && entity.getContraption() != null) return entity.getContraption();
-                CompoundTag serialized = serializedEntity(carriage);
-                if (serialized == null || !serialized.contains("Contraption")) return null;
-                var saved = serialized.getCompound("Contraption");
-                var contraption = com.simibubi.create.api.contraption.ContraptionType.fromType(saved.getString("Type"));
-                contraption.readNBT(level, saved.copy(), false);
-                return contraption;
-            } catch (Throwable ignored) {
-                return null;
-            }
-        }
-
-        private static float initialYaw(com.simibubi.create.content.trains.entity.Carriage carriage) {
-            try {
-                var entity = carriage.anyAvailableEntity();
-                if (entity != null) return entity.getInitialYaw();
-                CompoundTag serialized = serializedEntity(carriage);
-                if (serialized != null && serialized.contains("InitialOrientation")) {
-                    return net.minecraft.core.Direction.valueOf(serialized.getString("InitialOrientation")
-                            .toUpperCase(java.util.Locale.ROOT)).toYRot();
-                }
-            } catch (Throwable ignored) {}
-            return 0;
-        }
-
-        private static CompoundTag serializedEntity(com.simibubi.create.content.trains.entity.Carriage carriage)
-                throws ReflectiveOperationException {
-            if (serializedEntity == null) {
-                serializedEntity = com.simibubi.create.content.trains.entity.Carriage.class
-                        .getDeclaredField("serialisedEntity");
-                serializedEntity.setAccessible(true);
-            }
-            return (CompoundTag) serializedEntity.get(carriage);
         }
 
         private static int serverLight(net.minecraft.server.level.ServerLevel level, BlockPos pos) {
