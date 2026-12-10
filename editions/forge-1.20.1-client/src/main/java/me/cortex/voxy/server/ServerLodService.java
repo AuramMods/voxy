@@ -10,6 +10,7 @@ import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -34,6 +35,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,6 +140,16 @@ public final class ServerLodService implements AutoCloseable {
     static ServerLodService forServer(MinecraftServer server) {
         var service = current;
         return service != null && service.server == server ? service : null;
+    }
+
+    /** Called on the server thread by the portal owner after it authorizes the destination areas. */
+    public static void setPortalViews(ServerPlayer player, Map<ResourceLocation, ? extends Collection<ChunkPos>> destinations) {
+        var service = forServer(player.serverLevel().getServer());
+        if (service != null) service.streams.setPortalViews(player, destinations);
+    }
+
+    Set<ServerLodStreams.PortalArea> portalImportAreas() {
+        return this.streams.portalImportAreas();
     }
 
     public static LocalLodTerrain openLocalTerrain(MinecraftServer server, ResourceKey<Level> key) {

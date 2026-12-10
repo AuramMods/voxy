@@ -34,7 +34,8 @@ import java.util.function.Supplier;
 
 /** Owns job and ticket lifetimes on the server tick thread. */
 final class ServerLodGenerator {
-    private enum PointKind { PLAYER, SPAWN, TEAM_BASE }
+    private enum PointKind { PLAYER, PORTAL, SPAWN, TEAM_BASE }
+    private static final int PORTAL_IMPORT_RADIUS = 12;
     private enum SaveScan { REPLAY_NEEDED, REPLAYING }
 
     private record Area(ServerLevel level, ChunkPos center, int radius) {}
@@ -528,7 +529,8 @@ final class ServerLodGenerator {
                     rescan = null;
                 }
             }
-            if (anchor.kind() == PointKind.PLAYER || this.chunkyCompleted.contains(area) || (this.overflowScans.contains(area)
+            if (anchor.kind() == PointKind.PLAYER || anchor.kind() == PointKind.PORTAL || this.chunkyCompleted.contains(area)
+                    || (this.overflowScans.contains(area)
                     && this.cursor(anchor).isExhausted() && !this.hasUnresolvedTerrain(anchor)) || rescan != null) {
                 scanAnchors.add(anchor);
             }
@@ -846,6 +848,13 @@ final class ServerLodGenerator {
             if (this.unloaded.contains(player.serverLevel())) continue;
             dimensions.add(player.serverLevel().dimension());
             anchors.add(playerAnchor(player, radius));
+        }
+        for (var portal : this.service.portalImportAreas()) {
+            if (this.unloaded.contains(portal.level())) continue;
+            dimensions.add(portal.level().dimension());
+            var center = portal.center();
+            anchors.add(new Anchor(portal.level(), center, Math.min(radius, PORTAL_IMPORT_RADIUS), null, PointKind.PORTAL,
+                    true, new BlockPos(center.getMiddleBlockX(), 0, center.getMiddleBlockZ())));
         }
         return dimensions;
     }

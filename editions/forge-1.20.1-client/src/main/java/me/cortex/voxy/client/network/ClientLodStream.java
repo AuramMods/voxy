@@ -12,6 +12,7 @@ import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.network.DirectLodChannel;
 import me.cortex.voxy.common.network.LodChannel;
 import me.cortex.voxy.common.network.LodSectionCodec;
+import me.cortex.voxy.common.network.PortalLodChannel;
 import me.cortex.voxy.common.network.RegistryLodPalette;
 import me.cortex.voxy.common.world.LodSectionSnapshot;
 import me.cortex.voxy.common.world.SurfaceDataCoverage;
@@ -21,6 +22,9 @@ import me.cortex.voxy.commonImpl.WorldIdentifier;
 import me.cortex.voxy.server.ServerLodService;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
@@ -28,7 +32,10 @@ import net.minecraftforge.fml.common.Mod;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
@@ -40,6 +47,8 @@ public final class ClientLodStream {
 
     private static volatile Context context;
     private static volatile LodChannel.Scope announced;
+    private static final Map<Long, PortalLodChannel.Open> portalOffers = new HashMap<>();
+    private static final Map<Long, Context> portalContexts = new ConcurrentHashMap<>();
     private static ThreadPoolExecutor worker;
     private static long receivedBytes;
     private static long receivedTiles;
@@ -50,6 +59,8 @@ public final class ClientLodStream {
 
     private record Context(LodChannel.Scope scope, WorldIdentifier vanilla, WorldIdentifier remote,
                            RegistryAccess registries, WorldEngine world, LodSectionStorage storage, DirectSession direct) {}
+
+    public record PortalWorld(long scope, WorldEngine engine, float radius) {}
 
     /** Render-thread state for one negotiated world scope. Payloads are verified on the cache worker. */
     public static final class DirectSession {
@@ -147,6 +158,7 @@ public final class ClientLodStream {
         });
         LodChannel.setClientHandler(ClientLodStream::receive);
         DirectLodChannel.setClientHandler(ClientLodStream::receiveDirect);
+        PortalLodChannel.setClientHandler(ClientLodStream::receivePortal);
     }
 
     public static void close() {
@@ -156,6 +168,9 @@ public final class ClientLodStream {
         previousView = null;
         LodChannel.setClientHandler(message -> {});
         DirectLodChannel.setClientHandler(message -> {});
+        PortalLodChannel.setClientHandler(message -> {});
+        portalOffers.clear();
+        for (var entry : portalContexts.entrySet()) closePortal(entry.getKey());
         if (worker != null) {
             worker.shutdown();
             try {
@@ -207,7 +222,24 @@ public final class ClientLodStream {
 
     public static DirectSession directSession(WorldEngine world) {
         var current = context;
-        return current != null && current.world == world ? current.direct : null;
+        if (current != null && current.world == world) return current.direct;
+        for (var secondary : portalContexts.values()) {
+            if (secondary.world == world) return secondary.direct;
+        }
+        return null;
+    }
+
+    public static PortalWorld portalWorld(ResourceLocation dimension) {
+        for (var secondary : portalContexts.values()) {
+            if (secondary.scope.dimension().equals(dimension)) {
+                return new PortalWorld(secondary.scope.scope(), secondary.world, secondary.scope.radiusChunks() * 16f);
+            }
+        }
+        return null;
+    }
+
+    public static boolean isPortalScopeActive(long scope) {
+        return portalContexts.containsKey(scope);
     }
 
     public static void prioritize(Viewport<?> viewport) {
@@ -247,12 +279,46 @@ public final class ClientLodStream {
 
     @SubscribeEvent
     public static void onTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END) return;
         var pending = announced;
         var level = Minecraft.getInstance().level;
-        if (event.phase == TickEvent.Phase.END && context == null && pending != null && level != null
-                && pending.dimension().equals(level.dimension().location())) {
+        if (context == null && pending != null && level != null && pending.dimension().equals(level.dimension().location())) {
             begin(pending);
         }
+        if (level != null) portalOffers.values().forEach(ClientLodStream::beginPortal);
+    }
+
+    private static void receivePortal(PortalLodChannel.Update update) {
+        if (update instanceof PortalLodChannel.Open open) {
+            if (DIRECT_TARGETS_ENABLED && open.scope().radiusChunks() >= 1 && open.scope().radiusChunks() <= 2048) {
+                portalOffers.put(open.scope().scope(), open);
+                beginPortal(open);
+            }
+        } else if (update instanceof PortalLodChannel.Close close) {
+            portalOffers.remove(close.scope());
+            closePortal(close.scope());
+        }
+    }
+
+    private static void beginPortal(PortalLodChannel.Open open) {
+        var scope = open.scope();
+        var level = Minecraft.getInstance().level;
+        if (worker == null || level == null || level.dimension().location().equals(scope.dimension())
+                || portalContexts.containsKey(scope.scope())) return;
+        var dimension = ResourceKey.create(Registries.DIMENSION, scope.dimension());
+        var type = ResourceKey.create(Registries.DIMENSION_TYPE, open.dimensionType());
+        var remote = new WorldIdentifier(dimension, open.biomeSeed(), type, scope.world());
+        var world = remote.getOrCreateEngine();
+        if (world == null || !(world.storage instanceof LodSectionStorage storage)) return;
+        world.acquireRef();
+        portalContexts.put(scope.scope(), new Context(scope, null, remote, level.registryAccess(), world, storage,
+                new DirectSession(scope.scope())));
+        Logger.info("Opened Voxy portal LOD stream for " + scope.dimension());
+    }
+
+    private static void closePortal(long scope) {
+        var secondary = portalContexts.remove(scope);
+        if (secondary != null) secondary.world.releaseRef();
     }
 
     private static void receive(LodChannel.ClientMessage message) {
@@ -313,7 +379,7 @@ public final class ClientLodStream {
         try {
             pool.execute(() -> {
                 try {
-                    if (context == ready) task.run();
+                    if (isCurrent(ready)) task.run();
                 } catch (RuntimeException error) {
                     Logger.warn("Voxy multiplayer cache job failed: " + error);
                 } finally {
@@ -326,19 +392,28 @@ public final class ClientLodStream {
     }
 
     private static boolean isCurrent(Context ready, long epoch) {
-        return context == ready && ready.direct != null && ready.direct.epoch == epoch;
+        return isCurrent(ready) && ready.direct != null && ready.direct.epoch == epoch;
+    }
+
+    private static boolean isCurrent(Context ready) {
+        return context == ready || portalContexts.get(ready.scope.scope()) == ready;
+    }
+
+    private static Context directContext(long scope) {
+        var main = context;
+        return main != null && main.scope.scope() == scope ? main : portalContexts.get(scope);
     }
 
     private static void receiveDirect(DirectLodChannel.Reply message) {
-        var ready = context;
-        if (ready == null || ready.direct == null) return;
         if (message instanceof DirectLodChannel.Offer wrapped) {
             var offer = wrapped.offer();
-            if (ready.scope.scope() != offer.scope() || !isCurrent(ready, wrapped.epoch())) return;
+            var ready = directContext(offer.scope());
+            if (ready == null || !isCurrent(ready, wrapped.epoch())) return;
             submit(ready, () -> reconcileDirect(ready, wrapped.epoch(), offer));
         } else if (message instanceof DirectLodChannel.Tile wrapped) {
             var tile = wrapped.tile();
-            if (ready.scope.scope() != tile.scope() || !isCurrent(ready, wrapped.epoch())) return;
+            var ready = directContext(tile.scope());
+            if (ready == null || !isCurrent(ready, wrapped.epoch())) return;
             if (tile.version() == null) {
                 ready.direct.result(tile.key(), DirectSession.Data.UNAVAILABLE);
                 return;
@@ -421,7 +496,7 @@ public final class ClientLodStream {
             Logger.warn("Discarded invalid Voxy section: " + failure.getMessage());
             return false;
         }
-        if (context != ready) return false;
+        if (!isCurrent(ready)) return false;
         int level = WorldEngine.getLevel(snapshot.key());
         byte children = snapshot.children();
         var target = ready.world.acquire(snapshot.key());

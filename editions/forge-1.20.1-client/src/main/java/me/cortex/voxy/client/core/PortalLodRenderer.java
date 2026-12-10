@@ -2,6 +2,7 @@ package me.cortex.voxy.client.core;
 
 import me.cortex.voxy.client.VoxyClientInstance;
 import me.cortex.voxy.client.config.VoxyConfig;
+import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.server.LocalLodTerrain;
@@ -64,7 +65,10 @@ public final class PortalLodRenderer implements AutoCloseable {
             lastStamp = stamp;
             var draw = new PortalLodDraw(framebuffer, owners, nearDepth, owner, stamp, query,
                     bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight, nearClip, toSource, exitPlane);
-            boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ);
+            var destination = this.destinations.get(dimension);
+            float radius = Math.min(VoxyConfig.CONFIG.getLodRenderDistanceBlocks(),
+                    destination == null ? Float.MAX_VALUE : destination.radius());
+            boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ, radius);
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
                 probe(dimension, draw, projection);
             }
@@ -74,15 +78,29 @@ public final class PortalLodRenderer implements AutoCloseable {
 
     private VoxyRenderSystem renderer(Minecraft game, ResourceLocation dimension, int minY, int maxY) {
         if (dimension.equals(game.level.dimension().location())) return IGetVoxyRenderSystem.getNullable();
-        var existing = destinations.get(dimension);
-        if (existing != null) return existing.renderer();
+        if (!(VoxyCommon.getInstance() instanceof VoxyClientInstance instance)) return null;
+        var remote = ClientLodStream.portalWorld(dimension);
         var server = game.getSingleplayerServer();
-        if (server == null || !(VoxyCommon.getInstance() instanceof VoxyClientInstance instance)) return null;
+        var existing = destinations.get(dimension);
+        if (existing != null) {
+            if (server != null && existing.scope() == 0 || remote != null && existing.scope() == remote.scope()) {
+                return existing.renderer();
+            }
+            destinations.remove(dimension);
+            release(existing);
+        }
+        if (remote != null) {
+            var renderer = new VoxyRenderSystem(remote.engine(), instance.getServiceManager(), minY, maxY, true);
+            destinations.put(dimension, new Destination(remote.scope(), null, renderer, remote.radius()));
+            return renderer;
+        }
+        if (server == null) return null;
         var terrain = ServerLodService.openLocalTerrain(server, ResourceKey.create(Registries.DIMENSION, dimension));
         if (terrain == null) return null;
         try {
             var renderer = new VoxyRenderSystem(terrain.world(), instance.getServiceManager(), minY, maxY, true);
-            destinations.put(dimension, new Destination(terrain, renderer));
+            destinations.put(dimension, new Destination(0, terrain, renderer,
+                    ServerLodService.clampLocalRadius(server, Float.MAX_VALUE)));
             return renderer;
         } catch (RuntimeException | Error error) {
             terrain.close();
@@ -149,11 +167,23 @@ public final class PortalLodRenderer implements AutoCloseable {
             view.renderer().forgetPortal(entry.getKey());
             return true;
         });
-        destinations.values().removeIf(destination -> {
-            if (views.values().stream().anyMatch(view -> view.renderer() == destination.renderer())) return false;
-            destination.close();
+        destinations.entrySet().removeIf(entry -> {
+            var destination = entry.getValue();
+            if (destination.scope() == 0 || ClientLodStream.isPortalScopeActive(destination.scope())) {
+                if (views.values().stream().anyMatch(view -> view.renderer() == destination.renderer())) return false;
+            }
+            release(destination);
             return true;
         });
+    }
+
+    private void release(Destination destination) {
+        views.entrySet().removeIf(entry -> {
+            if (entry.getValue().renderer() != destination.renderer()) return false;
+            destination.renderer().forgetPortal(entry.getKey());
+            return true;
+        });
+        destination.close();
     }
 
     private void releaseFramebuffer() {
@@ -174,13 +204,13 @@ public final class PortalLodRenderer implements AutoCloseable {
 
     private record UsedView(VoxyRenderSystem renderer, int frame) {}
 
-    private record Destination(LocalLodTerrain terrain, VoxyRenderSystem renderer) {
+    private record Destination(long scope, LocalLodTerrain terrain, VoxyRenderSystem renderer, float radius) {
         void close() {
-            terrain.stopUpdates();
+            if (terrain != null) terrain.stopUpdates();
             try {
                 renderer.shutdown();
             } finally {
-                terrain.close();
+                if (terrain != null) terrain.close();
             }
         }
     }

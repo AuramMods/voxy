@@ -7,21 +7,29 @@ import me.cortex.voxy.common.config.section.LodSectionStorage.WireTile;
 import me.cortex.voxy.common.network.DirectLodChannel;
 import me.cortex.voxy.common.network.LodChannel;
 import me.cortex.voxy.common.network.LodSectionCodec;
+import me.cortex.voxy.common.network.PortalLodChannel;
 import me.cortex.voxy.common.network.RegistryLodPalette;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.biome.BiomeManager;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -34,6 +42,8 @@ final class ServerLodStreams {
     private static final int MAX_PENDING_CHANGES = 512;
     private static final int MAX_DIRECT_SUBSCRIPTIONS = 32_768;
     private static final int SECTIONS_PER_GROUP = 4;
+    private static final int MAX_PORTAL_WORLDS = 8;
+    private static final int PORTAL_IMPORT_CENTERS = 8;
     private static final byte[] EMPTY_PAYLOAD = {};
 
     private static final class Stream {
@@ -42,6 +52,7 @@ final class ServerLodStreams {
         final ServerLodService.Dimension dimension;
         final long scope;
         final int radius;
+        final boolean secondary;
         final Set<Long> offered = new HashSet<>();
         final Set<Long> changes = new LinkedHashSet<>();
         final Set<Long> visibleDemand = new LinkedHashSet<>();
@@ -49,6 +60,7 @@ final class ServerLodStreams {
         final ArrayDeque<Long> requests = new ArrayDeque<>();
         final LodStreamBudget budget;
         volatile long directEpoch;
+        volatile List<ChunkPos> portalCenters = List.of();
         long waitUntil;
         long batch;
         long nextDemand;
@@ -65,23 +77,31 @@ final class ServerLodStreams {
         CompletableFuture<ArrayDeque<LodChannel.Section>> sections;
         final ArrayDeque<LodChannel.Section> ready = new ArrayDeque<>();
 
-        Stream(ServerPlayer player, ServerLodService.Dimension dimension, long scope, int radius, int rateKiB) {
+        Stream(ServerPlayer player, ServerLevel level, ServerLodService.Dimension dimension, long scope, int radius,
+               LodStreamBudget budget) {
             this.player = player;
-            this.level = player.serverLevel();
+            this.level = level;
             this.dimension = dimension;
             this.scope = scope;
             this.radius = radius;
-            this.budget = new LodStreamBudget(rateKiB, 4096);
+            this.secondary = level != player.serverLevel();
+            this.budget = budget;
         }
     }
 
     private final ServerLodService service;
     private final Executor worker;
     private final Map<UUID, Stream> streams = new HashMap<>();
+    private final Map<UUID, PortalDemand> portalDemand = new HashMap<>();
+    private final Map<UUID, Map<ResourceLocation, Stream>> portalStreams = new HashMap<>();
     private final java.util.concurrent.atomic.AtomicInteger tasks = new java.util.concurrent.atomic.AtomicInteger();
     private long nextScope;
     private final LodStreamBudget budget;
     private final UUID session = UUID.randomUUID();
+
+    private record PortalDemand(ServerPlayer player, ServerLevel origin,
+                                Map<ResourceLocation, List<ChunkPos>> destinations) {}
+    record PortalArea(ServerLevel level, ChunkPos center) {}
 
     ServerLodStreams(ServerLodService service, Executor worker) {
         this.service = service;
@@ -105,13 +125,15 @@ final class ServerLodStreams {
             if (stream == null || stream.player != player || stream.level != player.serverLevel() || stream.radius != radius) {
                 if (stream != null) stream.directEpoch++;
                 var dimension = this.service.dimension(player.serverLevel());
-                stream = new Stream(player, dimension, ++this.nextScope, radius, playerRate);
+                stream = new Stream(player, player.serverLevel(), dimension, ++this.nextScope, radius,
+                        new LodStreamBudget(playerRate, 4096));
                 this.streams.put(player.getUUID(), stream);
                 LodChannel.send(player, new LodChannel.Scope(this.service.worldId, this.session,
                         stream.level.dimension().location(), stream.scope, radius));
             }
             stream.budget.tick(playerRate);
             if (stream.clientReady) ready.add(stream);
+            this.refreshPortals(player, stream, ready);
         }
         ready.sort(Comparator.comparingInt(stream ->
                 stream.directEpoch != 0 && !stream.visibleDemand.isEmpty() ? 0 : stream.directEpoch != 0 ? 1 : 2));
@@ -126,20 +148,115 @@ final class ServerLodStreams {
             entry.getValue().directEpoch++;
             streams.remove();
         }
+        this.portalDemand.entrySet().removeIf(entry -> !this.isActive(entry.getValue()));
+        this.portalStreams.entrySet().removeIf(entry -> {
+            if (online.contains(entry.getKey())) return false;
+            entry.getValue().values().forEach(stream -> stream.directEpoch++);
+            return true;
+        });
+    }
+
+    void setPortalViews(ServerPlayer player, Map<ResourceLocation, ? extends Collection<ChunkPos>> destinations) {
+        if (destinations.isEmpty() || !player.connection.connection.isMemoryConnection()
+                && !PortalLodChannel.available(player.connection.connection)) {
+            this.portalDemand.remove(player.getUUID());
+            return;
+        }
+        var centers = new LinkedHashMap<ResourceLocation, List<ChunkPos>>();
+        destinations.forEach((dimension, chunks) -> {
+            if (!chunks.isEmpty() && centers.size() < MAX_PORTAL_WORLDS) centers.put(dimension, List.copyOf(chunks));
+        });
+        this.portalDemand.put(player.getUUID(), new PortalDemand(player, player.serverLevel(), centers));
+    }
+
+    Set<PortalArea> portalImportAreas() {
+        var areas = new LinkedHashSet<PortalArea>();
+        for (var demand : this.portalDemand.values()) {
+            if (!this.isActive(demand)) continue;
+            int remaining = PORTAL_IMPORT_CENTERS;
+            for (var entry : demand.destinations().entrySet()) {
+                var level = this.service.server().getLevel(ResourceKey.create(Registries.DIMENSION, entry.getKey()));
+                if (level == null) continue;
+                for (var center : entry.getValue()) {
+                    areas.add(new PortalArea(level, center));
+                    if (--remaining == 0) break;
+                }
+                if (remaining == 0) break;
+            }
+        }
+        return areas;
+    }
+
+    private boolean isActive(PortalDemand demand) {
+        return demand.origin() == demand.player().serverLevel()
+                && this.service.server().getPlayerList().getPlayer(demand.player().getUUID()) == demand.player();
+    }
+
+    private void refreshPortals(ServerPlayer player, Stream main, List<Stream> ready) {
+        UUID id = player.getUUID();
+        var demand = this.portalDemand.get(id);
+        Map<ResourceLocation, List<ChunkPos>> destinations = demand != null && demand.player() == player
+                && demand.origin() == player.serverLevel() ? demand.destinations() : Map.of();
+        var currentDimension = main.level.dimension().location();
+        main.portalCenters = destinations.getOrDefault(currentDimension, List.of());
+        var opened = this.portalStreams.get(id);
+        if (opened != null) {
+            opened.entrySet().removeIf(entry -> {
+                var stream = entry.getValue();
+                if (stream.player == player && stream.budget == main.budget && !entry.getKey().equals(currentDimension)
+                        && destinations.containsKey(entry.getKey())
+                        && this.service.server().getLevel(stream.level.dimension()) == stream.level) return false;
+                stream.directEpoch++;
+                if (stream.player == player) PortalLodChannel.send(player, new PortalLodChannel.Close(stream.scope));
+                return true;
+            });
+        }
+        for (var entry : destinations.entrySet()) {
+            var dimension = entry.getKey();
+            if (dimension.equals(currentDimension)) continue;
+            var level = this.service.server().getLevel(ResourceKey.create(Registries.DIMENSION, dimension));
+            if (level == null) continue;
+            if (opened == null) {
+                opened = new LinkedHashMap<>();
+                this.portalStreams.put(id, opened);
+            }
+            var stream = opened.get(dimension);
+            if (stream == null) {
+                var type = level.dimensionTypeRegistration().unwrapKey();
+                if (type.isEmpty()) continue;
+                stream = new Stream(player, level, this.service.dimension(level), ++this.nextScope, main.radius, main.budget);
+                opened.put(dimension, stream);
+                var scope = new LodChannel.Scope(this.service.worldId, this.session, dimension, stream.scope, main.radius);
+                PortalLodChannel.send(player, new PortalLodChannel.Open(scope, BiomeManager.obfuscateSeed(level.getSeed()),
+                        type.get().location()));
+            }
+            stream.portalCenters = entry.getValue();
+            if (stream.clientReady) ready.add(stream);
+        }
+        if (opened != null && opened.isEmpty()) this.portalStreams.remove(id);
     }
 
     void publish(ServerLevel level, long[] changed) {
         for (var stream : this.streams.values()) {
-            if (level != stream.level || stream.center == null) continue;
-            for (long key : changed) {
-                if (stream.changes.size() >= MAX_PENDING_CHANGES) break;
-                if (watches(stream, key, stream.center)) stream.changes.add(key);
-            }
+            publish(stream, level, changed);
+        }
+        var world = level.dimension().location();
+        for (var scopes : this.portalStreams.values()) {
+            var stream = scopes.get(world);
+            if (stream != null) publish(stream, level, changed);
+        }
+    }
+
+    private static void publish(Stream stream, ServerLevel level, long[] changed) {
+        if (level != stream.level || stream.center == null) return;
+        for (long key : changed) {
+            if (stream.changes.size() >= MAX_PENDING_CHANGES) break;
+            if (watches(stream, key, stream.center)) stream.changes.add(key);
         }
     }
 
     private boolean sendNext(ServerPlayer player, Stream stream, long now, boolean mayQuery) {
-        var center = player.chunkPosition();
+        var center = stream.secondary ? stream.portalCenters.get(0) : player.chunkPosition();
         stream.center = center;
         int step = Math.max(1, Math.min(8, stream.radius / 4));
         long epoch = stream.directEpoch;
@@ -162,7 +279,8 @@ final class ServerLodStreams {
         }
         while (!stream.ready.isEmpty()) {
             var ready = stream.ready.peekFirst();
-            boolean inRange = LodSectionCursor.inWorldRange(ready.key(), center, stream.radius);
+            boolean inRange = epoch == 0 ? LodSectionCursor.inWorldRange(ready.key(), center, stream.radius)
+                    : validDirectKey(stream, ready.key(), center);
             if (epoch == 0 && !inRange) {
                 stream.ready.removeFirst();
                 continue;
@@ -275,7 +393,7 @@ final class ServerLodStreams {
 
     private static boolean watches(Stream stream, long key, ChunkPos center) {
         return stream.directEpoch == 0 && LodSectionCursor.inRange(key, center, stream.radius)
-                || stream.visibleSubscriptions.contains(key) && LodSectionCursor.inWorldRange(key, center, stream.radius);
+                || stream.visibleSubscriptions.contains(key) && validDirectKey(stream, key, center);
     }
 
     void request(ServerPlayer player, LodChannel.Request request) {
@@ -304,10 +422,9 @@ final class ServerLodStreams {
 
     void directRequest(ServerPlayer player, DirectLodChannel.Demand message) {
         var request = message.request();
-        var stream = this.streams.get(player.getUUID());
+        var stream = this.directStream(player, request.scope());
         long epoch = message.epoch();
-        if (stream == null || stream.player != player || stream.scope != request.scope()
-                || stream.level != player.serverLevel() || epoch <= 0 || epoch < stream.directEpoch) return;
+        if (stream == null || epoch <= 0 || epoch < stream.directEpoch) return;
         if (request.batch() != DirectLodChannel.DEMAND) {
             if (epoch == stream.directEpoch) requestPayloads(player, stream, request);
             return;
@@ -331,7 +448,7 @@ final class ServerLodStreams {
             stream.changes.clear();
         }
         stream.clientReady = true;
-        var center = player.chunkPosition();
+        var center = stream.secondary ? stream.portalCenters.get(0) : player.chunkPosition();
         for (long key : request.keys()) {
             if (stream.visibleDemand.size() >= MAX_QUERY * 2) break;
             stream.visibleDemand.add(key);
@@ -346,11 +463,29 @@ final class ServerLodStreams {
         }
     }
 
+    private Stream directStream(ServerPlayer player, long scope) {
+        var main = this.streams.get(player.getUUID());
+        if (main != null && main.player == player && main.level == player.serverLevel() && main.scope == scope) return main;
+        var opened = this.portalStreams.get(player.getUUID());
+        var demand = this.portalDemand.get(player.getUUID());
+        if (opened == null || demand == null || demand.player() != player || demand.origin() != player.serverLevel()) return null;
+        for (var stream : opened.values()) {
+            if (stream.player == player && stream.scope == scope && demand.destinations().containsKey(stream.level.dimension().location())) {
+                return stream;
+            }
+        }
+        return null;
+    }
+
     private static boolean validDirectKey(Stream stream, long key, ChunkPos center) {
-        if (!LodSectionCursor.inWorldRange(key, center, stream.radius)) return false;
         int size = 32 << WorldEngine.getLevel(key);
         int minY = WorldEngine.getY(key) * size;
-        return minY < stream.level.getMaxBuildHeight() && minY + size > stream.level.getMinBuildHeight();
+        if (minY >= stream.level.getMaxBuildHeight() || minY + size <= stream.level.getMinBuildHeight()) return false;
+        if (!stream.secondary && LodSectionCursor.inWorldRange(key, center, stream.radius)) return true;
+        for (var portal : stream.portalCenters) {
+            if (LodSectionCursor.inWorldRange(key, portal, stream.radius)) return true;
+        }
+        return false;
     }
 
     private static void requestPayloads(ServerPlayer player, Stream stream, LodChannel.Request request) {

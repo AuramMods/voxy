@@ -2,6 +2,7 @@ package me.cortex.voxy.commonImpl;
 
 import me.cortex.voxy.common.network.DirectLodChannel;
 import me.cortex.voxy.common.network.LodChannel;
+import me.cortex.voxy.common.network.PortalLodChannel;
 import me.cortex.voxy.server.ServerVoxyConfig;
 import me.cortex.voxy.server.WorldEditLodHooks;
 import net.minecraftforge.fml.ModList;
@@ -17,6 +18,7 @@ public class ForgeVoxyCommon extends VoxyCommon {
     public ForgeVoxyCommon() {
         LodChannel.register();
         DirectLodChannel.register();
+        PortalLodChannel.register();
         ModLoadingContext.get().registerConfig(ModConfig.Type.SERVER, ServerVoxyConfig.SPEC, ServerVoxyConfig.FILE_NAME);
         FMLJavaModLoadingContext.get().getModEventBus().addListener(this::setup);
         com.mojang.logging.LogUtils.getLogger().info("Initializing Voxy Common");

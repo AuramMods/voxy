@@ -406,7 +406,7 @@ public class VoxyRenderSystem {
     }
 
     boolean renderPortal(UUID path, PortalLodDraw draw, int frame, Matrix4fc projection,
-                         Matrix4fc view, double eyeX, double eyeY, double eyeZ) {
+                         Matrix4fc view, double eyeX, double eyeY, double eyeZ, float radius) {
         this.refreshPipeline();
         if (!(this.pipeline instanceof IrisVoxyRenderPipeline iris) || !iris.supportsPortalGbuffer()
                 || this.directTerrain == null) return false;
@@ -431,7 +431,6 @@ public class VoxyRenderSystem {
         this.portalNearCoverage.upload(viewport, false);
         if (this.destinationOnly && this.portalPreparedFrame != frame) {
             this.portalPreparedFrame = frame;
-            float radius = me.cortex.voxy.client.network.ClientLodStream.clampRadius(VoxyConfig.CONFIG.getLodRenderDistanceBlocks());
             this.directTerrain.capture(viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
             this.modelService.drainBlendPalette();
             DownloadStream.INSTANCE.tick();
