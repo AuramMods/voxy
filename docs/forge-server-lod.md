@@ -36,6 +36,10 @@ The server switches generation job limits as players join or leave. Previously s
 
 Once a Minecraft column is available, Voxy workers convert it to voxels and build its mip levels in parallel with other columns. Each dimension merges and commits one column at a time. Singleplayer combines repeated refreshes of the same section before reading it from the local database.
 
+With the matched Cubism build, the writer pads the cut between planet faces before building mips. A padding voxel can take fluid from under its owning air block, or from a stacked pair of fluid cells beside the cut. The exposed layer keeps its rim. The writer repairs previously cached neighbors after it writes the canonical source column, and retains valid padding where the source data is missing.
+
+Folded worlds use a separate cache directory for the fluid padding format. Voxy populates it from the save and keeps earlier cache directories available for rollback. For a matched Cubism and Voxy rollback, restore the corresponding save and keep the cache directory for that build.
+
 In singleplayer, the top-right F3 panel shows the share of Minecraft's background worker capacity executing chunk generation, lighting, or load preparation. The count reflects the local server's Minecraft pool.
 
 ## Persistence and reconnects

@@ -24,6 +24,7 @@ public final class PlanetCacheEncoding {
 
     static UUID of(ChunkGenerator generator) {
         var key = encoding.apply(generator);
-        return key == null ? null : UUID.nameUUIDFromBytes(key.getBytes(StandardCharsets.UTF_8));
+        // Folded mips made with the old air padding cannot be reused with the fluid rule.
+        return key == null ? null : UUID.nameUUIDFromBytes((key + "/fluid_padding_v1").getBytes(StandardCharsets.UTF_8));
     }
 }

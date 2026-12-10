@@ -128,14 +128,10 @@ final class ServerColumnWriter {
                     keys.add(section.key);
                     if (changed.putIfAbsent(section.key, section) == null) section.acquire();
                 });
-                for (var section : write.chunk().sections()) {
-                    if (this.sectionOwners != null) PlanetSectionSamples.fill(this.world, section,
-                            this.sectionOwners.apply(SectionPos.asLong(section.x, section.y, section.z)), write.chunk().neighbors);
-                    WorldUpdater.insertUpdate(this.world, section);
-                    if (this.paddedSections != null) {
-                        this.paddedSections.accept(SectionPos.asLong(section.x, section.y, section.z), target ->
-                                PlanetSectionSamples.refresh(this.world, section, target, this.sectionOwners.apply(target), this.paddedScratch));
-                    }
+                if (this.sectionOwners == null) {
+                    for (var section : write.chunk().sections()) WorldUpdater.insertUpdate(this.world, section);
+                } else {
+                    this.writeFoldedColumn(write.chunk());
                 }
                 changedForColumn[index] = keys.toLongArray();
                 columns.add(column);
@@ -157,6 +153,24 @@ final class ServerColumnWriter {
             for (var section : changed.values()) {
                 section.setNotDirty();
                 section.release(committed ? 0 : WorldSection.RELEASE_HINT_DONT_CACHE);
+            }
+        }
+    }
+
+    private void writeFoldedColumn(ServerChunkSnapshot.Prepared chunk) {
+        try (var samples = new PlanetSectionSamples.Samples(this.world, chunk)) {
+            var dependents = new LongOpenHashSet();
+            for (var section : chunk.sections()) {
+                long key = SectionPos.asLong(section.x, section.y, section.z);
+                PlanetSectionSamples.fill(samples, section, this.sectionOwners.apply(key));
+                WorldUpdater.insertUpdate(this.world, section);
+                if (this.paddedSections != null) this.paddedSections.accept(key, dependents::add);
+            }
+            // All heights of the source column are now available to the same cache transaction.
+            for (var it = dependents.iterator(); it.hasNext();) {
+                long target = it.nextLong();
+                if (SectionPos.x(target) == chunk.position().x && SectionPos.z(target) == chunk.position().z) continue;
+                PlanetSectionSamples.refresh(samples, target, this.sectionOwners.apply(target), this.paddedScratch);
             }
         }
     }
