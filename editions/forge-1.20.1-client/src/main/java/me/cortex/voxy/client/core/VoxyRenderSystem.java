@@ -51,6 +51,7 @@ import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.chunk.LevelChunk;
 import org.joml.Matrix4f;
@@ -780,6 +781,11 @@ public class VoxyRenderSystem {
     public void invalidateLpv() {
         var volume = this.lpvVolume;
         if (volume != null) volume.invalidate();
+    }
+
+    public void editLpv(BlockPos pos) {
+        var volume = this.lpvVolume;
+        if (volume != null) volume.edit(pos);
     }
 
     public VoxyLpvVolume getLpvVolume() {
