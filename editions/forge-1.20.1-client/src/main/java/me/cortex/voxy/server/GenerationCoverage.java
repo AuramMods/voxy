@@ -4,6 +4,7 @@ import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.config.section.LodSectionStorage.ColumnRange;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.border.WorldBorder;
+import net.minecraft.world.phys.AABB;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -17,10 +18,52 @@ import java.util.TreeMap;
 final class GenerationCoverage {
     private static final long EXACT_SCAN_COLUMNS = 1_048_576;
 
-    record Area(ChunkPos center, int radius) {}
+    record Area(ChunkPos center, int radius, Bounds bounds, long verticalSquared) {
+        Area(ChunkPos center, int radius) {
+            this(center, radius, Bounds.UNBOUNDED, 0);
+        }
+
+        Area withRadius(int radius) {
+            return this.radius == radius ? this : new Area(this.center, radius, this.bounds, this.verticalSquared);
+        }
+
+        long horizontalSquared(int radius) {
+            return (long) radius * radius - this.verticalSquared;
+        }
+
+        long distance(ChunkPos position) {
+            long dx = (long) this.center.x - position.x;
+            long dz = (long) this.center.z - position.z;
+            long horizontal = dx * dx + dz * dz;
+            return horizontal <= this.horizontalSquared(this.radius) && this.bounds.contains(position)
+                    ? horizontal + this.verticalSquared : Long.MAX_VALUE;
+        }
+
+        boolean projected() {
+            return !this.bounds.equals(Bounds.UNBOUNDED);
+        }
+    }
     record Target(Bounds bounds, List<Area> areas) {}
 
     record Bounds(int minX, int maxX, int minZ, int maxZ) {
+        private static final Bounds UNBOUNDED =
+                new Bounds(Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE);
+
+        boolean contains(ChunkPos position) {
+            return position.x >= this.minX && position.x <= this.maxX
+                    && position.z >= this.minZ && position.z <= this.maxZ;
+        }
+
+        Bounds intersect(Bounds other) {
+            return new Bounds(Math.max(this.minX, other.minX), Math.min(this.maxX, other.maxX),
+                    Math.max(this.minZ, other.minZ), Math.min(this.maxZ, other.maxZ));
+        }
+
+        static Bounds of(AABB storage) {
+            return new Bounds((int) Math.floor(storage.minX / 16), lastChunk(storage.maxX),
+                    (int) Math.floor(storage.minZ / 16), lastChunk(storage.maxZ));
+        }
+
         boolean contains(Bounds other) {
             return this.minX <= other.minX && this.maxX >= other.maxX
                     && this.minZ <= other.minZ && this.maxZ >= other.maxZ;
@@ -67,14 +110,17 @@ final class GenerationCoverage {
         var rows = new TreeMap<Integer, List<Span>>();
         for (var area : areas) {
             var center = area.center();
-            long radiusSquared = (long) area.radius() * area.radius();
-            int firstZ = Math.max(bounds.minZ(), center.z - area.radius());
-            int lastZ = Math.min(bounds.maxZ(), center.z + area.radius());
+            long radiusSquared = area.horizontalSquared(area.radius());
+            if (radiusSquared < 0) continue;
+            int radius = (int) Math.sqrt(radiusSquared);
+            var clipped = bounds.intersect(area.bounds());
+            int firstZ = Math.max(clipped.minZ(), center.z - radius);
+            int lastZ = Math.min(clipped.maxZ(), center.z + radius);
             for (int z = firstZ; z <= lastZ; z++) {
                 long dz = (long) z - center.z;
                 int halfWidth = (int) Math.sqrt(radiusSquared - dz * dz);
-                int min = Math.max(bounds.minX(), center.x - halfWidth);
-                int max = Math.min(bounds.maxX(), center.x + halfWidth);
+                int min = Math.max(clipped.minX(), center.x - halfWidth);
+                int max = Math.min(clipped.maxX(), center.x + halfWidth);
                 if (min <= max) rows.computeIfAbsent(z, ignored -> new ArrayList<>()).add(new Span(min, max));
             }
         }

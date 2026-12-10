@@ -1,7 +1,9 @@
 package me.cortex.voxy.server;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.Map;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongFunction;
@@ -46,6 +48,12 @@ public final class PlanetSectionSamples {
         return streamDistances.apply(generator);
     }
 
+    private static BiFunction<ServerLevel, Vec3, Map<AABB, Vec3>> terrainViews = (level, observer) -> null;
+
+    static Map<AABB, Vec3> terrainViews(ServerLevel level, Vec3 observer) {
+        return terrainViews.apply(level, observer);
+    }
+
     private PlanetSectionSamples() {}
 
     @SubscribeEvent
@@ -62,6 +70,10 @@ public final class PlanetSectionSamples {
         event.getIMCStream("cubism_section_distance_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))
                 .forEach(message -> streamDistances = (Function<ChunkGenerator, ToDoubleBiFunction<Vec3, AABB>>)
+                        message.messageSupplier().get());
+        event.getIMCStream("cubism_terrain_views_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> terrainViews = (BiFunction<ServerLevel, Vec3, Map<AABB, Vec3>>)
                         message.messageSupplier().get());
         event.getIMCStream("cubism_section_owners_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))

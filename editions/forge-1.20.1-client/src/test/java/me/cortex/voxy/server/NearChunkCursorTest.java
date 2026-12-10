@@ -76,9 +76,36 @@ class NearChunkCursorTest {
     }
 
     @Test
+    void clipsAnElevatedObserverToTheFaceAcrossLayeredPasses() {
+        var center = new ChunkPos(-3, 0);
+        var bounds = new GenerationCoverage.Bounds(-2, 1, -2, 2);
+        var area = new GenerationCoverage.Area(center, 5, bounds, 9);
+        var cursor = new NearChunkCursor(area, 4);
+        var expected = new HashSet<ChunkPos>();
+        for (int x = -2; x <= 1; x++) {
+            for (int z = -2; z <= 2; z++) {
+                int distance = (x + 3) * (x + 3) + z * z + 9;
+                if (distance > 16 && distance <= 25) expected.add(new ChunkPos(x, z));
+            }
+        }
+        assertEquals(expected.size(), cursor.size());
+        long previous = 16;
+        while (cursor.peek() != null) {
+            var next = cursor.peek();
+            assertTrue(expected.remove(next.position()));
+            assertEquals(area.distance(next.position()), next.distanceSquared());
+            assertTrue(next.distanceSquared() >= previous);
+            previous = next.distanceSquared();
+            cursor.advance();
+        }
+        assertTrue(expected.isEmpty());
+        assertNull(new NearChunkCursor(area.withRadius(2), 0).peek());
+    }
+
+    @Test
     void generationFollowsTheLookDirectionWithoutSkippingNearerBands() {
         var center = new ChunkPos(-11, 24);
-        var cursor = new GenerationChunkCursor(center, 6);
+        var cursor = new GenerationChunkCursor(new GenerationCoverage.Area(center, 6), 0);
         var south = GenerationChunkCursor.View.fromYaw(0);
         var north = GenerationChunkCursor.View.fromYaw(180);
 
@@ -103,7 +130,7 @@ class NearChunkCursorTest {
 
     @Test
     void aScanIsUnfinishedUntilTheLastLookaheadCandidateIsHandled() {
-        var cursor = new GenerationChunkCursor(new ChunkPos(0, 0), 1);
+        var cursor = new GenerationChunkCursor(new GenerationCoverage.Area(new ChunkPos(0, 0), 1), 0);
         var view = GenerationChunkCursor.View.OMNIDIRECTIONAL;
         assertFalse(cursor.isExhausted());
         for (int i = 0; i < 5; i++) {

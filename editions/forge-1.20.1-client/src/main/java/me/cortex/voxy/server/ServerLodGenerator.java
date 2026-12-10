@@ -11,9 +11,11 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.fml.ModList;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.EnumMap;
@@ -37,13 +39,22 @@ final class ServerLodGenerator {
     private enum PointKind { PLAYER, SPAWN, TEAM_BASE }
     private enum SaveScan { REPLAY_NEEDED, REPLAYING }
 
-    private record Area(ServerLevel level, ChunkPos center, int radius) {}
+    private record Area(ServerLevel level, GenerationCoverage.Area columns) {}
 
-    private record Anchor(ServerLevel level, ChunkPos center, int radius, ServerPlayer player,
+    private record Anchor(ServerLevel level, GenerationCoverage.Area columns, ServerPlayer player,
                           PointKind kind, boolean foreground, BlockPos blockCenter) {
         GenerationChunkCursor.View view() {
+            if (this.columns.projected()) return GenerationChunkCursor.View.OMNIDIRECTIONAL;
             if (this.player != null) return GenerationChunkCursor.View.fromYaw(this.player.getYRot());
             return this.foreground ? GenerationChunkCursor.View.ONLINE_BASE : GenerationChunkCursor.View.OMNIDIRECTIONAL;
+        }
+
+        ChunkPos center() {
+            return this.columns.center();
+        }
+
+        int radius() {
+            return this.columns.radius();
         }
 
         DistantGenerationReport.Mode mode() {
@@ -52,35 +63,32 @@ final class ServerLodGenerator {
 
         Area scanKey() {
             // Share progress for identical terrain areas even when the scheduling priority changes.
-            return this.scanKey(this.radius);
+            return new Area(this.level, this.columns);
         }
 
         Area scanKey(int radius) {
-            return new Area(this.level, this.center, radius);
+            return new Area(this.level, this.columns.withRadius(radius));
         }
 
         ChunkyIdleGeneration.Target chunkyTarget(TerrainLayers layers) {
             boolean layered = layers.radii().size() > 1;
-            int blockX = layered ? this.center.getMiddleBlockX() : this.blockCenter.getX();
-            int blockZ = layered ? this.center.getMiddleBlockZ() : this.blockCenter.getZ();
-            return new ChunkyIdleGeneration.Target(this.level, blockX, blockZ, this.radius, layers.previous(this.radius),
+            int blockX = layered ? this.center().getMiddleBlockX() : this.blockCenter.getX();
+            int blockZ = layered ? this.center().getMiddleBlockZ() : this.blockCenter.getZ();
+            return new ChunkyIdleGeneration.Target(this.level, blockX, blockZ, this.radius(), layers.previous(this.radius()),
                     GenerationCoverage.Bounds.of(this.level.getWorldBorder()));
         }
 
         Anchor atRadius(int radius) {
-            return this.radius == radius ? this : new Anchor(this.level, this.center, radius, this.player,
+            return this.radius() == radius ? this : new Anchor(this.level, this.columns.withRadius(radius), this.player,
                     this.kind, this.foreground, this.blockCenter);
         }
 
         Anchor asForeground() {
-            return new Anchor(this.level, this.center, this.radius, this.player, this.kind, true, this.blockCenter);
+            return new Anchor(this.level, this.columns, this.player, this.kind, true, this.blockCenter);
         }
 
         long distance(ChunkPos position) {
-            long dx = (long) this.center.x - position.x;
-            long dz = (long) this.center.z - position.z;
-            long distance = dx * dx + dz * dz;
-            return distance <= (long) this.radius * this.radius ? distance : Long.MAX_VALUE;
+            return this.columns.distance(position);
         }
     }
     private record BaseAnchor(UUID teamId, boolean online, Anchor anchor) {}
@@ -381,6 +389,11 @@ final class ServerLodGenerator {
     }
 
     private ChunkyIdleGeneration.Status generateWithChunky(Anchor anchor) {
+        // Chunky's circle cannot express a face's clipped footprint.
+        if (anchor.columns().projected()) {
+            this.chunky.pause();
+            return ChunkyIdleGeneration.Status.NATIVE;
+        }
         var target = anchor.chunkyTarget(this.layers);
         this.chunky.pauseUnless(target);
         return this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING : this.chunky.generate(target);
@@ -461,12 +474,12 @@ final class ServerLodGenerator {
     }
 
     private GenerationChunkCursor cursor(Anchor anchor) {
-        return this.cursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius(),
-                this.generationOn ? this.layers.previous(key.radius()) : 0));
+        return this.cursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.columns(),
+                this.generationOn ? this.layers.previous(key.columns().radius()) : 0));
     }
 
     private GenerationChunkCursor premeshCursor(Anchor anchor) {
-        return this.premeshCursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.center(), key.radius()));
+        return this.premeshCursors.computeIfAbsent(anchor.scanKey(), key -> new GenerationChunkCursor(key.columns(), 0));
     }
 
     private boolean hasFullForegroundCoverage(Set<Anchor> anchors) {
@@ -813,7 +826,7 @@ final class ServerLodGenerator {
         var server = this.service.server();
         for (var player : players) {
             if (!this.unloaded.contains(player.serverLevel())) {
-                foreground.add(playerAnchor(player, radius));
+                addPlayerAnchors(player, radius, foreground);
             }
         }
 
@@ -834,7 +847,8 @@ final class ServerLodGenerator {
             var key = ResourceKey.create(Registries.DIMENSION, new ResourceLocation(configured));
             var level = server.getLevel(key);
             if (level == null || this.unloaded.contains(level)) continue;
-            background.add(spawnAnchor(level, radius, config));
+            var spawn = spawnAnchor(level, radius, config);
+            addTerrainAnchors(spawn, Vec3.atBottomCenterOf(spawn.blockCenter().atY(level.getSeaLevel())), background);
             for (var base : this.baseAnchors.getOrDefault(key, List.of())) background.add(base.anchor());
         }
     }
@@ -845,13 +859,34 @@ final class ServerLodGenerator {
         for (var player : this.service.server().getPlayerList().getPlayers()) {
             if (this.unloaded.contains(player.serverLevel())) continue;
             dimensions.add(player.serverLevel().dimension());
-            anchors.add(playerAnchor(player, radius));
+            addPlayerAnchors(player, radius, anchors);
         }
         return dimensions;
     }
 
-    private static Anchor playerAnchor(ServerPlayer player, int radius) {
-        return new Anchor(player.serverLevel(), player.chunkPosition(), radius, player, PointKind.PLAYER, true, null);
+    private static void addPlayerAnchors(ServerPlayer player, int radius, Set<Anchor> anchors) {
+        var columns = new GenerationCoverage.Area(player.chunkPosition(), radius);
+        addTerrainAnchors(new Anchor(player.serverLevel(), columns, player, PointKind.PLAYER, true, null),
+                player.position(), anchors);
+    }
+
+    private static void addTerrainAnchors(Anchor origin, Vec3 observer, Collection<Anchor> anchors) {
+        var views = PlanetSectionSamples.terrainViews(origin.level(), observer);
+        if (views == null) {
+            anchors.add(origin);
+            return;
+        }
+        views.forEach((bounds, position) -> {
+            double vertical = Math.max(0, Math.max(bounds.minY - position.y, position.y - bounds.maxY));
+            long height = (long) (vertical / 16);
+            var center = new ChunkPos(BlockPos.containing(position));
+            var columns = new GenerationCoverage.Area(center, origin.radius(), GenerationCoverage.Bounds.of(bounds),
+                    height * height);
+            if (columns.horizontalSquared(origin.radius()) >= 0) {
+                anchors.add(new Anchor(origin.level(), columns, origin.player(), origin.kind(),
+                        origin.foreground(), origin.blockCenter()));
+            }
+        });
     }
 
     private void refreshBaseAnchors(int radius) {
@@ -867,8 +902,13 @@ final class ServerLodGenerator {
             if (level == null || this.unloaded.contains(level)) continue;
             var position = new ChunkPos(center.x(), center.z());
             var blockCenter = new BlockPos(position.getMiddleBlockX(), 0, position.getMiddleBlockZ());
-            var anchor = new Anchor(level, position, radius, null, PointKind.TEAM_BASE, false, blockCenter);
-            bases.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new BaseAnchor(base.teamId(), base.anyMemberOnline(), anchor));
+            var columns = new GenerationCoverage.Area(position, radius);
+            var anchor = new Anchor(level, columns, null, PointKind.TEAM_BASE, false, blockCenter);
+            var projected = new ArrayList<Anchor>();
+            addTerrainAnchors(anchor, Vec3.atBottomCenterOf(blockCenter.atY(level.getSeaLevel())), projected);
+            for (var view : projected) {
+                bases.computeIfAbsent(key, ignored -> new ArrayList<>()).add(new BaseAnchor(base.teamId(), base.anyMemberOnline(), view));
+            }
         }
         this.baseAnchors = bases;
     }
@@ -889,7 +929,9 @@ final class ServerLodGenerator {
             if (this.needsNativeTerrain(anchor)) return anchor;
 
             if (!this.finishedBackgroundScans.add(area)) continue;
-            if (this.chunky != null && !this.chunkyCompleted.contains(area)) this.chunky.forget(anchor.chunkyTarget(this.layers));
+            if (this.chunky != null && !anchor.columns().projected() && !this.chunkyCompleted.contains(area)) {
+                this.chunky.forget(anchor.chunkyTarget(this.layers));
+            }
             String point = anchor.kind() == PointKind.SPAWN ? "spawn" : "team base";
             String finished = this.generationOn ? " terrain pass" : " saved-column discovery";
             Logger.info("Voxy finished idle " + point + finished + " in " + anchor.level().dimension().location()
@@ -940,7 +982,7 @@ final class ServerLodGenerator {
                 break;
             }
         }
-        return new Anchor(level, new ChunkPos(spawn), radius, null, PointKind.SPAWN, false, spawn);
+        return new Anchor(level, new GenerationCoverage.Area(new ChunkPos(spawn), radius), null, PointKind.SPAWN, false, spawn);
     }
 
     DistantGenerationReport report() {
@@ -1048,7 +1090,7 @@ final class ServerLodGenerator {
         for (var anchor : this.previousEligible) {
             var target = targets.computeIfAbsent(anchor.level().dimension(), key ->
                     new GenerationCoverage.Target(GenerationCoverage.Bounds.of(anchor.level().getWorldBorder()), new ArrayList<>()));
-            target.areas().add(new GenerationCoverage.Area(anchor.center(), anchor.radius()));
+            target.areas().add(anchor.columns());
         }
         return targets;
     }

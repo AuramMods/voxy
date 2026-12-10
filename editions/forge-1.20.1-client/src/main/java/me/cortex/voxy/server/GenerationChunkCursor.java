@@ -35,13 +35,9 @@ final class GenerationChunkCursor {
     private final List<NearChunkCursor.Candidate> pending = new ArrayList<>(LOOKAHEAD);
     private int visited;
 
-    GenerationChunkCursor(ChunkPos center, int radius) {
-        this(center, radius, 0);
-    }
-
-    GenerationChunkCursor(ChunkPos center, int radius, int innerRadius) {
-        this.center = center;
-        this.source = new NearChunkCursor(center, radius, innerRadius);
+    GenerationChunkCursor(GenerationCoverage.Area area, int innerRadius) {
+        this.center = area.center();
+        this.source = new NearChunkCursor(area, innerRadius);
     }
 
     GenerationCoverage.Count progress(int unresolved) {
