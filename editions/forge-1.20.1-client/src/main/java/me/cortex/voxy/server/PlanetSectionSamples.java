@@ -6,6 +6,7 @@ import java.util.function.Function;
 import java.util.function.LongConsumer;
 import java.util.function.LongFunction;
 import java.util.function.LongUnaryOperator;
+import java.util.function.ToDoubleBiFunction;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.voxelization.WorldVoxilizedSectionMipper;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -17,6 +18,8 @@ import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.event.lifecycle.InterModProcessEvent;
@@ -37,6 +40,12 @@ public final class PlanetSectionSamples {
         return sections.apply(generator);
     }
 
+    private static Function<ChunkGenerator, ToDoubleBiFunction<Vec3, AABB>> streamDistances = generator -> null;
+
+    static ToDoubleBiFunction<Vec3, AABB> streamDistance(ChunkGenerator generator) {
+        return streamDistances.apply(generator);
+    }
+
     private PlanetSectionSamples() {}
 
     @SubscribeEvent
@@ -49,6 +58,10 @@ public final class PlanetSectionSamples {
         event.getIMCStream("cubism_padded_columns_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))
                 .forEach(message -> images = (Function<ChunkGenerator, BiConsumer<BlockPos, LongConsumer>>)
+                        message.messageSupplier().get());
+        event.getIMCStream("cubism_section_distance_v1"::equals)
+                .filter(message -> message.senderModId().equals("cubism"))
+                .forEach(message -> streamDistances = (Function<ChunkGenerator, ToDoubleBiFunction<Vec3, AABB>>)
                         message.messageSupplier().get());
         event.getIMCStream("cubism_section_owners_v1"::equals)
                 .filter(message -> message.senderModId().equals("cubism"))

@@ -52,7 +52,7 @@ final class LodSectionCursor {
 
     static boolean inWorldRange(long key, ChunkPos center, int radius) {
         int level = WorldEngine.getLevel(key);
-        if (level > WorldEngine.MAX_LOD_LAYER || (key & 15) != 0) return false;
+        if (!validKey(key)) return false;
         int side = 2 << level;
         long minX = (long) WorldEngine.getX(key) * side;
         long minZ = (long) WorldEngine.getZ(key) * side;
@@ -61,7 +61,11 @@ final class LodSectionCursor {
         return x*x + z*z <= (long) radius * radius;
     }
 
-    private static int detailRadius(int level, int radius) {
+    static boolean validKey(long key) {
+        return WorldEngine.getLevel(key) <= WorldEngine.MAX_LOD_LAYER && (key & 15) == 0;
+    }
+
+    static int detailRadius(int level, int radius) {
         return level == WorldEngine.MAX_LOD_LAYER ? radius : Math.min(radius, FULL_DETAIL_RADIUS << level);
     }
 
