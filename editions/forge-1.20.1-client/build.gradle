@@ -254,7 +254,10 @@ tasks.register('slimJar') {
                 while (entries.hasMoreElements()) {
                     def entry = entries.nextElement()
                     byte[] data = entry.directory ? new byte[0] : input.getInputStream(entry).withCloseable { it.readAllBytes() }
-                    if (entry.name.startsWith('META-INF/jars/rocksdbjni-') && entry.name.endsWith('.jar')) {
+                    if (entry.name == 'META-INF/accesstransformer.cfg') {
+                        // The remapper can emit independent access rules in a different order each build.
+                        data = (new String(data, 'UTF-8').readLines().sort().join('\n') + '\n').getBytes('UTF-8')
+                    } else if (entry.name.startsWith('META-INF/jars/rocksdbjni-') && entry.name.endsWith('.jar')) {
                         foundRocks = true
                         data = rewriteNested(data, { String nestedName ->
                             String baseName = nestedName.substring(nestedName.lastIndexOf('/') + 1)
