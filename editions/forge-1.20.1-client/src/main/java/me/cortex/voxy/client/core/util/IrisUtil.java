@@ -7,7 +7,11 @@ import me.cortex.voxy.commonImpl.VoxyCommon;
 import net.irisshaders.iris.Iris;
 import net.irisshaders.iris.api.v0.IrisApi;
 import net.irisshaders.iris.gl.IrisRenderSystem;
+import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import net.irisshaders.iris.shadows.ShadowRenderer;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraftforge.registries.ForgeRegistries;
 
 import java.io.IOException;
 import java.util.regex.Matcher;
@@ -37,6 +41,17 @@ public class IrisUtil {
 
     private static boolean irisShadowActive0() {
         return ShadowRenderer.ACTIVE;
+    }
+
+    public static boolean forcesTranslucentTerrain(BlockState state) {
+        return irisShaderPackEnabled() && forcesTranslucentTerrain0(state);
+    }
+
+    private static boolean forcesTranslucentTerrain0(BlockState state) {
+        var overrides = WorldRenderingSettings.INSTANCE.getBlockTypeIds();
+        if (overrides == null || overrides.isEmpty()) return false;
+        var layers = overrides.get(ForgeRegistries.BLOCKS.getDelegateOrThrow(state.getBlock()));
+        return layers != null && layers.contains(RenderType.translucent());
     }
 
     public static boolean irisShadowActive() {

@@ -14,6 +14,7 @@ import me.cortex.voxy.client.core.model.bakery.ConnectedTextureModel;
 import me.cortex.voxy.client.core.model.bakery.Lod0ModelView;
 import me.cortex.voxy.client.core.model.bakery.SoftwareModelTextureBakery;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.util.MemoryBuffer;
 import me.cortex.voxy.common.util.Pair;
@@ -438,7 +439,8 @@ public class ModelFactory {
 
         boolean hasDarkenedTextures = (flags&2)!=0;
         boolean isShaded = (flags&1)!=0;
-        RenderType layer = null;
+        // The near renderer uses the explicit shader-pack layer even if the texture has binary alpha.
+        RenderType layer = IrisUtil.forcesTranslucentTerrain(bake.state) ? RenderType.translucent() : null;
         if (layer==null && (flags&4)!=0) {
             //we do an extra check here to be sure texture is translucent
 
