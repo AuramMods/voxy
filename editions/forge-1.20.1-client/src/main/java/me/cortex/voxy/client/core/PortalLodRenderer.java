@@ -59,7 +59,6 @@ public final class PortalLodRenderer implements AutoCloseable {
         try (var state = new DrawState()) {
             var renderer = renderer(game, dimension, minY, maxY);
             if (renderer == null) return 0;
-            this.views.put(path, new UsedView(renderer, frame));
             prepare(shaderData.opaqueDrawTargets, targetWidth, targetHeight);
             if (stamp < lastStamp) clearDistances();
             lastStamp = stamp;
@@ -70,10 +69,22 @@ public final class PortalLodRenderer implements AutoCloseable {
             float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
                     : Math.min(configuredRadius, destination.radius());
             boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ, radius);
+            this.views.put(path, new UsedView(renderer, frame, submitted ? draw : null));
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
                 probe(dimension, draw, projection);
             }
             return submitted ? distance : 0;
+        }
+    }
+
+    /** Reuses the draw list of this frame's opaque destination view after ownership has settled. */
+    public void renderTranslucent(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
+                                  float depthProjection, long[] nearSections) {
+        var view = views.get(path);
+        if (view == null || view.frame() != frame || view.draw() == null) return;
+        try (var state = new DrawState()) {
+            view.renderer().renderPortalTranslucent(path, view.draw(), target, opaqueDepth, lodDistances,
+                    contexts, depthProjection, nearSections);
         }
     }
 
@@ -203,7 +214,7 @@ public final class PortalLodRenderer implements AutoCloseable {
         releaseFramebuffer();
     }
 
-    private record UsedView(VoxyRenderSystem renderer, int frame) {}
+    private record UsedView(VoxyRenderSystem renderer, int frame, PortalLodDraw draw) {}
 
     private record Destination(long scope, LocalLodTerrain terrain, VoxyRenderSystem renderer, float radius) {
         void close() {

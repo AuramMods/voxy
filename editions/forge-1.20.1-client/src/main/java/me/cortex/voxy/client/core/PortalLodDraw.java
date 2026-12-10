@@ -22,12 +22,16 @@ public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int owne
     }
 
     public void bind(Shader shader, int portalId) {
+        bind(shader, portalId, nearDepth);
+    }
+
+    public void bind(Shader shader, int portalId, int opaqueDepth) {
         int program = shader.id();
         glUniform1ui(portalId, owner);
         glUniform1f(glGetUniformLocation(program, "voxyPortalStamp"), stamp);
         glBindTextureUnit(4, owners);
         glBindSampler(4, 0);
-        glBindTextureUnit(5, nearDepth);
+        glBindTextureUnit(5, opaqueDepth);
         glBindSampler(5, 0);
         try (MemoryStack stack = MemoryStack.stackPush()) {
             glUniformMatrix4fv(glGetUniformLocation(program, "voxyPortalNearClip"), false, nearClip.get(stack.mallocFloat(16)));

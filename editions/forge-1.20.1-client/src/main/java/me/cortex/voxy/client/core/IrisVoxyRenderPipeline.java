@@ -309,6 +309,9 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         if (patch == null) return null;
 
         var builder = this.buildGenericShaderHeader(renderer, input);
+        if (patch.contains("voxyPortalTranslucentId")) {
+            builder.insert(input.indexOf('\n') + 1, "#define VOXY_PORTAL_TRANSLUCENCY\n");
+        }
         if (this.waterDepthTest) {
             builder.insert(input.indexOf('\n') + 1, "#define VOXY_WATER_DEPTH_TEST\n");
         }

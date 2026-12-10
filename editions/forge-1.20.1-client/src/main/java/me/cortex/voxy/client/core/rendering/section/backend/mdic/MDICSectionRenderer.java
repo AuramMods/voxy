@@ -9,6 +9,7 @@ import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.VoxyKeyBindings;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.IrisVoxyRenderPipeline;
+import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.client.core.gl.GlBuffer;
@@ -38,6 +39,7 @@ import static org.lwjgl.opengl.ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB;
 import static org.lwjgl.opengl.ARBIndirectParameters.glMultiDrawElementsIndirectCountARB;
 import static org.lwjgl.opengl.GL11.*;
 import static org.lwjgl.opengl.GL20C.glGetUniformLocation;
+import static org.lwjgl.opengl.GL20C.glUniform1f;
 import static org.lwjgl.opengl.GL30C.glUniform1ui;
 import static org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER;
 import static org.lwjgl.opengl.GL15.glBindBuffer;
@@ -72,6 +74,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private final boolean supportsPortalGbuffer;
     private final int portalId;
     private boolean portalUniformsBound;
+    private final int portalTranslucentId;
+    private final int portalDepthProjection;
+    private boolean portalTranslucentUniformsBound;
     private final Shader shadowShader;
     private final Shader translucentTerrainShader;
 
@@ -194,6 +199,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             translucentFrag = translucentFrag==null?frag:translucentFrag;
 
             this.translucentTerrainShader = tryCompilePatchedOrNormal(builder.define("TRANSLUCENT"), translucentFrag, frag);
+            this.portalTranslucentId = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalTranslucentId");
+            this.portalDepthProjection = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalDepthProjection");
 
             if (this.pipeline.hasTAA()) {
                 this.cullShader = Shader.make()
@@ -363,13 +370,13 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(this.properties.closerEqualDepthCompare());
         this.translucentTerrainShader.bind();
+        if (this.portalTranslucentUniformsBound) {
+            glUniform1ui(this.portalTranslucentId, 0);
+            this.portalTranslucentUniformsBound = false;
+        }
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindTranslucent(viewport);
-        this.bindRenderingBuffers(viewport);
-
-        glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);//Barrier everything is needed
-        glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
-        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET*5*4, 4*4, Math.min(this.geometryManager.getSectionCount(), TRANSLUCENT_DRAW_COUNT), 0);
+        this.drawTranslucentList(viewport);
 
         glEnable(GL_CULL_FACE);
         glBindVertexArray(0);
@@ -379,6 +386,33 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindTextureUnit(1, 0);
 
         glDisable(GL_BLEND);
+    }
+
+    public boolean supportsPortalTranslucency() {
+        return this.portalTranslucentId >= 0;
+    }
+
+    public void renderPortalTranslucent(MDICViewport viewport, PortalLodDraw draw, int opaqueDepth, int lodDistances,
+                                        int contexts, float depthProjection) {
+        this.uploadUniformBuffer(viewport);
+        this.translucentTerrainShader.bind();
+        draw.bind(this.translucentTerrainShader, this.portalTranslucentId, opaqueDepth);
+        this.portalTranslucentUniformsBound = true;
+        glUniform1f(this.portalDepthProjection, depthProjection);
+        glBindTextureUnit(2, lodDistances);
+        glBindSampler(2, 0);
+        glBindTextureUnit(3, contexts);
+        glBindSampler(3, 0);
+        glBindVertexArray(GlVertexArray.STATIC_VAO);
+        this.drawTranslucentList(viewport);
+    }
+
+    private void drawTranslucentList(MDICViewport viewport) {
+        this.bindRenderingBuffers(viewport);
+        glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET * 5L * 4,
+                4 * 4, Math.min(this.geometryManager.getSectionCount(), TRANSLUCENT_DRAW_COUNT), 0);
     }
 
     @Override

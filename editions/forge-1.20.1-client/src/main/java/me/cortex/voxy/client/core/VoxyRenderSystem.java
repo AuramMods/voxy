@@ -51,6 +51,7 @@ import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -90,6 +91,8 @@ public class VoxyRenderSystem {
     private final WorldEngine worldIn;
     private final boolean destinationOnly;
     private NearTerrainCoverage portalNearCoverage;
+    private NearTerrainCoverage portalTranslucentCoverage;
+    private long[] portalTranslucentSections;
     private int portalPreparedFrame = Integer.MIN_VALUE;
 
     private final ModelBakerySubsystem modelService;
@@ -460,6 +463,32 @@ public class VoxyRenderSystem {
             glEndConditionalRender();
         }
         return true;
+    }
+
+    void renderPortalTranslucent(UUID path, PortalLodDraw draw, int target, int opaqueDepth, int lodDistances,
+                                 int contexts, float depthProjection, long[] nearSections) {
+        var renderer = (MDICSectionRenderer) this.pipeline.sectionRenderer;
+        if (!renderer.supportsPortalTranslucency()) return;
+        var viewport = (MDICViewport) this.viewportSelector.getPortal(path);
+        if (this.portalTranslucentCoverage == null) this.portalTranslucentCoverage = new NearTerrainCoverage();
+        if (this.portalTranslucentSections != nearSections) {
+            for (long section : nearSections) {
+                this.portalTranslucentCoverage.submitTranslucent(
+                        SectionPos.x(section), SectionPos.y(section), SectionPos.z(section));
+            }
+            this.portalTranslucentCoverage.upload(viewport, true);
+            this.portalTranslucentSections = nearSections;
+        } else {
+            this.portalTranslucentCoverage.bind(viewport);
+        }
+
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+        glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
+        try {
+            renderer.renderPortalTranslucent(viewport, draw, opaqueDepth, lodDistances, contexts, depthProjection);
+        } finally {
+            glEndConditionalRender();
+        }
     }
 
     void forgetPortal(UUID path) {
@@ -851,6 +880,7 @@ public class VoxyRenderSystem {
             cleanup.run(this::releasePipeline);
             if (this.nearTerrainCoverage != null) cleanup.run(this.nearTerrainCoverage::free);
             if (this.portalNearCoverage != null) cleanup.run(this.portalNearCoverage::free);
+            if (this.portalTranslucentCoverage != null) cleanup.run(this.portalTranslucentCoverage::free);
             if (this.directTerrain != null) cleanup.run(this.directTerrain::close);
             if (this.traversal != null) cleanup.run(this.traversal::free);
             if (this.nodeCleaner != null) cleanup.run(this.nodeCleaner::free);
