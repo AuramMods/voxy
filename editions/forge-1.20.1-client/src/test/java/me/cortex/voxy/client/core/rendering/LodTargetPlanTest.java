@@ -6,6 +6,7 @@ import org.joml.Matrix4f;
 import org.junit.jupiter.api.Test;
 
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -108,6 +109,32 @@ class LodTargetPlanTest {
             }
         }
         assertNull(LodTargetPlan.select(zoom, () -> true));
+    }
+
+    @Test
+    void portalCamerasAddDistantCoverageAndShareTheFinestOverlappingFrontier() {
+        var main = new LodDemandView(0, 16, 0, 0, 32, 220, 1, wideFrustum());
+        var nearPortal = new LodDemandView(122, 16, 0, 0, 32, 96, 1, wideFrustum());
+        var farPortal = new LodDemandView(760, 16, 16, 0, 32, 96, 1, wideFrustum());
+        var demand = new LodDemandSet(List.of(main, nearPortal, farPortal), true);
+        var all = keys(LodTargetPlan.select(demand, () -> false, null));
+        long mainTile = WorldEngine.getWorldSectionId(0, 0, 0, 0);
+        long overlap = WorldEngine.getWorldSectionId(0, 3, 0, 0);
+        long distant = WorldEngine.getWorldSectionId(0, 23, 0, 0);
+
+        assertTrue(all.contains(mainTile));
+        assertFalse(keys(LodTargetPlan.select(main, () -> false)).contains(overlap));
+        assertTrue(all.contains(overlap));
+        assertTrue(all.contains(distant));
+        assertTrue(demand.visibleThroughPortal(distant));
+        assertFalse(Double.isFinite(main.visibleDistanceSquared(distant)));
+        assertNull(LodTargetPlan.select(demand, () -> true, null));
+        for (long key : all) {
+            int x = WorldEngine.getX(key), y = WorldEngine.getY(key), z = WorldEngine.getZ(key);
+            for (int detail = WorldEngine.getLevel(key) + 1; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+                assertFalse(all.contains(WorldEngine.getWorldSectionId(detail, x >>= 1, y >>= 1, z >>= 1)));
+            }
+        }
     }
 
     @Test

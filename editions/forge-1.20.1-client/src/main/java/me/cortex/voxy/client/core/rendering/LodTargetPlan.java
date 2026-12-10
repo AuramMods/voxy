@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.rendering;
 
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.joml.FrustumIntersection;
 
@@ -55,6 +56,62 @@ public final class LodTargetPlan {
         }
         if (rejections != null) rejections.complete(view);
         return new LodTargetPlan(List.copyOf(stages));
+    }
+
+    static LodTargetPlan select(LodDemandSet demand, BooleanSupplier superseded, FrustumRejections rejections) {
+        if (demand.views().size() == 1) return select(demand.primary(), superseded, rejections);
+
+        int detail = WorldEngine.MAX_LOD_LAYER;
+        int size = LodDemandView.sectionSize(detail);
+        var roots = new Long2ObjectLinkedOpenHashMap<List<LodDemandView>>();
+        for (var view : demand.views()) {
+            int minX = firstSection(view.x() - view.radius(), size);
+            int maxX = lastSection(view.x() + view.radius(), size);
+            int minZ = firstSection(view.z() - view.radius(), size);
+            int maxZ = lastSection(view.z() + view.radius(), size);
+            int minY = Math.floorDiv(view.minY(), size);
+            int maxY = Math.floorDiv(view.maxY() - 1, size);
+            for (int z = minZ; z <= maxZ; z++) {
+                for (int x = minX; x <= maxX; x++) {
+                    if (superseded.getAsBoolean()) return null;
+                    for (int y = minY; y <= maxY; y++) {
+                        if (!Double.isFinite(view.visibleDistanceSquared(detail, x, y, z, null))) continue;
+                        long key = WorldEngine.getWorldSectionId(detail, x, y, z);
+                        roots.computeIfAbsent(key, ignored -> new ArrayList<>()).add(view);
+                    }
+                }
+            }
+        }
+        var stages = new ArrayList<List<Target>>(detail + 1);
+        for (int level = 0; level <= detail; level++) stages.add(new ArrayList<>());
+        for (var root : roots.long2ObjectEntrySet()) {
+            if (superseded.getAsBoolean()) return null;
+            long key = root.getLongKey();
+            addShared(root.getValue(), stages, detail, WorldEngine.getX(key), WorldEngine.getY(key), WorldEngine.getZ(key));
+        }
+        return new LodTargetPlan(stages.stream().map(List::copyOf).toList());
+    }
+
+    private static void addShared(List<LodDemandView> views, List<List<Target>> stages, int detail, int x, int y, int z) {
+        if (views.size() == 1) {
+            addVisible(views.get(0), stages, detail, x, y, z, null);
+            return;
+        }
+        double nearest = Double.POSITIVE_INFINITY;
+        boolean subdivide = false;
+        for (var view : views) {
+            double distance = view.visibleDistanceSquared(detail, x, y, z, null);
+            nearest = Math.min(nearest, distance);
+            subdivide |= view.refines(detail, distance);
+        }
+        if (subdivide) {
+            for (int octant = 0; octant < 8; octant++) {
+                addShared(views, stages, detail - 1, x * 2 + (octant & 1),
+                        y * 2 + (octant >> 2), z * 2 + ((octant >> 1) & 1));
+            }
+        } else if (Double.isFinite(nearest)) {
+            stages.get(detail).add(new Target(WorldEngine.getWorldSectionId(detail, x, y, z), nearest));
+        }
     }
 
     /** Complete nearest-first order for diagnostics. Runtime admission orders only the next batch. */

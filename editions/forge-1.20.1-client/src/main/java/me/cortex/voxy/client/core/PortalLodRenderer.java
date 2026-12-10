@@ -66,8 +66,9 @@ public final class PortalLodRenderer implements AutoCloseable {
             var draw = new PortalLodDraw(framebuffer, owners, nearDepth, owner, stamp, query,
                     bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight, nearClip, toSource, exitPlane);
             var destination = this.destinations.get(dimension);
-            float radius = Math.min(VoxyConfig.CONFIG.getLodRenderDistanceBlocks(),
-                    destination == null ? Float.MAX_VALUE : destination.radius());
+            float configuredRadius = VoxyConfig.CONFIG.getLodRenderDistanceBlocks();
+            float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
+                    : Math.min(configuredRadius, destination.radius());
             boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ, radius);
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
                 probe(dimension, draw, projection);

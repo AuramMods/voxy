@@ -429,9 +429,9 @@ public class VoxyRenderSystem {
 
         if (this.portalNearCoverage == null) this.portalNearCoverage = new NearTerrainCoverage();
         this.portalNearCoverage.upload(viewport, false);
+        this.directTerrain.capturePortal(path, viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
         if (this.destinationOnly && this.portalPreparedFrame != frame) {
             this.portalPreparedFrame = frame;
-            this.directTerrain.capture(viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
             this.modelService.drainBlendPalette();
             DownloadStream.INSTANCE.tick();
             this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
@@ -464,6 +464,7 @@ public class VoxyRenderSystem {
 
     void forgetPortal(UUID path) {
         if (this.viewportSelector != null) this.viewportSelector.forgetPortal(path);
+        if (this.directTerrain != null) this.directTerrain.forgetPortal(path);
     }
 
     public NearTerrainCoverage getShadowTerrainCoverage() {

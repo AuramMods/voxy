@@ -14,7 +14,10 @@ import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.function.LongFunction;
 import java.util.function.LongConsumer;
 import java.util.function.Consumer;
@@ -28,7 +31,7 @@ import java.util.concurrent.locks.LockSupport;
 import static org.lwjgl.opengl.GL30.glBindBufferBase;
 import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BUFFER;
 
-/** Owns the main viewport's target plan and publishes coverage after the geometry uploads. */
+/** Plans one shared mesh frontier for the cameras observing this world. */
 public final class DirectLodTerrain {
     private static final int BUILD_LIMIT = 64;
     private static final int CONNECTED_REQUEST_LIMIT = 2;
@@ -49,7 +52,9 @@ public final class DirectLodTerrain {
 
     private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
-    private record Selection(LodDemandView view, LodTargetPlan plan, LongOpenHashSet keys) {}
+    private record PortalSignature(ViewSignature camera, int x, int y, int width, int height) {}
+    private record PortalCamera(PortalSignature signature, LodDemandView view) {}
+    private record Selection(LodDemandSet demand, LodTargetPlan plan, LongOpenHashSet keys) {}
     private record WarmPlan(Selection selection, long[] keys, LongOpenHashSet members) {}
     private enum Tile { WAITING, DRAWABLE, EMPTY, UNAVAILABLE, REMOVING }
 
@@ -60,16 +65,19 @@ public final class DirectLodTerrain {
     private final int minY;
     private final int maxY;
     private final Thread planner;
-    private final AtomicReference<LodDemandView> pending = new AtomicReference<>();
+    private final AtomicReference<LodDemandSet> pending = new AtomicReference<>();
     private final AtomicReference<Selection> pendingWarmPlan = new AtomicReference<>();
     private volatile boolean running = true;
     private volatile Selection completed;
     private volatile WarmPlan warmPlan;
     private volatile LongOpenHashSet wanted = new LongOpenHashSet();
-    private LodDemandView requested;
+    private LodDemandSet requested;
     private Selection current;
     private LodVisibilityOrder.Center revealCenter;
     private ViewSignature signature;
+    private LodDemandView mainView;
+    private final Map<UUID, PortalCamera> portalCameras = new LinkedHashMap<>();
+    private boolean demandChanged;
     private long nextView;
 
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
@@ -111,12 +119,12 @@ public final class DirectLodTerrain {
     private void planLoop() {
         var rejections = new LodTargetPlan.FrustumRejections();
         while (this.running) {
-            var view = this.pending.getAndSet(null);
-            if (view == null) {
+            var demand = this.pending.getAndSet(null);
+            if (demand == null) {
                 var selection = this.pendingWarmPlan.getAndSet(null);
                 if (selection == null) LockSupport.park();
                 else {
-                    var keys = LodTargetPlan.offscreen(selection.view, WARM_RADIUS, selection.keys::contains,
+                    var keys = LodTargetPlan.offscreen(selection.demand.primary(), WARM_RADIUS, selection.keys::contains,
                             () -> this.pending.get() != null || this.completed != selection || !this.running);
                     if (keys != null) {
                         if (keys.length > WARM_TILE_LIMIT) keys = Arrays.copyOf(keys, WARM_TILE_LIMIT);
@@ -126,7 +134,7 @@ public final class DirectLodTerrain {
                 continue;
             }
             long started = LodWorkTrace.ENABLED ? System.nanoTime() : 0;
-            var plan = LodTargetPlan.select(view, () -> this.pending.get() != null || !this.running, rejections);
+            var plan = LodTargetPlan.select(demand, () -> this.pending.get() != null || !this.running, rejections);
             if (plan == null) {
                 if (LodWorkTrace.ENABLED) LodWorkTrace.section("directPlanSuperseded", 0, System.nanoTime() - started, -1);
                 continue;
@@ -135,25 +143,59 @@ public final class DirectLodTerrain {
             for (int detail = 0; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
                 for (var target : plan.unorderedStage(detail)) keys.add(target.key());
             }
-            this.completed = new Selection(view, plan, keys);
+            this.completed = new Selection(demand, plan, keys);
             if (LodWorkTrace.ENABLED) LodWorkTrace.section("directPlanCompleted", 0, System.nanoTime() - started, keys.size());
         }
     }
 
     public void capture(Viewport<?> viewport, float radius, float subdivision) {
-        var next = new ViewSignature((int) Math.floor(viewport.cameraX), (int) Math.floor(viewport.cameraY),
+        var next = signature(viewport, radius, subdivision);
+        long now = System.nanoTime();
+        if (!next.equals(this.signature) && now >= this.nextView) {
+            this.signature = next;
+            this.mainView = LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision);
+            this.demandChanged = true;
+        }
+        this.publishDemand(now);
+    }
+
+    public void capturePortal(UUID path, Viewport<?> viewport, float radius, float subdivision) {
+        var draw = viewport.portalDraw;
+        var next = new PortalSignature(signature(viewport, radius, subdivision), draw.x() / 8, draw.y() / 8,
+                draw.width() / 8, draw.height() / 8);
+        var previous = this.portalCameras.get(path);
+        long now = System.nanoTime();
+        if (previous == null || !next.equals(previous.signature())) {
+            this.portalCameras.put(path, new PortalCamera(next,
+                    LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision)));
+            this.demandChanged = true;
+        }
+        this.publishDemand(now);
+    }
+
+    public void forgetPortal(UUID path) {
+        if (this.portalCameras.remove(path) != null) this.demandChanged = true;
+    }
+
+    private void publishDemand(long now) {
+        if (!this.demandChanged || now < this.nextView) return;
+        if (this.mainView == null && this.portalCameras.isEmpty()) return;
+        var views = new ArrayList<LodDemandView>(this.portalCameras.size() + 1);
+        if (this.mainView != null) views.add(this.mainView);
+        this.portalCameras.values().forEach(camera -> views.add(camera.view()));
+        this.demandChanged = false;
+        this.nextView = now + VIEW_INTERVAL;
+        this.requested = new LodDemandSet(List.copyOf(views), this.mainView != null);
+        this.pending.set(this.requested);
+        LockSupport.unpark(this.planner);
+    }
+
+    private static ViewSignature signature(Viewport<?> viewport, float radius, float subdivision) {
+        return new ViewSignature((int) Math.floor(viewport.cameraX), (int) Math.floor(viewport.cameraY),
                 (int) Math.floor(viewport.cameraZ), Math.round(viewport.modelView.m02() * 128),
                 Math.round(viewport.modelView.m12() * 128), Math.round(viewport.modelView.m22() * 128),
                 viewport.width, viewport.height,
                 viewport.projection.m11(), radius, subdivision);
-        long now = System.nanoTime();
-        if (!next.equals(this.signature) && now >= this.nextView) {
-            this.signature = next;
-            this.nextView = now + VIEW_INTERVAL;
-            this.requested = LodDemandView.capture(viewport, this.minY, this.maxY, radius, subdivision);
-            this.pending.set(this.requested);
-            LockSupport.unpark(this.planner);
-        }
     }
 
     private void dataArrived(long key) {
@@ -195,7 +237,7 @@ public final class DirectLodTerrain {
 
     public void update() {
         var selected = this.completed;
-        boolean changedView = selected != null && selected != this.current && selected.view == this.requested;
+        boolean changedView = selected != null && selected != this.current && selected.demand == this.requested;
         if (changedView) {
             if (this.network != null && this.current != null) {
                 var keys = selected.keys.iterator();
@@ -205,7 +247,7 @@ public final class DirectLodTerrain {
                 }
             }
             this.current = selected;
-            this.revealCenter = LodVisibilityOrder.Center.from(selected.view);
+            this.revealCenter = LodVisibilityOrder.Center.from(selected.demand.primary());
             this.wanted = selected.keys;
             this.warmTiles.removeIf(selected.keys::contains);
             this.warmCursor = 0;
@@ -215,7 +257,7 @@ public final class DirectLodTerrain {
                 while (keys.hasNext()) LodWorkTrace.section("directTarget", keys.nextLong(), 0, revision);
                 LodWorkTrace.section("directPlan", 0, selected.keys.size(), revision);
             }
-            this.masksDirty |= this.cover.retain(selected.view::inRetentionRange);
+            this.masksDirty |= this.cover.retain(selected.demand::retains);
         }
         if (this.current == null) return;
         Long refreshedKey;
@@ -234,7 +276,7 @@ public final class DirectLodTerrain {
         boolean underPressure = this.tiles.size() > RETENTION_LIMIT
                 || this.nodes.getUsedGeometryCapacity() > this.nodes.getGeometryCapacity() * 3 / 4;
         if (underPressure && (changedView || !this.changedTiles.isEmpty())) {
-            this.masksDirty |= this.cover.retain(region -> Double.isFinite(this.current.view.visibleDistanceSquared(region)));
+            this.masksDirty |= this.cover.retain(this.current.demand::visible);
         }
 
         long now = System.nanoTime();
@@ -268,7 +310,7 @@ public final class DirectLodTerrain {
             }
         }
         boolean restored = false;
-        if (this.current.view == this.requested) {
+        if (this.current.demand == this.requested) {
             capacity = this.network == null ? 0 : this.network.capacity();
             primary = LodStageScheduler.next(this.current.plan, this::status, capacity, BUILD_LIMIT);
             this.stage = primary.detail();
@@ -291,7 +333,7 @@ public final class DirectLodTerrain {
                 var tile = entry.getValue();
                 if (tile == Tile.REMOVING || this.current.keys.contains(key) || this.cover.draws(key)) continue;
                 if (this.warmTiles.contains(key)) {
-                    if (!underPressure && this.current.view.inRetentionRange(key)
+                    if (!underPressure && this.current.demand.retains(key)
                             && (!warmPlanChanged || warm.members.contains(key))
                             && (!changedView || tile != Tile.WAITING)) continue;
                     this.warmTiles.remove(key);
@@ -424,8 +466,7 @@ public final class DirectLodTerrain {
 
     private boolean isLateDowngrade(LodTargetPlan.Target target) {
         // Allow the ordinary scheduler to handle tiles just past the detail boundary.
-        return !this.current.view.refines(WorldEngine.getLevel(target.key()),
-                target.distanceSquared() / DOWNGRADE_DISTANCE_MARGIN_SQUARED)
+        return !this.current.demand.refines(target.key(), DOWNGRADE_DISTANCE_MARGIN_SQUARED)
                 && this.cover.hasFinerMesh(target.key());
     }
 
@@ -499,7 +540,8 @@ public final class DirectLodTerrain {
         int z = WorldEngine.getZ(key);
         // Keep a Voxy fallback before relying on vanilla coverage that may unload as the player moves.
         return this.cover.at(x, y, z) != LodDrawCover.NO_COVER
-                && this.nearTerrain.fullySubmitsTile(x << 1, y << 1, z << 1, this.minY, this.maxY);
+                && this.nearTerrain.fullySubmitsTile(x << 1, y << 1, z << 1, this.minY, this.maxY)
+                && !this.current.demand.visibleThroughPortal(key);
     }
 
     private void publish(long key, boolean useCachedBudget, long now) {
