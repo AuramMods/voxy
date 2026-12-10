@@ -272,7 +272,33 @@ bool hasDedicatedTrack() {
     return false;
 }
 
+#if defined(VOXY_PORTAL_GBUFFER) && defined(PATCHED_SHADER) && !defined(TRANSLUCENT)
+layout(binding = 4) uniform usampler2D voxyPortalOwners;
+layout(binding = 5) uniform sampler2D voxyPortalNearDepth;
+uniform float voxyPortalStamp;
+uniform mat4 voxyPortalNearClip;
+uniform vec4 voxyPortalExitPlane;
+layout(location = 4) out vec2 voxyPortalDistance;
+uint voxyPortalOwner();
+
+void testPortalSurface(uint owner) {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    if (texelFetch(voxyPortalOwners, pixel, 0).r != owner) discard;
+    vec3 position = trackLocalPosition - cameraSubPos;
+    if (dot(voxyPortalExitPlane, vec4(position, 1.0)) > 0.0001) discard;
+    vec4 nearClip = voxyPortalNearClip * vec4(position, 1.0);
+    float z = nearClip.z / nearClip.w * 0.5 + 0.5;
+    float nearSurface = texelFetch(voxyPortalNearDepth, pixel, 0).r;
+    if (nearSurface < 1.0 && z >= nearSurface - 0.0000002) discard;
+    voxyPortalDistance = vec2(length(position), voxyPortalStamp);
+}
+#endif
+
 void main() {
+#if defined(VOXY_PORTAL_GBUFFER) && defined(PATCHED_SHADER) && !defined(TRANSLUCENT)
+    uint owner = voxyPortalOwner();
+    if (owner != 0u) testPortalSurface(owner);
+#endif
     if (hasDedicatedTrack()) discard;
 //vec2 uv = vec2(0);
     //Tile is the tile we are in

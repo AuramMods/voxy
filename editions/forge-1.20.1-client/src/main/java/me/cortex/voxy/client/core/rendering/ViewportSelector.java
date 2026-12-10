@@ -4,6 +4,7 @@ import me.cortex.voxy.client.core.util.IrisUtil;
 
 import java.util.HashMap;
 import java.util.Map;
+import java.util.UUID;
 import java.util.function.Supplier;
 
 public class ViewportSelector <T extends Viewport<?>> {
@@ -31,6 +32,15 @@ public class ViewportSelector <T extends Viewport<?>> {
             viewport = this.defaultViewport;
         }
         return viewport;
+    }
+
+    public T getPortal(UUID path) {
+        return this.getOrCreate(path);
+    }
+
+    public void forgetPortal(UUID path) {
+        var viewport = this.extraViewports.remove(path);
+        if (viewport != null) viewport.delete();
     }
 
     public void free() {

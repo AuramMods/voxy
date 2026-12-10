@@ -171,7 +171,7 @@ bool outsideFrustum() {
 }
 
 bool isCulledByHiz() {
-    if (!_hizTestable) return false;
+    if (!_hizTestable || packedHizSize == 0u) return false;
 
     //Things start breaking down if the area is the entire scree, no idea why, just abort if we hit this case
     //if ((maxBB.xy-minBB.xy)==vec2(1.0f)) return false;

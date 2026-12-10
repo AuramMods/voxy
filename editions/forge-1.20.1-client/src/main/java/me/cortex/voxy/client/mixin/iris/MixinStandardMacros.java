@@ -29,6 +29,7 @@ public abstract class MixinStandardMacros {
         if (VoxyConfig.CONFIG.isRenderingEnabled() && IrisUtil.SHADER_SUPPORT) {
             define((List<StringPair>) list, "VOXY", Integer.toString(IrisShaderPatch.SHADER_DEFINE_VERSION));
             define((List<StringPair>) list, "VOXY_LPV_OCCUPANCY");
+            define((List<StringPair>) list, "VOXY_PORTAL_GBUFFER");
             /*
             if (IrisShaderPatch.IMPERSONATE_DISTANT_HORIZONS) {
                 define((List<StringPair>) list, "DISTANT_HORIZONS");

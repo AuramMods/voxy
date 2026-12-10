@@ -209,7 +209,7 @@ public class HierarchicalOcclusionTraverser {
         writeNative(ptr, viewport.section); ptr += 4*3;
 
         //MemoryUtil.memPutFloat(ptr, viewport.width); ptr += 4;
-        MemoryUtil.memPutInt(ptr, viewport.hiZBuffer.getPackedLevels()); ptr += 4;
+        MemoryUtil.memPutInt(ptr, viewport.portalDraw == null ? viewport.hiZBuffer.getPackedLevels() : 0); ptr += 4;
 
         writeNative(ptr, viewport.innerTranslation); ptr += 4*3;
 
@@ -247,7 +247,7 @@ public class HierarchicalOcclusionTraverser {
         glBindBuffer(GL_DISPATCH_INDIRECT_BUFFER, this.queueMetaBuffer.id);
 
         //Bind the hiz buffer
-        if (!viewport.isShadowPass()) {
+        if (!viewport.isShadowPass() && viewport.portalDraw == null) {
             glBindTextureUnit(0, viewport.hiZBuffer.getHizTextureId());
             glBindSampler(0, this.hizSampler);
         }

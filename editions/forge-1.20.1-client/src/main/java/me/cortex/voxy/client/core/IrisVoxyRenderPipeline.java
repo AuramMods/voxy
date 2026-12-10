@@ -51,14 +51,19 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     }
 
     public IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager, NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier) {
+        this(properties, data, nodeManager, nodeCleaner, traversal, frexSupplier, true);
+    }
+
+    IrisVoxyRenderPipeline(RenderProperties properties, IrisVoxyRenderPipelineData data, AsyncNodeManager nodeManager,
+            NodeCleaner nodeCleaner, HierarchicalOcclusionTraverser traversal, BooleanSupplier frexSupplier, boolean primary) {
         super(properties, nodeManager, nodeCleaner, traversal, frexSupplier, data.shouldDeferTranslucency());
         try {
             this.fbTranslucent = new DepthFramebuffer(this.fb.getFormat());
             this.data = data;
-            if (this.data.thePipeline != null) {
-                throw new IllegalStateException("Pipeline data already bound");
+            if (primary) {
+                if (this.data.thePipeline != null) throw new IllegalStateException("Pipeline data already bound");
+                this.data.thePipeline = this;
             }
-            this.data.thePipeline = this;
 
             //Bind the drawbuffers
             var oDT = this.data.opaqueDrawTargets;
@@ -87,7 +92,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             }
 
             if (!this.data.skipShaderDepthHackFix) {
-                this.shaderDepthHackFixTransformBlit = new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/noop.frag");
+                this.shaderDepthHackFixTransformBlit = primary ? new FullscreenBlit(properties, "voxy:post/fullscreen2.vert", "voxy:post/noop.frag") : null;
             } else {
                 this.shaderDepthHackFixTransformBlit = null;
             }
@@ -226,6 +231,11 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     }
     @Override
     public void setupAndBindOpaque(Viewport<?> viewport) {
+        if (viewport.portalDraw != null) {
+            glBindFramebuffer(GL_DRAW_FRAMEBUFFER, viewport.portalDraw.framebuffer());
+            this.doBindings();
+            return;
+        }
         this.fb.bind();
         if (this.terrainDepthTest) {
             glStencilFunc(GL_ALWAYS, 1, 0xFF);
@@ -310,6 +320,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             builder.insert(input.indexOf('\n') + 1, "#define VOXY_PACK_APPLIES_LOD_DEBUG_TINT\n");
         }
         return builder.append(patch).toString();
+    }
+
+    public boolean supportsPortalGbuffer() {
+        return this.data.opaqueFragPatch().contains("voxyPortalId");
     }
 
     @Override

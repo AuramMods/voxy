@@ -52,6 +52,9 @@ layout(location = 7) out flat uint quadDebug;
 #endif
 
 vec2 taaShift();
+#ifdef VOXY_PORTAL_GBUFFER
+uniform uint voxyPortalId;
+#endif
 #ifdef VOXY_SHADOW_PASS
 vec4 voxyShadowPosition(vec4 position);
 #endif
@@ -60,7 +63,11 @@ vec4 voxyShadowPosition(vec4 position);
 // this would help alot with stuff like crops as they would look kinda weird i think,
 // same with flowers etc
 void main() {
+    #ifdef VOXY_PORTAL_GBUFFER
+    taaOffset = voxyPortalId == 0u ? taaShift() : vec2(0.0);
+    #else
     taaOffset = taaShift();
+    #endif
 
     QuadData quad;
     uvec2 pos = positionBuffer[gl_BaseInstance];

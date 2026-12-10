@@ -9,7 +9,9 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
     public static LodDemandView capture(Viewport<?> viewport, int minY, int maxY, float radius,
                                         float subdivisionSize) {
         return new LodDemandView(viewport.cameraX, viewport.cameraY, viewport.cameraZ, minY, maxY, radius,
-                viewport.getLodDistanceScaleSquared(subdivisionSize), new FrustumIntersection(viewport.MVP));
+                viewport.getLodDistanceScaleSquared(subdivisionSize),
+                viewport.portalDraw == null ? new FrustumIntersection(viewport.MVP)
+                        : new FrustumIntersection(viewport.portalDraw.croppedProjection(viewport.MVP)));
     }
 
     LodDemandView omnidirectional(float maxRadius) {

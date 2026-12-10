@@ -37,6 +37,8 @@ import static me.cortex.voxy.client.core.util.NativeUniforms.writeNative;
 import static org.lwjgl.opengl.ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB;
 import static org.lwjgl.opengl.ARBIndirectParameters.glMultiDrawElementsIndirectCountARB;
 import static org.lwjgl.opengl.GL11.*;
+import static org.lwjgl.opengl.GL20C.glGetUniformLocation;
+import static org.lwjgl.opengl.GL30C.glUniform1ui;
 import static org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER;
 import static org.lwjgl.opengl.GL15.glBindBuffer;
 import static org.lwjgl.opengl.GL30.glBindBufferBase;
@@ -67,6 +69,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private static final int DRAW_TRACE_CAPACITY = 8192;
     private static final int[] CLEAR_STENCIL = {0};
     private final Shader terrainShader;
+    private final boolean supportsPortalGbuffer;
+    private final int portalId;
+    private boolean portalUniformsBound;
     private final Shader shadowShader;
     private final Shader translucentTerrainShader;
 
@@ -137,6 +142,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             this.statisticsBuffer = new GlBuffer(1024).zero();
             this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(8L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
             this.pipeline = pipeline;
+            this.supportsPortalGbuffer = pipeline instanceof IrisVoxyRenderPipeline iris && iris.supportsPortalGbuffer();
             var level = Minecraft.getInstance().level;
             this.fluidDatumY = level == null ? -1.0e9f : level.getSeaLevel() - (7.0f / 64.0f);
             //The pipeline can be used to transform the renderer in abstract ways
@@ -162,6 +168,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             var builder = Shader.make()
                     .apply(this.properties::apply)
                     .defineIf("TAA_PATCH", taa != null)
+                    .defineIf("VOXY_PORTAL_GBUFFER", this.supportsPortalGbuffer)
                     .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
                     .defineIf("DEBUG_RENDER", false)
 
@@ -181,6 +188,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             //TODO: find a more robust/nicer way todo this
             this.terrainShader = tryCompilePatchedOrNormal(builder, opaqueFrag, frag);
+            this.portalId = this.supportsPortalGbuffer ? glGetUniformLocation(this.terrainShader.id(), "voxyPortalId") : -1;
 
             String translucentFrag = pipeline.patchTranslucentShader(this, frag);
             translucentFrag = translucentFrag==null?frag:translucentFrag;
@@ -281,6 +289,13 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(this.properties.closerEqualDepthCompare());
         this.terrainShader.bind();
+        if (viewport.portalDraw != null && this.portalId >= 0) {
+            viewport.portalDraw.bind(this.terrainShader, this.portalId);
+            this.portalUniformsBound = true;
+        } else if (this.portalUniformsBound) {
+            glUniform1ui(this.portalId, 0);
+            this.portalUniformsBound = false;
+        }
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindOpaque(viewport);
         boolean shaderTestsNearDepth = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainDepthTest();
@@ -319,6 +334,10 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindTextureUnit(1, 0);
 
         //RenderLayer.getCutoutMipped().endDrawing();
+    }
+
+    public boolean supportsPortalDraw() {
+        return this.portalId >= 0;
     }
 
     @Override
