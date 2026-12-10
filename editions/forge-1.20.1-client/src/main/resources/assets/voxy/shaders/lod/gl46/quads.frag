@@ -273,7 +273,61 @@ bool hasDedicatedTrack() {
     return false;
 }
 
+#if defined(PATCHED_SHADER) && ((defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)) || defined(VOXY_PORTAL_TRANSLUCENCY))
+layout(binding = 4) uniform usampler2D voxyPortalOwners;
+layout(binding = 5) uniform sampler2D voxyPortalNearDepth;
+uniform float voxyPortalStamp;
+uniform mat4 voxyPortalNearClip;
+uniform vec4 voxyPortalExitPlane;
+#ifdef TRANSLUCENT
+layout(binding = 2) uniform sampler2D voxyPortalLodDistances;
+float voxyPortalOpaqueDistance;
+void voxy_emitPortalTranslucent(VoxyFragmentParameters parameters, uint owner, vec3 position,
+                               float opaqueDistance);
+#ifdef VOXY_PORTAL_ANCESTORS
+float voxyPortalSegmentEnd(uint owner, uint winner, vec3 position, float distance);
+bool voxyPortalAncestorSurface;
+#endif
+#else
+layout(location = 4) out vec2 voxyPortalDistance;
+#endif
+uint voxyPortalOwner();
+
+void testPortalSurface(uint owner) {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    uint winner = texelFetch(voxyPortalOwners, pixel, 0).r;
+    vec3 position = trackLocalPosition - cameraSubPos;
+    if (dot(voxyPortalExitPlane, vec4(position, 1.0)) > 0.0001) discard;
+#if defined(TRANSLUCENT) && defined(VOXY_PORTAL_ANCESTORS)
+    voxyPortalAncestorSurface = winner != owner;
+    if (voxyPortalAncestorSurface) {
+        float distance = length(position);
+        voxyPortalOpaqueDistance = voxyPortalSegmentEnd(owner, winner, position, distance);
+        if (distance >= voxyPortalOpaqueDistance) discard;
+        return;
+    }
+#else
+    if (winner != owner) discard;
+#endif
+    vec4 nearClip = voxyPortalNearClip * vec4(position, 1.0);
+    float z = nearClip.z / nearClip.w * 0.5 + 0.5;
+    float nearSurface = texelFetch(voxyPortalNearDepth, pixel, 0).r;
+    if (nearSurface < 1.0 && z >= nearSurface - 0.0000002) discard;
+#ifdef TRANSLUCENT
+    vec2 lod = texelFetch(voxyPortalLodDistances, pixel, 0).rg;
+    voxyPortalOpaqueDistance = lod.y == voxyPortalStamp ? lod.x : 0.0;
+    if (voxyPortalOpaqueDistance > 0.0 && length(position) >= voxyPortalOpaqueDistance) discard;
+#else
+    voxyPortalDistance = vec2(length(position), voxyPortalStamp);
+#endif
+}
+#endif
+
 void main() {
+#if defined(PATCHED_SHADER) && ((defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)) || defined(VOXY_PORTAL_TRANSLUCENCY))
+    uint owner = voxyPortalOwner();
+    if (owner != 0u) testPortalSurface(owner);
+#endif
     if (hasDedicatedTrack()) discard;
 //vec2 uv = vec2(0);
     //Tile is the tile we are in
@@ -326,6 +380,9 @@ void main() {
     #endif
 
     #ifdef TRANSLUCENT
+    #ifdef VOXY_PORTAL_TRANSLUCENCY
+    if (owner == 0u)
+    #endif
     if ((interData.x & (1u << 7u)) != 0u && getFace() != faceTowardViewer(getFace())) discard;
     #endif
 
@@ -339,8 +396,13 @@ void main() {
     #ifdef TRANSLUCENT
     if (hasNearTranslucentSection()) discard;
     #ifdef VOXY_WATER_DEPTH_TEST
-    float nearDepth = texelFetch(nearOpaqueDepthTex, ivec2(gl_FragCoord.xy), 0).r;
-    if (!voxy_inFrontOfNearDepth(nearDepth)) discard;
+    #ifdef VOXY_PORTAL_TRANSLUCENCY
+    if (owner == 0u)
+    #endif
+    {
+        float nearDepth = texelFetch(nearOpaqueDepthTex, ivec2(gl_FragCoord.xy), 0).r;
+        if (!voxy_inFrontOfNearDepth(nearDepth)) discard;
+    }
     #endif
     #else
     if (nearSectionState() != 0) discard;
@@ -456,6 +518,14 @@ void main() {
     }
     #endif
 
+    #ifdef VOXY_PORTAL_TRANSLUCENCY
+    if (owner != 0u) {
+        voxy_emitPortalTranslucent(
+            VoxyFragmentParameters(colour, tile, texPos, getFace(), modelId, getLightmapUv(interData.y), tint, model.customId),
+            owner, trackLocalPosition - cameraSubPos, voxyPortalOpaqueDistance);
+        return;
+    }
+    #endif
     uint face = faceTowardViewer(getFace());
     if (strip >= 0) {
         vec3 normal = vec3(face >= 4u, face < 2u, face >= 2u && face < 4u) * ((face & 1u) == 0u ? -1.0 : 1.0);

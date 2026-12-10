@@ -85,10 +85,14 @@ public final class NearTerrainCoverage {
             this.dirty = false;
             this.revision++;
         }
-        viewport.nearTerrainSections = this.buffer;
+        this.bind(viewport);
         // Never let a pass reuse a collection from a frame where no near draw ran.
         this.submitted.clear();
         this.submittedTranslucent.clear();
+    }
+
+    public void bind(Viewport<?> viewport) {
+        viewport.nearTerrainSections = this.buffer;
     }
 
     private void upload() {

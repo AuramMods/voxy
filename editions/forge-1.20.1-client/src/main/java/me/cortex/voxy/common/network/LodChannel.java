@@ -39,17 +39,23 @@ public final class LodChannel {
     private LodChannel() {}
 
     public static void register() {
-        registerClient(0, Scope.class, (message, out) -> {
-            out.writeUUID(message.world());
-            out.writeUUID(message.session());
-            out.writeResourceLocation(message.dimension());
-            out.writeLong(message.scope());
-            out.writeVarInt(message.radiusChunks());
-        }, in -> new Scope(in.readUUID(), in.readUUID(), in.readResourceLocation(), in.readLong(), in.readVarInt()));
+        registerClient(0, Scope.class, LodChannel::writeScope, LodChannel::readScope);
         registerClient(1, Offer.class, LodChannel::writeOffer, LodChannel::readOffer);
         CHANNEL.registerMessage(2, Request.class, LodChannel::writeRequest, LodChannel::readRequest,
                 LodChannel::handleRequest, Optional.of(NetworkDirection.PLAY_TO_SERVER));
         registerClient(3, Section.class, LodChannel::writeSection, LodChannel::readSection);
+    }
+
+    static void writeScope(Scope message, FriendlyByteBuf out) {
+        out.writeUUID(message.world());
+        out.writeUUID(message.session());
+        out.writeResourceLocation(message.dimension());
+        out.writeLong(message.scope());
+        out.writeVarInt(message.radiusChunks());
+    }
+
+    static Scope readScope(FriendlyByteBuf in) {
+        return new Scope(in.readUUID(), in.readUUID(), in.readResourceLocation(), in.readLong(), in.readVarInt());
     }
 
     static void writeOffer(Offer message, FriendlyByteBuf out) {

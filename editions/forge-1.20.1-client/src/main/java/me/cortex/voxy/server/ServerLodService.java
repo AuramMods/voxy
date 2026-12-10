@@ -10,6 +10,7 @@ import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
 import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
+import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -35,6 +36,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.SQLException;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -43,10 +45,10 @@ import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicReference;
 
 @Mod.EventBusSubscriber(modid = "voxy", bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ServerLodService implements AutoCloseable {
@@ -60,7 +62,7 @@ public final class ServerLodService implements AutoCloseable {
     private final ServerVoxyConfig config;
     final UUID worldId;
     private final Map<ResourceKey<Level>, Dimension> worlds = new ConcurrentHashMap<>();
-    private final AtomicReference<LocalLodTerrain> localTerrain = new AtomicReference<>();
+    private final ConcurrentMap<ResourceKey<Level>, LocalLodTerrain.Reader> localTerrain = new ConcurrentHashMap<>();
     // Enough for four normal Overworld columns. Retained scratch is bounded to about 3.5 MiB.
     private final ArrayBlockingQueue<VoxelizedSection> voxelBuffers = new ArrayBlockingQueue<>(96);
     private final ThreadPoolExecutor worker;
@@ -153,6 +155,16 @@ public final class ServerLodService implements AutoCloseable {
         return service != null && service.server == server ? service : null;
     }
 
+    /** Called on the server thread by the portal owner after it authorizes the destination areas. */
+    public static void setPortalViews(ServerPlayer player, Map<ResourceLocation, ? extends Collection<ChunkPos>> destinations) {
+        var service = forServer(player.serverLevel().getServer());
+        if (service != null) service.streams.setPortalViews(player, destinations);
+    }
+
+    Set<ServerLodStreams.PortalArea> portalImportAreas() {
+        return this.streams.portalImportAreas();
+    }
+
     public static LocalLodTerrain openLocalTerrain(MinecraftServer server, ResourceKey<Level> key) {
         var service = forServer(server);
         if (service == null || server.isDedicatedServer()) return null;
@@ -164,18 +176,27 @@ public final class ServerLodService implements AutoCloseable {
 
     public static boolean hasLocalTerrain(MinecraftServer server, ResourceKey<Level> key) {
         var service = forServer(server);
-        var terrain = service == null ? null : service.localTerrain.get();
-        return terrain != null && terrain.dimension().equals(key);
+        var terrain = service == null ? null : service.localTerrain.get(key);
+        return terrain != null && terrain.active();
     }
 
     private LocalLodTerrain openLocalTerrain(ResourceKey<Level> key) {
+        var current = this.localTerrain.get(key);
+        var lease = current == null ? null : current.lease();
+        if (lease != null) return lease;
         var dimension = this.dimension(key);
         try {
-            var terrain = new LocalLodTerrain(key, LodSectionStorage.openReadOnly(this.cache(key).path()),
-                    dimension.world().getMapper(), this.localTerrain, this.worker);
-            this.localTerrain.set(terrain);
-            Logger.info("Reading Voxy LODs directly from the local save for " + key.location());
-            return terrain;
+            var storage = LodSectionStorage.openReadOnly(this.cache(key).path());
+            try {
+                var reader = new LocalLodTerrain.Reader(key, storage, dimension.world().getMapper(), this.localTerrain, this.worker);
+                var opened = reader.lease();
+                this.localTerrain.put(key, reader);
+                Logger.info("Reading Voxy LODs directly from the local save for " + key.location());
+                return opened;
+            } catch (RuntimeException | Error failure) {
+                storage.close();
+                throw failure;
+            }
         } catch (SQLException failure) {
             Logger.warn("Could not open local Voxy LOD terrain for " + key.location(), failure);
             return null;
@@ -233,8 +254,8 @@ public final class ServerLodService implements AutoCloseable {
     }
 
     void publishLocal(ServerLevel level, long[] changed) {
-        var terrain = this.localTerrain.get();
-        if (terrain != null && terrain.dimension().equals(level.dimension()) && changed.length != 0) {
+        var terrain = this.localTerrain.get(level.dimension());
+        if (terrain != null && changed.length != 0) {
             terrain.queueRefresh(changed);
         }
     }
@@ -349,10 +370,7 @@ public final class ServerLodService implements AutoCloseable {
             if (REPORT_SECTION_CACHE) {
                 service.worlds.forEach((key, dimension) ->
                         Logger.info("Section cache server", key.location(), dimension.world().sectionCacheStats()));
-                var terrain = service.localTerrain.get();
-                if (terrain != null) {
-                    Logger.info("Section cache client", terrain.dimension().location(), terrain.world().sectionCacheStats());
-                }
+                service.localTerrain.values().forEach(LocalLodTerrain.Reader::reportCache);
             }
             service.lastReport = now;
         }
@@ -427,8 +445,7 @@ public final class ServerLodService implements AutoCloseable {
     public void close() {
         if (this.teamBases != null) this.teamBases.close();
         this.generator.close();
-        var terrain = this.localTerrain.get();
-        if (terrain != null) terrain.stopUpdates();
+        this.localTerrain.values().forEach(LocalLodTerrain.Reader::retire);
         this.edits.flush(this.server.getTickCount());
         this.worker.shutdown();
         this.premeshWorker.shutdown();

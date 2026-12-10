@@ -1,6 +1,7 @@
 package me.cortex.voxy.client.core.rendering;
 
 import me.cortex.voxy.client.core.RenderProperties;
+import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.rendering.util.HiZBuffer;
 import net.minecraft.util.Mth;
@@ -18,6 +19,7 @@ public abstract class Viewport <A extends Viewport<A>> {
     public final HiZBuffer hiZBuffer;
     public final PlanetFrameUniforms planetFrames = new PlanetFrameUniforms();
     public GlBuffer nearTerrainSections;
+    public PortalLodDraw portalDraw;
     public float shadowCasterRange;
 
     public boolean isShadowPass() {

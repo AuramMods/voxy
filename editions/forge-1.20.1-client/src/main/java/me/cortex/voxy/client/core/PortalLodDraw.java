@@ -1,0 +1,53 @@
+package me.cortex.voxy.client.core;
+
+import me.cortex.voxy.client.core.gl.shader.Shader;
+import org.joml.Matrix3fc;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
+import org.joml.Vector4fc;
+import org.lwjgl.system.MemoryStack;
+
+import static org.lwjgl.opengl.GL33C.*;
+import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
+
+/** Render-thread inputs for a single Optics aperture in the main Bliss G-buffer. */
+public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int owner, int stamp, int query,
+                            int x, int y, int width, int height, int targetWidth, int targetHeight,
+                            Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
+    public TraversalBounds traversalBounds() {
+        // A few conservative pixels keep the cull frustum stable through subpixel jitter.
+        return new TraversalBounds(Math.max(0, (x - 2) & ~7), Math.max(0, (y - 2) & ~7),
+                Math.min(targetWidth, (x + width + 9) & ~7), Math.min(targetHeight, (y + height + 9) & ~7),
+                targetWidth, targetHeight);
+    }
+
+    public record TraversalBounds(int left, int bottom, int right, int top, int screenWidth, int screenHeight) {
+        public Matrix4f croppedProjection(Matrix4fc projection) {
+            int width = right - left;
+            int height = top - bottom;
+            return new Matrix4f().translation((screenWidth - 2.0f * left - width) / width,
+                            (screenHeight - 2.0f * bottom - height) / height, 0)
+                    .scale((float) screenWidth / width, (float) screenHeight / height, 1)
+                    .mul(projection);
+        }
+    }
+
+    public void bind(Shader shader, int portalId) {
+        bind(shader, portalId, nearDepth);
+    }
+
+    public void bind(Shader shader, int portalId, int opaqueDepth) {
+        int program = shader.id();
+        glUniform1ui(portalId, owner);
+        glUniform1f(glGetUniformLocation(program, "voxyPortalStamp"), stamp);
+        glBindTextureUnit(4, owners);
+        glBindSampler(4, 0);
+        glBindTextureUnit(5, opaqueDepth);
+        glBindSampler(5, 0);
+        try (MemoryStack stack = MemoryStack.stackPush()) {
+            glUniformMatrix4fv(glGetUniformLocation(program, "voxyPortalNearClip"), false, nearClip.get(stack.mallocFloat(16)));
+            glUniformMatrix3fv(glGetUniformLocation(program, "voxyPortalToSource"), false, toSource.get(stack.mallocFloat(9)));
+            glUniform4f(glGetUniformLocation(program, "voxyPortalExitPlane"), exitPlane.x(), exitPlane.y(), exitPlane.z(), exitPlane.w());
+        }
+    }
+}

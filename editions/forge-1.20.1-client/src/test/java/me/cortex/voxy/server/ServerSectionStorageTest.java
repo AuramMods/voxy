@@ -10,6 +10,7 @@ import me.cortex.voxy.common.world.WorldSection;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import net.minecraft.SharedConstants;
 import net.minecraft.server.Bootstrap;
+import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.level.Level;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -24,12 +25,23 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.zip.DeflaterOutputStream;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class ServerSectionStorageTest {
+    private static LocalLodTerrain openLocalTerrain(Path path,
+            ConcurrentMap<ResourceKey<Level>, LocalLodTerrain.Reader> subscription, Executor worker) throws Exception {
+        var reader = new LocalLodTerrain.Reader(Level.OVERWORLD, LodSectionStorage.openReadOnly(path), null,
+                subscription, worker);
+        var lease = reader.lease();
+        subscription.put(Level.OVERWORLD, reader);
+        return lease;
+    }
+
     @Test
     void commitsTheLastTerrainColumnBeforeAnLodTileIsReady(@TempDir Path temp) throws Exception {
         SharedConstants.tryDetectVersion();
@@ -47,9 +59,9 @@ class ServerSectionStorageTest {
             }
         }
         var voxels = new long[WorldSection.SECTION_VOLUME];
+        var subscription = new ConcurrentHashMap<ResourceKey<Level>, LocalLodTerrain.Reader>();
         try (var writer = new LodSectionStorage(path);
-             var local = new LocalLodTerrain(Level.OVERWORLD, LodSectionStorage.openReadOnly(path), null,
-                     new AtomicReference<>(), Runnable::run)) {
+             var local = openLocalTerrain(path, subscription, Runnable::run)) {
             writer.commitColumn(1, List.of(new LodSectionSnapshot(key, (byte) 1, coverage, voxels)));
             var ready = new ArrayList<Boolean>();
             var meshInputs = new SectionUpdateRouter();
@@ -69,7 +81,7 @@ class ServerSectionStorageTest {
 
             for (int y = -4; y < 0; y++) coverage = coverage.withKnownInput(15, y, 15);
             writer.commitColumn(2, List.of(new LodSectionSnapshot(key, (byte) 1, coverage, voxels)));
-            local.queueRefresh(new long[]{key});
+            subscription.get(Level.OVERWORLD).queueRefresh(new long[]{key});
             assertEquals(List.of(false, true), ready);
         }
     }
@@ -82,23 +94,22 @@ class ServerSectionStorageTest {
         long key = WorldEngine.getWorldSectionId(0, 7, 0, -8);
         var snapshot = new LodSectionSnapshot(key, (byte) 0, SurfaceDataCoverage.raw(0),
                 new long[WorldSection.SECTION_VOLUME]);
-        var subscription = new AtomicReference<LocalLodTerrain>();
+        var subscription = new ConcurrentHashMap<ResourceKey<Level>, LocalLodTerrain.Reader>();
         var tasks = new ArrayDeque<Runnable>();
         var observed = new ArrayList<Long>();
         var observedFlags = new ArrayList<Integer>();
         try (var writer = new LodSectionStorage(path);
-             var local = new LocalLodTerrain(Level.OVERWORLD, LodSectionStorage.openReadOnly(path), null,
-                     subscription, tasks::addLast)) {
-            subscription.set(local);
+             var local = openLocalTerrain(path, subscription, tasks::addLast)) {
+            var reader = subscription.get(Level.OVERWORLD);
             local.world().setDirtyCallback((section, flags, neighbors) -> {
                 observed.add(section._unsafeGetRawDataArray()[0]);
                 observedFlags.add(flags);
             });
             writer.commitColumn(1, List.of(snapshot));
-            local.queueRefresh(new long[]{key});
+            reader.queueRefresh(new long[]{key});
             snapshot.voxels()[0] = 0x1000_0000;
             writer.commitColumn(1, List.of(snapshot));
-            local.queueRefresh(new long[]{key, key});
+            reader.queueRefresh(new long[]{key, key});
             assertEquals(1, tasks.size());
             tasks.removeFirst().run();
             assertEquals(List.of(0x1000_0000L), observed);
@@ -108,17 +119,17 @@ class ServerSectionStorageTest {
 
             snapshot.voxels()[0] = 0x2000_0000;
             writer.commitColumn(1, List.of(snapshot));
-            local.queueRefresh(new long[]{key});
+            reader.queueRefresh(new long[]{key});
             tasks.removeFirst().run();
             assertEquals(List.of(0x1000_0000L, 0x2000_0000L), observed);
             assertEquals(WorldEngine.UPDATE_TYPE_BLOCK_BIT | WorldEngine.UPDATE_TYPE_DONT_SAVE, observedFlags.get(1));
 
-            local.queueRefresh(new long[]{key});
+            reader.queueRefresh(new long[]{key});
             local.stopUpdates();
             tasks.removeFirst().run();
-            local.queueRefresh(new long[]{key});
+            reader.queueRefresh(new long[]{key});
             assertTrue(tasks.isEmpty());
-            assertNull(subscription.get());
+            assertNull(subscription.get(Level.OVERWORLD));
             assertEquals(2, observed.size());
         }
     }
@@ -134,9 +145,9 @@ class ServerSectionStorageTest {
         voxels[0] = 0x1000_0000;
         var warm = new LodSectionSnapshot(warmKey, (byte) 1, SurfaceDataCoverage.raw(0), voxels);
         var cold = new LodSectionSnapshot(coldKey, (byte) 2, SurfaceDataCoverage.raw(0), voxels);
+        var subscription = new ConcurrentHashMap<ResourceKey<Level>, LocalLodTerrain.Reader>();
         try (var writer = new LodSectionStorage(path);
-             var local = new LocalLodTerrain(Level.OVERWORLD, LodSectionStorage.openReadOnly(path), null,
-                     new AtomicReference<>(), Runnable::run)) {
+             var local = openLocalTerrain(path, subscription, Runnable::run)) {
             writer.commitColumn(1, List.of(warm, cold));
             var section = local.world().acquire(warmKey);
             try {

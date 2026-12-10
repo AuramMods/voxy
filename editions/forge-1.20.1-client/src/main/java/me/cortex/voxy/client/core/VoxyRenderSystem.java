@@ -51,6 +51,7 @@ import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
+import net.minecraft.core.SectionPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.chunk.LevelChunk;
@@ -62,6 +63,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.UUID;
 
 import static org.lwjgl.opengl.GL11.GL_VIEWPORT;
 import static org.lwjgl.opengl.GL11.glEnable;
@@ -73,6 +75,8 @@ import static org.lwjgl.opengl.GL20C.glUseProgram;
 import static org.lwjgl.opengl.GL30.glGetIntegeri;
 import static org.lwjgl.opengl.GL30C.*;
 import static org.lwjgl.opengl.GL33.glBindSampler;
+import static org.lwjgl.opengl.GL30C.glBeginConditionalRender;
+import static org.lwjgl.opengl.GL30C.glEndConditionalRender;
 import static org.lwjgl.opengl.GL43.GL_SHADER_STORAGE_BUFFER;
 import static org.lwjgl.opengl.GL45C.glNamedFramebufferDrawBuffer;
 import static org.lwjgl.opengl.GL45C.glNamedFramebufferReadBuffer;
@@ -85,6 +89,15 @@ public class VoxyRenderSystem {
     private static final long[] MODEL_BAKE_BUDGET_IDLE = {300_000L, 550_000L, 900_000L, 1_350_000L, 2_000_000L};
     private static final int[] TOP_LEVEL_NODE_PROCESS_RATE = {4, 8, 12, 24, 40};
     private final WorldEngine worldIn;
+    private final boolean destinationOnly;
+    private NearTerrainCoverage portalNearCoverage;
+    private NearTerrainCoverage portalTranslucentCoverage;
+    private long[] portalTranslucentSections;
+    private MDICViewport portalShadowViewport;
+    private NearTerrainCoverage portalShadowCoverage;
+    private long[] portalShadowSections;
+    private int portalShadowSector;
+    private int portalPreparedFrame = Integer.MIN_VALUE;
 
     private final ModelBakerySubsystem modelService;
     private final RenderGenerationService renderGen;
@@ -167,14 +180,19 @@ public class VoxyRenderSystem {
     }
 
     public VoxyRenderSystem(WorldEngine world, ServiceManager sm) {
-        // 引用在进入资源创建前取得，失败时统一归还。
+        this(world, sm, Minecraft.getInstance().level.getMinBuildHeight(),
+                Minecraft.getInstance().level.getMaxBuildHeight(), false);
+    }
+
+    VoxyRenderSystem(WorldEngine world, ServiceManager sm, int minY, int maxY, boolean destinationOnly) {
         this.worldIn = world;
+        this.destinationOnly = destinationOnly;
         Logger.info("Creating Voxy render system");
         LodWorkTrace.rendererStarted();
 
-        System.gc();
+        if (!destinationOnly) System.gc();
 
-        if (Minecraft.getInstance().options.renderDistance().get()<3) {
+        if (!destinationOnly && Minecraft.getInstance().options.renderDistance().get()<3) {
             String msg = "Voxy: Having a vanilla render distance of 2 can cause rare culling near the edge of your screen issues, please use 3 or more";
             Logger.warn(msg);
             Minecraft.getInstance().getChatListener().handleSystemMessage(Component.literal(msg), false);
@@ -191,23 +209,29 @@ public class VoxyRenderSystem {
         try {
 
             //wait for opengl to be finished, this should hopefully ensure all memory allocations are free
-            glFinish();
-            glFinish();
+            if (!destinationOnly) {
+                glFinish();
+                glFinish();
+            }
 
             this.nearTerrainCoverage = new NearTerrainCoverage();
             var backendFactory = getRenderBackendFactory();
             {
                 this.modelService = new ModelBakerySubsystem(world.getMapper());
                 var sectionUpdates = new SectionUpdateRouter();
-                var level = Minecraft.getInstance().level;
                 this.renderGen = new RenderGenerationService(world, this.modelService, sm,
                         IUsesMeshlets.class.isAssignableFrom(backendFactory.clz()), sectionUpdates,
-                        level.getMinBuildHeight(), level.getMaxBuildHeight());
+                        minY, maxY);
 
-                borrowedGeometry = RenderResourceReuse.getOrCreateGeometryBuffer();
-                this.geometryData = new BasicSectionGeometryData(1<<20, borrowedGeometry);
+                if (destinationOnly) {
+                    this.geometryData = new BasicSectionGeometryData(1 << 16, 128L << 20);
+                } else {
+                    borrowedGeometry = RenderResourceReuse.getOrCreateGeometryBuffer();
+                    this.geometryData = new BasicSectionGeometryData(1 << 20, borrowedGeometry);
+                }
 
-                this.nodeManager = new AsyncNodeManager(1 << 21, this.geometryData, this.renderGen, sectionUpdates,
+                this.nodeManager = new AsyncNodeManager(destinationOnly ? 1 << 17 : 1 << 21,
+                        this.geometryData, this.renderGen, sectionUpdates,
                         this.modelService.factory);
                 this.modelService.factory.setTintRefreshListener(this.nodeManager::meshInputsChanged);
                 this.modelService.factory.setModelRefreshListener(this.nodeManager::meshInputsChanged);
@@ -225,14 +249,14 @@ public class VoxyRenderSystem {
                 this.directTerrain = me.cortex.voxy.client.network.ClientLodStream.DIRECT_TARGETS_ENABLED
                         && (network != null || Minecraft.getInstance().hasSingleplayerServer())
                         ? new DirectLodTerrain(this.nodeManager, network, sectionUpdates, this.nearTerrainCoverage,
-                                level.getMinBuildHeight(), level.getMaxBuildHeight())
+                                minY, maxY)
                         : null;
                 this.nodeManager.start();
             }
 
             {
-                int minSec = Minecraft.getInstance().level.getMinSection() >> 5;
-                int maxSec = (Minecraft.getInstance().level.getMaxSection() - 1) >> 5;
+                int minSec = minY >> 9;
+                int maxSec = (maxY - 1) >> 9;
 
                 //Do some very cheeky stuff for MiB
                 if (VoxyCommon.IS_MINE_IN_ABYSS) {//TODO: make this somehow configurable
@@ -267,14 +291,17 @@ public class VoxyRenderSystem {
         this.failedShaderData = null;
         this.properties = RenderProperties.getRenderProperties();
         try {
-            this.pipeline = RenderPipelineFactory.createPipeline(this.properties, data, this.nodeManager,
-                    this.nodeCleaner, this.traversal, this::frexStillHasWork);
+            this.pipeline = this.destinationOnly && data != null
+                    ? new IrisVoxyRenderPipeline(this.properties, data, this.nodeManager, this.nodeCleaner,
+                            this.traversal, () -> false, false)
+                    : RenderPipelineFactory.createPipeline(this.properties, data, this.nodeManager,
+                            this.nodeCleaner, this.traversal, this::frexStillHasWork);
             this.pipeline.setDirectTerrain(this.directTerrain);
             this.traversal.lateStageCompile(this.pipeline);
             var sectionRenderer = getRenderBackendFactory().create(this.pipeline, this.modelService.getStore(), this.geometryData);
             this.pipeline.setSectionRenderer(sectionRenderer);
             this.viewportSelector = new ViewportSelector<>(sectionRenderer::createViewport);
-            if (this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.shadowPositionPatch() != null) {
+            if (!this.destinationOnly && this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.shadowPositionPatch() != null) {
                 this.shadowTerrainCoverage = new NearTerrainCoverage();
                 if (sectionRenderer instanceof MDICSectionRenderer renderer && renderer.getShadowBoundsPatch() != null) {
                     this.nodeManager.trackShadowChanges();
@@ -286,7 +313,7 @@ public class VoxyRenderSystem {
         } catch (RuntimeException failure) {
             var cleanup = new ExceptionCleanup(failure);
             cleanup.run(this::releasePipeline);
-            if (data == null) throw failure;
+            if (data == null || this.destinationOnly) throw failure;
             this.failedShaderData = data;
             Logger.error("Failed to bind the Voxy shader pipeline", failure);
             // Applying the fallback can reload Iris again. Defer it until Iris has
@@ -309,6 +336,7 @@ public class VoxyRenderSystem {
         if (this.shadowViewport != null) cleanup.run(this.shadowViewport::delete);
         if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
         if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
+        this.releasePortalShadows(cleanup);
         if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
         if (this.pipeline != null) cleanup.run(this.pipeline::free);
         this.shadowFramebuffer = null;
@@ -327,6 +355,7 @@ public class VoxyRenderSystem {
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, i, bindings[i]);
         }
 
+        if (this.destinationOnly) return;
         for (int i = 0; i < 12; i++) {
             GlStateManager._activeTexture(GlConst.GL_TEXTURE0+i);
             GlStateManager._bindTexture(0);
@@ -382,6 +411,175 @@ public class VoxyRenderSystem {
         }
 
         return viewport;
+    }
+
+    boolean renderPortal(UUID path, PortalLodDraw draw, int frame, Matrix4fc projection,
+                         Matrix4fc view, double eyeX, double eyeY, double eyeZ, float radius) {
+        this.refreshPipeline();
+        if (!(this.pipeline instanceof IrisVoxyRenderPipeline iris) || !iris.supportsPortalGbuffer()
+                || this.directTerrain == null) return false;
+        int sector = portalSector(eyeX);
+        eyeX -= sector << 14;
+        eyeY += portalSectorHeight(sector);
+        var renderer = (MDICSectionRenderer) iris.sectionRenderer;
+        if (!renderer.supportsPortalDraw()) return false;
+        var viewport = (MDICViewport) this.viewportSelector.getPortal(path);
+        var traversalBounds = draw.traversalBounds();
+        var changes = this.nodeManager.trackShadowChanges();
+        viewport.portalDraw = draw;
+        viewport.setProjection(new Matrix4f(projection));
+        viewport.setModelView(view);
+        viewport.setCamera(eyeX, eyeY, eyeZ);
+        viewport.setScreenSize(draw.targetWidth(), draw.targetHeight());
+        viewport.update();
+        viewport.frustum.set(traversalBounds.croppedProjection(new Matrix4f(draw.cullingProjection()).mul(view)));
+        viewport.frameId++;
+
+        if (this.portalNearCoverage == null) this.portalNearCoverage = new NearTerrainCoverage();
+        this.portalNearCoverage.upload(viewport, false);
+        this.directTerrain.capturePortal(path, viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
+        if (this.destinationOnly && this.portalPreparedFrame != frame) {
+            this.portalPreparedFrame = frame;
+            this.modelService.drainBlendPalette();
+            DownloadStream.INSTANCE.tick();
+            this.nodeManager.tick(this.traversal.getNodeBuffer(), this.nodeCleaner);
+            this.directTerrain.update();
+            UploadStream.INSTANCE.tick();
+            this.modelService.tick(this.getModelBakeBudgetNanos(this.getBuildPressure()));
+            this.nodeManager.allowMeshRefreshes(eyeX, eyeY, eyeZ);
+            this.renderGen.releaseReadyModels();
+        }
+        if (this.geometryData.getSectionCount() == 0) return false;
+
+        iris.preSetup(viewport);
+        if (viewport.needsPortalTraversal(traversalBounds, changes.revision())) {
+            this.traversal.doTraversal(viewport);
+            renderer.buildDrawCalls(viewport);
+        }
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw.framebuffer());
+        glViewport(0, 0, draw.targetWidth(), draw.targetHeight());
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(draw.x(), draw.y(), draw.width(), draw.height());
+        glDisable(GL_STENCIL_TEST);
+        glDepthMask(true);
+        glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
+        try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
+            glClearBufferfv(GL_DEPTH, 0, stack.floats(this.properties.clearDepth()));
+            renderer.renderOpaque(viewport);
+        } finally {
+            glEndConditionalRender();
+        }
+        return true;
+    }
+
+    long portalListBuilds(UUID path) {
+        return ((MDICViewport) this.viewportSelector.getPortal(path)).portalListBuilds();
+    }
+
+    void renderPortalTranslucent(UUID path, PortalLodDraw draw, int target, int opaqueDepth, int lodDistances,
+                                 int contexts, float depthProjection, long[] nearSections) {
+        var renderer = (MDICSectionRenderer) this.pipeline.sectionRenderer;
+        if (!renderer.supportsPortalTranslucency()) return;
+        var viewport = (MDICViewport) this.viewportSelector.getPortal(path);
+        if (this.portalTranslucentCoverage == null) this.portalTranslucentCoverage = new NearTerrainCoverage();
+        if (this.portalTranslucentSections != nearSections) {
+            for (long section : nearSections) {
+                this.portalTranslucentCoverage.submitTranslucent(
+                        SectionPos.x(section), SectionPos.y(section), SectionPos.z(section));
+            }
+            this.portalTranslucentCoverage.upload(viewport, true);
+            this.portalTranslucentSections = nearSections;
+        } else {
+            this.portalTranslucentCoverage.bind(viewport);
+        }
+
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, target);
+        glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
+        try {
+            renderer.renderPortalTranslucent(viewport, draw, opaqueDepth, lodDistances, contexts, depthProjection);
+        } finally {
+            glEndConditionalRender();
+        }
+    }
+
+    void forgetPortal(UUID path) {
+        if (this.viewportSelector != null) this.viewportSelector.forgetPortal(path);
+        if (this.directTerrain != null) this.directTerrain.forgetPortal(path);
+    }
+
+    void capturePortalShadow(int tile, Matrix4fc lightSpace, double x, double y, double z, float radius) {
+        if (this.directTerrain == null) return;
+        int sector = portalSector(x);
+        this.directTerrain.capturePortalShadow(tile, lightSpace, x - (sector << 14), y + portalSectorHeight(sector), z, radius);
+    }
+
+    void forgetPortalShadow(int tile) {
+        if (this.directTerrain != null && this.directTerrain.forgetPortalShadow(tile)) {
+            var cleanup = new ExceptionCleanup(null);
+            this.releasePortalShadows(cleanup);
+            cleanup.rethrow();
+        }
+    }
+
+    private void releasePortalShadows(ExceptionCleanup cleanup) {
+        if (this.portalShadowViewport != null) cleanup.run(this.portalShadowViewport::delete);
+        if (this.portalShadowCoverage != null) cleanup.run(this.portalShadowCoverage::free);
+        this.portalShadowViewport = null;
+        this.portalShadowCoverage = null;
+        this.portalShadowSections = null;
+    }
+
+    long portalShadowGeometryRevision() {
+        return this.nodeManager.trackShadowChanges().revision();
+    }
+
+    long portalShadowTextureRevision() {
+        return this.modelService.factory.getAtlasRevision();
+    }
+
+    boolean hasPortalShadowCasters() {
+        return this.pipeline != null && this.pipeline.sectionRenderer instanceof MDICSectionRenderer renderer
+                && renderer.supportsPortalDraw() && this.geometryData.getSectionCount() != 0;
+    }
+
+    boolean renderPortalShadow(Matrix4fc lightSpace, double x, double y, double z, float radius, int resolution,
+                               long[] nearSections) {
+        if (!this.hasPortalShadowCasters()) return false;
+        var renderer = (MDICSectionRenderer) this.pipeline.sectionRenderer;
+        int sector = portalSector(x);
+        int height = portalSectorHeight(sector);
+        ShadowRenderState.run(() -> {
+            if (this.portalShadowViewport == null) {
+                this.portalShadowViewport = renderer.createShadowViewport();
+                this.portalShadowCoverage = new NearTerrainCoverage();
+            }
+            var viewport = this.portalShadowViewport;
+            viewport.shadowCasterRange = radius;
+            viewport.setVanillaProjection(lightSpace).setProjection(new Matrix4f(lightSpace))
+                    .setCamera(x - (sector << 14), y + height, z).setScreenSize(resolution, resolution).update();
+            if (this.portalShadowSections != nearSections || this.portalShadowSector != sector) {
+                for (long section : nearSections) {
+                    this.portalShadowCoverage.submit(SectionPos.x(section) - (sector << 10),
+                            SectionPos.y(section) + (height >> 4), SectionPos.z(section));
+                }
+                this.portalShadowCoverage.upload(viewport, true);
+                this.portalShadowSections = nearSections;
+                this.portalShadowSector = sector;
+            } else {
+                this.portalShadowCoverage.bind(viewport);
+            }
+            this.traversal.doTraversal(viewport);
+            renderer.renderPortalShadowCasters(viewport);
+        });
+        return true;
+    }
+
+    private static int portalSector(double x) {
+        return VoxyCommon.IS_MINE_IN_ABYSS ? (((int) Math.floor(x) >> 4) + 512) >> 10 : 0;
+    }
+
+    private static int portalSectorHeight(int sector) {
+        return VoxyCommon.IS_MINE_IN_ABYSS ? (16 + (256 - 32 - sector * 30)) * 16 : 0;
     }
 
     public NearTerrainCoverage getShadowTerrainCoverage() {
@@ -767,6 +965,8 @@ public class VoxyRenderSystem {
             cleanup.run(() -> DownloadStream.INSTANCE.flushWaitClear());
             cleanup.run(this::releasePipeline);
             if (this.nearTerrainCoverage != null) cleanup.run(this.nearTerrainCoverage::free);
+            if (this.portalNearCoverage != null) cleanup.run(this.portalNearCoverage::free);
+            if (this.portalTranslucentCoverage != null) cleanup.run(this.portalTranslucentCoverage::free);
             if (this.directTerrain != null) cleanup.run(this.directTerrain::close);
             if (this.traversal != null) cleanup.run(this.traversal::free);
             if (this.nodeCleaner != null) cleanup.run(this.nodeCleaner::free);

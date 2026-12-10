@@ -9,6 +9,7 @@ import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.VoxyKeyBindings;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
 import me.cortex.voxy.client.core.IrisVoxyRenderPipeline;
+import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.client.core.gl.GlBuffer;
@@ -37,6 +38,9 @@ import static me.cortex.voxy.client.core.util.NativeUniforms.writeNative;
 import static org.lwjgl.opengl.ARBIndirectParameters.GL_PARAMETER_BUFFER_ARB;
 import static org.lwjgl.opengl.ARBIndirectParameters.glMultiDrawElementsIndirectCountARB;
 import static org.lwjgl.opengl.GL11.*;
+import static org.lwjgl.opengl.GL20C.glGetUniformLocation;
+import static org.lwjgl.opengl.GL20C.glUniform1f;
+import static org.lwjgl.opengl.GL30C.glUniform1ui;
 import static org.lwjgl.opengl.GL15.GL_ELEMENT_ARRAY_BUFFER;
 import static org.lwjgl.opengl.GL15.glBindBuffer;
 import static org.lwjgl.opengl.GL30.glBindBufferBase;
@@ -67,7 +71,14 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private static final int DRAW_TRACE_CAPACITY = 8192;
     private static final int[] CLEAR_STENCIL = {0};
     private final Shader terrainShader;
+    private final boolean supportsPortalGbuffer;
+    private final int portalId;
+    private boolean portalUniformsBound;
+    private final int portalTranslucentId;
+    private final int portalDepthProjection;
+    private boolean portalTranslucentUniformsBound;
     private final Shader shadowShader;
+    private Shader portalShadowShader;
     private final Shader translucentTerrainShader;
 
     private final Shader commandGenShader;
@@ -137,21 +148,15 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             this.statisticsBuffer = new GlBuffer(1024).zero();
             this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(8L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
             this.pipeline = pipeline;
+            this.supportsPortalGbuffer = pipeline instanceof IrisVoxyRenderPipeline iris && iris.supportsPortalGbuffer();
             var level = Minecraft.getInstance().level;
             this.fluidDatumY = level == null ? -1.0e9f : level.getSeaLevel() - (7.0f / 64.0f);
             //The pipeline can be used to transform the renderer in abstract ways
 
             String vertex = ShaderLoader.parse("voxy:lod/gl46/quads3.vert");
             if (shadowPosition != null) {
-                var shadowBuilder = Shader.make()
-                        .apply(this.properties::apply)
-                        .define("VOXY_SHADOW_PASS")
-                        .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
-                        .defineIf("VOXY_SHADOW_BOUNDS", this.shadowBoundsPatch != null)
-                        .addSource(ShaderType.VERTEX, vertex + "\n" + shadowPosition)
-                        .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
-                addDirectionalFaceTint(shadowBuilder, level);
-                this.shadowShader = shadowBuilder.compile().name("Voxy sunlight casters");
+                this.shadowShader = this.buildShadowShader(vertex, shadowPosition, this.shadowBoundsPatch != null)
+                        .name("Voxy sunlight casters");
             } else {
                 this.shadowShader = null;
             }
@@ -162,6 +167,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             var builder = Shader.make()
                     .apply(this.properties::apply)
                     .defineIf("TAA_PATCH", taa != null)
+                    .defineIf("VOXY_PORTAL_GBUFFER", this.supportsPortalGbuffer)
                     .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
                     .defineIf("DEBUG_RENDER", false)
 
@@ -181,11 +187,14 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             //TODO: find a more robust/nicer way todo this
             this.terrainShader = tryCompilePatchedOrNormal(builder, opaqueFrag, frag);
+            this.portalId = this.supportsPortalGbuffer ? glGetUniformLocation(this.terrainShader.id(), "voxyPortalId") : -1;
 
             String translucentFrag = pipeline.patchTranslucentShader(this, frag);
             translucentFrag = translucentFrag==null?frag:translucentFrag;
 
             this.translucentTerrainShader = tryCompilePatchedOrNormal(builder.define("TRANSLUCENT"), translucentFrag, frag);
+            this.portalTranslucentId = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalTranslucentId");
+            this.portalDepthProjection = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalDepthProjection");
 
             if (this.pipeline.hasTAA()) {
                 this.cullShader = Shader.make()
@@ -208,6 +217,10 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void uploadUniformBuffer(MDICViewport viewport) {
+        this.uploadUniformBuffer(viewport, false);
+    }
+
+    private void uploadUniformBuffer(MDICViewport viewport, boolean linearShadow) {
         long ptr = UploadStream.INSTANCE.upload(this.uniform, 0, 1024);
         viewport.planetFrames.write(ptr);
 
@@ -232,7 +245,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         MemoryUtil.memPutFloat(ptr, me.cortex.voxy.client.network.ClientLodStream.hasScope()
                 ? streamedRadius * streamedRadius : -1.0f); ptr += 4;
         MemoryUtil.memPutInt(ptr, viewport.isShadowPass() ? HierarchicalOcclusionTraverser.MAX_SHADOW_SECTIONS : 0); ptr += 4;
-        ptr += 8; // std140 aligns worldCurveData to 16 bytes.
+        MemoryUtil.memPutInt(ptr, linearShadow ? 1 : 0); ptr += 4;
+        ptr += 4; // std140 aligns worldCurveData to 16 bytes.
         int curveRatio = me.cortex.voxy.client.config.VoxyConfig.CONFIG.earthCurveRatio;
         MemoryUtil.memPutFloat(ptr, curveRatio >= 50 ? 6371000.0f / curveRatio : 0.0f); ptr += 4;
         MemoryUtil.memPutFloat(ptr, Math.max(near - 16, 16)); ptr += 4;
@@ -282,6 +296,13 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(this.properties.closerEqualDepthCompare());
         this.terrainShader.bind();
+        if (viewport.portalDraw != null && this.portalId >= 0) {
+            viewport.portalDraw.bind(this.terrainShader, this.portalId);
+            this.portalUniformsBound = true;
+        } else if (this.portalUniformsBound) {
+            glUniform1ui(this.portalId, 0);
+            this.portalUniformsBound = false;
+        }
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindOpaque(viewport);
         boolean shaderTestsNearDepth = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainDepthTest();
@@ -322,6 +343,10 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         //RenderLayer.getCutoutMipped().endDrawing();
     }
 
+    public boolean supportsPortalDraw() {
+        return this.portalId >= 0;
+    }
+
     @Override
     // ---- 绘制与 GPU 缓冲绑定 ------------------------------------------
 
@@ -345,13 +370,13 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glEnable(GL_DEPTH_TEST);
         glDepthFunc(this.properties.closerEqualDepthCompare());
         this.translucentTerrainShader.bind();
+        if (this.portalTranslucentUniformsBound) {
+            glUniform1ui(this.portalTranslucentId, 0);
+            this.portalTranslucentUniformsBound = false;
+        }
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindTranslucent(viewport);
-        this.bindRenderingBuffers(viewport);
-
-        glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);//Barrier everything is needed
-        glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
-        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET*5*4, 4*4, Math.min(this.geometryManager.getSectionCount(), TRANSLUCENT_DRAW_COUNT), 0);
+        this.drawTranslucentList(viewport);
 
         glEnable(GL_CULL_FACE);
         glBindVertexArray(0);
@@ -361,6 +386,33 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glBindTextureUnit(1, 0);
 
         glDisable(GL_BLEND);
+    }
+
+    public boolean supportsPortalTranslucency() {
+        return this.portalTranslucentId >= 0;
+    }
+
+    public void renderPortalTranslucent(MDICViewport viewport, PortalLodDraw draw, int opaqueDepth, int lodDistances,
+                                        int contexts, float depthProjection) {
+        this.uploadUniformBuffer(viewport);
+        this.translucentTerrainShader.bind();
+        draw.bind(this.translucentTerrainShader, this.portalTranslucentId, opaqueDepth);
+        this.portalTranslucentUniformsBound = true;
+        glUniform1f(this.portalDepthProjection, depthProjection);
+        glBindTextureUnit(2, lodDistances);
+        glBindSampler(2, 0);
+        glBindTextureUnit(3, contexts);
+        glBindSampler(3, 0);
+        glBindVertexArray(GlVertexArray.STATIC_VAO);
+        this.drawTranslucentList(viewport);
+    }
+
+    private void drawTranslucentList(MDICViewport viewport) {
+        this.bindRenderingBuffers(viewport);
+        glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+        glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
+        glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET * 5L * 4,
+                4 * 4, Math.min(this.geometryManager.getSectionCount(), TRANSLUCENT_DRAW_COUNT), 0);
     }
 
     @Override
@@ -500,16 +552,41 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     public void renderShadowCasters(MDICViewport viewport) {
-        if (this.shadowShader == null || this.geometryManager.getSectionCount() == 0) return;
+        if (this.shadowShader != null) this.renderShadowCasters(viewport, this.shadowShader, false);
+    }
+
+    public void renderPortalShadowCasters(MDICViewport viewport) {
+        if (this.portalShadowShader == null) {
+            this.portalShadowShader = this.buildShadowShader(ShaderLoader.parse("voxy:lod/gl46/quads3.vert"),
+                    "vec4 voxyShadowPosition(vec4 position) { return position; }", false)
+                    .name("Voxy portal sunlight casters");
+        }
+        this.renderShadowCasters(viewport, this.portalShadowShader, true);
+    }
+
+    private Shader buildShadowShader(String vertex, String transform, boolean shadowBounds) {
+        var builder = Shader.make()
+                .apply(this.properties::apply)
+                .define("VOXY_SHADOW_PASS")
+                .defineIf("VOXY_DIRECT_TARGETS", this.pipeline.getDirectTerrain() != null)
+                .defineIf("VOXY_SHADOW_BOUNDS", shadowBounds)
+                .addSource(ShaderType.VERTEX, vertex + "\n" + transform)
+                .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
+        addDirectionalFaceTint(builder, Minecraft.getInstance().level);
+        return builder.compile();
+    }
+
+    private void renderShadowCasters(MDICViewport viewport, Shader shader, boolean linearShadow) {
+        if (this.geometryManager.getSectionCount() == 0) return;
         if (this.shadowBoundsPatch != null) {
             var tiles = viewport.shadowDirtyTiles == null ? this.distanceCountBuffer : viewport.shadowDirtyTiles;
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, tiles.id);
         }
-        this.uploadUniformBuffer(viewport);
+        this.uploadUniformBuffer(viewport, linearShadow);
         this.prepareDrawCalls(viewport);
         this.generateDrawCalls(viewport);
 
-        this.shadowShader.bind();
+        shader.bind();
         glEnable(GL_DEPTH_TEST);
         glDepthMask(true);
         glDepthFunc(this.properties.closerDepthCompare());
@@ -567,6 +644,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void releaseResources(ExceptionCleanup cleanup) {
+        if (this.portalShadowShader != null) cleanup.run(this.portalShadowShader::free);
         if (this.shadowShader != null) cleanup.run(this.shadowShader::free);
         if (this.cullShader != null) cleanup.run(this.cullShader::free);
         if (this.translucentTerrainShader != null) cleanup.run(this.translucentTerrainShader::free);
