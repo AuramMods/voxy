@@ -5,6 +5,7 @@ import com.simibubi.create.content.contraptions.Contraption;
 import com.simibubi.create.content.trains.entity.Carriage;
 import com.simibubi.create.content.trains.entity.CarriageBogey;
 import com.simibubi.create.content.trains.entity.Train;
+import com.simibubi.create.content.trains.bogey.AbstractBogeyBlock;
 import net.minecraft.core.Direction;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceKey;
@@ -23,7 +24,8 @@ import java.util.UUID;
 
 /** Create's carriage anchor and model data shared by the distant and portal renderers. */
 public final class CreateCarriageData {
-    private static final Field SERIALIZED_ENTITY = serializedEntityField();
+    private static final Field SERIALIZED_ENTITY = field(Carriage.class, "serialisedEntity");
+    private static final Field BOGEY_TYPE = field(CarriageBogey.class, "type");
 
     private CreateCarriageData() {}
 
@@ -98,32 +100,40 @@ public final class CreateCarriageData {
         var delta = first.subtract(second);
         float yaw = (float) -Math.toDegrees(Math.atan2(delta.z, delta.x)) - 90.0F;
         float pitch = (float) Math.toDegrees(Math.atan2(delta.y, Math.hypot(delta.x, delta.z)));
-        target.add(new BogeyPose(center.x, center.y, center.z, yaw, pitch, bogey.isUpsideDown()));
+        double distance = (((CreateTrackDistance) leading).voxy$signedTrackDistance()
+                + ((CreateTrackDistance) trailing).voxy$signedTrackDistance()) * 0.5;
+        var block = (AbstractBogeyBlock<?>) read(BOGEY_TYPE, bogey);
+        double wheelAngle = -360.0 * distance / (2.0 * Math.PI * block.getWheelRadius());
+        target.add(new BogeyPose(center.x, center.y, center.z, yaw, pitch, bogey.isUpsideDown(), wheelAngle));
         return true;
     }
 
-    private static Field serializedEntityField() {
+    private static Field field(Class<?> owner, String name) {
         try {
-            var field = Carriage.class.getDeclaredField("serialisedEntity");
+            var field = owner.getDeclaredField(name);
             field.setAccessible(true);
             return field;
         } catch (ReflectiveOperationException ex) {
-            throw new IllegalStateException("Could not resolve Create's serialized carriages", ex);
+            throw new IllegalStateException("Could not resolve Create field " + name, ex);
         }
     }
 
     private static CompoundTag serializedEntity(Carriage carriage) {
+        return (CompoundTag) read(SERIALIZED_ENTITY, carriage);
+    }
+
+    private static Object read(Field field, Object owner) {
         try {
-            return (CompoundTag) SERIALIZED_ENTITY.get(carriage);
+            return field.get(owner);
         } catch (IllegalAccessException ex) {
-            throw new IllegalStateException("Could not read Create's serialized carriage", ex);
+            throw new IllegalStateException("Could not read Create field " + field.getName(), ex);
         }
     }
 
     public record Angles(float yaw, float pitch) {}
     public record BogeyInfo(ResourceLocation styleId, ResourceLocation sizeId, CompoundTag data) {}
 
-    public record BogeyPose(double x, double y, double z, float yaw, float pitch, boolean upsideDown) {
+    public record BogeyPose(double x, double y, double z, float yaw, float pitch, boolean upsideDown, double wheelAngle) {
         public Vec3 origin() {
             return new Vec3(x, y + 0.5, z);
         }

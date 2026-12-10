@@ -60,12 +60,17 @@ public final class DistantBogeyMeshes {
     /** Uses Create's current style model with the caller's vertex format. */
     public static boolean capture(ResourceLocation styleId, ResourceLocation sizeId, CompoundTag data,
                                   MultiBufferSource output) {
+        return capture(styleId, sizeId, data, 0.0F, output);
+    }
+
+    public static boolean capture(ResourceLocation styleId, ResourceLocation sizeId, CompoundTag data,
+                                  float wheelAngle, MultiBufferSource output) {
         var style = AllBogeyStyles.BOGEY_STYLES.get(styleId);
         if (style == null) return false;
         var size = style.validSizes().stream().filter(candidate -> candidate.id().equals(sizeId))
                 .findFirst().orElseGet(() -> style.validSizes().stream().findFirst().orElse(null));
         if (size == null) return false;
-        style.render(size, 0.0F, new PoseStack(), output, LightTexture.FULL_BRIGHT,
+        style.render(size, wheelAngle, new PoseStack(), output, LightTexture.FULL_BRIGHT,
                 OverlayTexture.NO_OVERLAY, 0.0F, data.copy(), true);
         return true;
     }
