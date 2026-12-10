@@ -6,6 +6,7 @@ layout(binding = 0, std140) uniform SceneUniform {
     float fluidDatumY;
     float streamedTerrainRadiusSquared;
     uint shadowSectionLimit;
+    uint linearShadowPass;
     vec4 worldCurveData;
     vec4 trackReplacement;
     uint lodDebugTint;

@@ -123,7 +123,7 @@ void main() {
     uint detail = extractDetail(meta);
     ivec3 ipos = extractPosition(meta);
     #ifdef VOXY_SHADOW_BOUNDS
-    if (shadowPass && worldCurveData.x == 0.0 && outsideShadowReceivers(meta, detail, ipos)) return;
+    if (shadowPass && linearShadowPass == 0u && worldCurveData.x == 0.0 && outsideShadowReceivers(meta, detail, ipos)) return;
     #endif
 
     vec3 cornerPos = vec3(((ipos<<detail)-baseSectionPos)<<5)-cameraSubPos;

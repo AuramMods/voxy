@@ -78,6 +78,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private final int portalDepthProjection;
     private boolean portalTranslucentUniformsBound;
     private final Shader shadowShader;
+    private Shader portalShadowShader;
     private final Shader translucentTerrainShader;
 
     private final Shader commandGenShader;
@@ -154,15 +155,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             String vertex = ShaderLoader.parse("voxy:lod/gl46/quads3.vert");
             if (shadowPosition != null) {
-                var shadowBuilder = Shader.make()
-                        .apply(this.properties::apply)
-                        .define("VOXY_SHADOW_PASS")
-                        .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
-                        .defineIf("VOXY_SHADOW_BOUNDS", this.shadowBoundsPatch != null)
-                        .addSource(ShaderType.VERTEX, vertex + "\n" + shadowPosition)
-                        .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
-                addDirectionalFaceTint(shadowBuilder, level);
-                this.shadowShader = shadowBuilder.compile().name("Voxy sunlight casters");
+                this.shadowShader = this.buildShadowShader(vertex, shadowPosition, this.shadowBoundsPatch != null)
+                        .name("Voxy sunlight casters");
             } else {
                 this.shadowShader = null;
             }
@@ -223,6 +217,10 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void uploadUniformBuffer(MDICViewport viewport) {
+        this.uploadUniformBuffer(viewport, false);
+    }
+
+    private void uploadUniformBuffer(MDICViewport viewport, boolean linearShadow) {
         long ptr = UploadStream.INSTANCE.upload(this.uniform, 0, 1024);
 
         var mat = viewport.isShadowPass()
@@ -246,7 +244,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         MemoryUtil.memPutFloat(ptr, me.cortex.voxy.client.network.ClientLodStream.hasScope()
                 ? streamedRadius * streamedRadius : -1.0f); ptr += 4;
         MemoryUtil.memPutInt(ptr, viewport.isShadowPass() ? HierarchicalOcclusionTraverser.MAX_SHADOW_SECTIONS : 0); ptr += 4;
-        ptr += 8; // std140 aligns worldCurveData to 16 bytes.
+        MemoryUtil.memPutInt(ptr, linearShadow ? 1 : 0); ptr += 4;
+        ptr += 4; // std140 aligns worldCurveData to 16 bytes.
         int curveRatio = me.cortex.voxy.client.config.VoxyConfig.CONFIG.earthCurveRatio;
         MemoryUtil.memPutFloat(ptr, curveRatio >= 50 ? 6371000.0f / curveRatio : 0.0f); ptr += 4;
         MemoryUtil.memPutFloat(ptr, Math.max(near - 16, 16)); ptr += 4;
@@ -552,16 +551,41 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     public void renderShadowCasters(MDICViewport viewport) {
-        if (this.shadowShader == null || this.geometryManager.getSectionCount() == 0) return;
+        if (this.shadowShader != null) this.renderShadowCasters(viewport, this.shadowShader, false);
+    }
+
+    public void renderPortalShadowCasters(MDICViewport viewport) {
+        if (this.portalShadowShader == null) {
+            this.portalShadowShader = this.buildShadowShader(ShaderLoader.parse("voxy:lod/gl46/quads3.vert"),
+                    "vec4 voxyShadowPosition(vec4 position) { return position; }", false)
+                    .name("Voxy portal sunlight casters");
+        }
+        this.renderShadowCasters(viewport, this.portalShadowShader, true);
+    }
+
+    private Shader buildShadowShader(String vertex, String transform, boolean shadowBounds) {
+        var builder = Shader.make()
+                .apply(this.properties::apply)
+                .define("VOXY_SHADOW_PASS")
+                .defineIf("VOXY_DIRECT_TARGETS", this.pipeline.getDirectTerrain() != null)
+                .defineIf("VOXY_SHADOW_BOUNDS", shadowBounds)
+                .addSource(ShaderType.VERTEX, vertex + "\n" + transform)
+                .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
+        addDirectionalFaceTint(builder, Minecraft.getInstance().level);
+        return builder.compile();
+    }
+
+    private void renderShadowCasters(MDICViewport viewport, Shader shader, boolean linearShadow) {
+        if (this.geometryManager.getSectionCount() == 0) return;
         if (this.shadowBoundsPatch != null) {
             var tiles = viewport.shadowDirtyTiles == null ? this.distanceCountBuffer : viewport.shadowDirtyTiles;
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 9, tiles.id);
         }
-        this.uploadUniformBuffer(viewport);
+        this.uploadUniformBuffer(viewport, linearShadow);
         this.prepareDrawCalls(viewport);
         this.generateDrawCalls(viewport);
 
-        this.shadowShader.bind();
+        shader.bind();
         glEnable(GL_DEPTH_TEST);
         glDepthMask(true);
         glDepthFunc(this.properties.closerDepthCompare());
@@ -619,6 +643,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void releaseResources(ExceptionCleanup cleanup) {
+        if (this.portalShadowShader != null) cleanup.run(this.portalShadowShader::free);
         if (this.shadowShader != null) cleanup.run(this.shadowShader::free);
         if (this.cullShader != null) cleanup.run(this.cullShader::free);
         if (this.translucentTerrainShader != null) cleanup.run(this.translucentTerrainShader::free);

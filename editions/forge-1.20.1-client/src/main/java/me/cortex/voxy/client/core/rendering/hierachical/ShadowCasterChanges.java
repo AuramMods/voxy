@@ -23,7 +23,7 @@ public final class ShadowCasterChanges {
 
     void apply(Int2IntOpenHashMap writes, long data, boolean rootsChanged) {
         this.fullRefresh |= rootsChanged;
-        if (rootsChanged || !writes.isEmpty()) this.revision++;
+        boolean changed = rootsChanged;
         var iterator = writes.int2IntEntrySet().fastIterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
@@ -54,12 +54,14 @@ public final class ShadowCasterChanges {
                 long oldSelection = removed ? this.nodeSelections.remove(id) : this.nodeSelections.put(id, selection);
                 if (oldPosition == position && oldSelection == selection) continue;
             }
+            changed = true;
             if (this.fullRefresh) continue;
             if (oldPosition != EMPTY) this.regions.add(oldPosition);
             if (position != EMPTY) this.regions.add(position);
             this.fullRefresh = this.regions.size() > MAX_REGIONS;
             if (this.fullRefresh) this.regions.clear();
         }
+        if (changed) this.revision++;
     }
 
     public void coverageChanged() {

@@ -40,6 +40,8 @@ public final class PortalLodRenderer implements AutoCloseable {
     private static final boolean DISTANCE_PROBE = Boolean.getBoolean("optics.portal.terrainProbe");
     private final Map<ResourceLocation, Destination> destinations = new HashMap<>();
     private final Map<UUID, UsedView> views = new HashMap<>();
+    private final Map<Integer, UsedShadow> shadows = new HashMap<>();
+    private long shadowRevision;
     private int framebuffer;
     private int depth;
     private int distance;
@@ -86,6 +88,30 @@ public final class PortalLodRenderer implements AutoCloseable {
             view.renderer().renderPortalTranslucent(path, view.draw(), target, opaqueDepth, lodDistances,
                     contexts, depthProjection, nearSections);
         }
+    }
+
+    /** Requests casters for a visible light-space region and reports the current mesh/atlas revision. */
+    public long prepareShadow(UUID path, int frame, int tile, Matrix4fc lightSpace, double x, double y, double z,
+                              float radius, int resolution) {
+        var view = this.views.get(path);
+        if (view == null || view.frame() != frame) return 0;
+        var renderer = view.renderer();
+        var previous = this.shadows.get(tile);
+        if (previous != null && previous.renderer() != renderer) previous.renderer().forgetPortalShadow(tile);
+        renderer.capturePortalShadow(tile, lightSpace, x, y, z, radius);
+        long geometry = renderer.portalShadowGeometryRevision();
+        long textures = renderer.portalShadowTextureRevision();
+        long revision = previous != null && previous.renderer() == renderer
+                && geometry == previous.geometry() && textures == previous.textures() ? previous.revision() : ++this.shadowRevision;
+        this.shadows.put(tile, new UsedShadow(renderer, frame, geometry, textures, revision, lightSpace, x, y, z, radius, resolution));
+        return renderer.hasPortalShadowCasters() ? revision : 0;
+    }
+
+    /** Draws into the caller's depth attachment and tile rectangle. */
+    public boolean renderShadow(int frame, int tile, long[] nearSections) {
+        var shadow = this.shadows.get(tile);
+        return shadow != null && shadow.frame() == frame && shadow.renderer().renderPortalShadow(shadow.lightSpace(),
+                shadow.x(), shadow.y(), shadow.z(), shadow.radius(), shadow.resolution(), nearSections);
     }
 
     private VoxyRenderSystem renderer(Minecraft game, ResourceLocation dimension, int minY, int maxY) {
@@ -173,6 +199,11 @@ public final class PortalLodRenderer implements AutoCloseable {
     }
 
     public void finish(int frame) {
+        this.shadows.entrySet().removeIf(entry -> {
+            if (frame - entry.getValue().frame() < IDLE_FRAMES) return false;
+            entry.getValue().renderer().forgetPortalShadow(entry.getKey());
+            return true;
+        });
         views.entrySet().removeIf(entry -> {
             var view = entry.getValue();
             if (frame - view.frame() < IDLE_FRAMES) return false;
@@ -190,6 +221,11 @@ public final class PortalLodRenderer implements AutoCloseable {
     }
 
     private void release(Destination destination) {
+        this.shadows.entrySet().removeIf(entry -> {
+            if (entry.getValue().renderer() != destination.renderer()) return false;
+            entry.getValue().renderer().forgetPortalShadow(entry.getKey());
+            return true;
+        });
         views.entrySet().removeIf(entry -> {
             if (entry.getValue().renderer() != destination.renderer()) return false;
             destination.renderer().forgetPortal(entry.getKey());
@@ -207,6 +243,8 @@ public final class PortalLodRenderer implements AutoCloseable {
 
     @Override
     public void close() {
+        this.shadows.forEach((tile, shadow) -> shadow.renderer().forgetPortalShadow(tile));
+        this.shadows.clear();
         views.forEach((path, view) -> view.renderer().forgetPortal(path));
         views.clear();
         destinations.values().forEach(Destination::close);
@@ -215,6 +253,9 @@ public final class PortalLodRenderer implements AutoCloseable {
     }
 
     private record UsedView(VoxyRenderSystem renderer, int frame, PortalLodDraw draw) {}
+
+    private record UsedShadow(VoxyRenderSystem renderer, int frame, long geometry, long textures, long revision,
+                              Matrix4fc lightSpace, double x, double y, double z, float radius, int resolution) {}
 
     private record Destination(long scope, LocalLodTerrain terrain, VoxyRenderSystem renderer, float radius) {
         void close() {

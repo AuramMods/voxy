@@ -93,6 +93,10 @@ public class VoxyRenderSystem {
     private NearTerrainCoverage portalNearCoverage;
     private NearTerrainCoverage portalTranslucentCoverage;
     private long[] portalTranslucentSections;
+    private MDICViewport portalShadowViewport;
+    private NearTerrainCoverage portalShadowCoverage;
+    private long[] portalShadowSections;
+    private int portalShadowSector;
     private int portalPreparedFrame = Integer.MIN_VALUE;
 
     private final ModelBakerySubsystem modelService;
@@ -332,6 +336,7 @@ public class VoxyRenderSystem {
         if (this.shadowViewport != null) cleanup.run(this.shadowViewport::delete);
         if (this.shadowDepthCache != null) cleanup.run(this.shadowDepthCache::close);
         if (this.shadowTerrainCoverage != null) cleanup.run(this.shadowTerrainCoverage::free);
+        this.releasePortalShadows(cleanup);
         if (this.viewportSelector != null) cleanup.run(this.viewportSelector::free);
         if (this.pipeline != null) cleanup.run(this.pipeline::free);
         this.shadowFramebuffer = null;
@@ -413,11 +418,9 @@ public class VoxyRenderSystem {
         this.refreshPipeline();
         if (!(this.pipeline instanceof IrisVoxyRenderPipeline iris) || !iris.supportsPortalGbuffer()
                 || this.directTerrain == null) return false;
-        if (VoxyCommon.IS_MINE_IN_ABYSS) {
-            int sector = (((int) Math.floor(eyeX) >> 4) + 512) >> 10;
-            eyeX -= sector << 14;
-            eyeY += (16 + (256 - 32 - sector * 30)) * 16;
-        }
+        int sector = portalSector(eyeX);
+        eyeX -= sector << 14;
+        eyeY += portalSectorHeight(sector);
         var renderer = (MDICSectionRenderer) iris.sectionRenderer;
         if (!renderer.supportsPortalDraw()) return false;
         var viewport = this.viewportSelector.getPortal(path);
@@ -494,6 +497,81 @@ public class VoxyRenderSystem {
     void forgetPortal(UUID path) {
         if (this.viewportSelector != null) this.viewportSelector.forgetPortal(path);
         if (this.directTerrain != null) this.directTerrain.forgetPortal(path);
+    }
+
+    void capturePortalShadow(int tile, Matrix4fc lightSpace, double x, double y, double z, float radius) {
+        if (this.directTerrain == null) return;
+        int sector = portalSector(x);
+        this.directTerrain.capturePortalShadow(tile, lightSpace, x - (sector << 14), y + portalSectorHeight(sector), z, radius);
+    }
+
+    void forgetPortalShadow(int tile) {
+        if (this.directTerrain != null && this.directTerrain.forgetPortalShadow(tile)) {
+            var cleanup = new ExceptionCleanup(null);
+            this.releasePortalShadows(cleanup);
+            cleanup.rethrow();
+        }
+    }
+
+    private void releasePortalShadows(ExceptionCleanup cleanup) {
+        if (this.portalShadowViewport != null) cleanup.run(this.portalShadowViewport::delete);
+        if (this.portalShadowCoverage != null) cleanup.run(this.portalShadowCoverage::free);
+        this.portalShadowViewport = null;
+        this.portalShadowCoverage = null;
+        this.portalShadowSections = null;
+    }
+
+    long portalShadowGeometryRevision() {
+        return this.nodeManager.trackShadowChanges().revision();
+    }
+
+    long portalShadowTextureRevision() {
+        return this.modelService.factory.getAtlasRevision();
+    }
+
+    boolean hasPortalShadowCasters() {
+        return this.pipeline != null && this.pipeline.sectionRenderer instanceof MDICSectionRenderer renderer
+                && renderer.supportsPortalDraw() && this.geometryData.getSectionCount() != 0;
+    }
+
+    boolean renderPortalShadow(Matrix4fc lightSpace, double x, double y, double z, float radius, int resolution,
+                               long[] nearSections) {
+        if (!this.hasPortalShadowCasters()) return false;
+        var renderer = (MDICSectionRenderer) this.pipeline.sectionRenderer;
+        int sector = portalSector(x);
+        int height = portalSectorHeight(sector);
+        ShadowRenderState.run(() -> {
+            if (this.portalShadowViewport == null) {
+                this.portalShadowViewport = renderer.createShadowViewport();
+                this.portalShadowCoverage = new NearTerrainCoverage();
+            }
+            var viewport = this.portalShadowViewport;
+            viewport.shadowCasterRange = radius;
+            viewport.setVanillaProjection(lightSpace).setProjection(new Matrix4f(lightSpace))
+                    .setCamera(x - (sector << 14), y + height, z).setScreenSize(resolution, resolution).update();
+            if (this.portalShadowSections != nearSections || this.portalShadowSector != sector) {
+                for (long section : nearSections) {
+                    this.portalShadowCoverage.submit(SectionPos.x(section) - (sector << 10),
+                            SectionPos.y(section) + (height >> 4), SectionPos.z(section));
+                }
+                this.portalShadowCoverage.upload(viewport, true);
+                this.portalShadowSections = nearSections;
+                this.portalShadowSector = sector;
+            } else {
+                this.portalShadowCoverage.bind(viewport);
+            }
+            this.traversal.doTraversal(viewport);
+            renderer.renderPortalShadowCasters(viewport);
+        });
+        return true;
+    }
+
+    private static int portalSector(double x) {
+        return VoxyCommon.IS_MINE_IN_ABYSS ? (((int) Math.floor(x) >> 4) + 512) >> 10 : 0;
+    }
+
+    private static int portalSectorHeight(int sector) {
+        return VoxyCommon.IS_MINE_IN_ABYSS ? (16 + (256 - 32 - sector * 30)) * 16 : 0;
     }
 
     public NearTerrainCoverage getShadowTerrainCoverage() {

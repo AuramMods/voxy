@@ -10,6 +10,9 @@ import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
 import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.common.world.WorldEngine;
+import org.joml.FrustumIntersection;
+import org.joml.Matrix4f;
+import org.joml.Matrix4fc;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.ArrayList;
@@ -54,6 +57,7 @@ public final class DirectLodTerrain {
                                  int width, int height, float projection, float radius, float subdivision) {}
     private record PortalSignature(ViewSignature camera, int x, int y, int width, int height) {}
     private record PortalCamera(PortalSignature signature, LodDemandView view) {}
+    private record ShadowCamera(Matrix4fc lightSpace, LodDemandView view) {}
     private record Selection(LodDemandSet demand, LodTargetPlan plan, LongOpenHashSet keys) {}
     private record WarmPlan(Selection selection, long[] keys, LongOpenHashSet members) {}
     private enum Tile { WAITING, DRAWABLE, EMPTY, UNAVAILABLE, REMOVING }
@@ -77,6 +81,7 @@ public final class DirectLodTerrain {
     private ViewSignature signature;
     private LodDemandView mainView;
     private final Map<UUID, PortalCamera> portalCameras = new LinkedHashMap<>();
+    private final Map<Integer, ShadowCamera> shadowCameras = new LinkedHashMap<>();
     private boolean demandChanged;
     private long nextView;
 
@@ -177,12 +182,33 @@ public final class DirectLodTerrain {
         if (this.portalCameras.remove(path) != null) this.demandChanged = true;
     }
 
+    public void capturePortalShadow(int tile, Matrix4fc lightSpace, double x, double y, double z, float radius) {
+        var previous = this.shadowCameras.get(tile);
+        if (previous == null || !previous.lightSpace().equals(lightSpace) || previous.view().x() != x
+                || previous.view().y() != y || previous.view().z() != z || previous.view().radius() != radius) {
+            // An orthographic map has a distance-independent texel size. Request fine casters
+            // throughout its bounded volume, while the normal draw cover keeps ready coarse parents.
+            double detailScale = radius / LodDemandView.sectionSize(1);
+            var view = new LodDemandView(x, y, z, this.minY, this.maxY, radius, detailScale * detailScale,
+                    new FrustumIntersection(lightSpace));
+            this.shadowCameras.put(tile, new ShadowCamera(new Matrix4f(lightSpace), view));
+            this.demandChanged = true;
+        }
+        this.publishDemand(System.nanoTime());
+    }
+
+    public boolean forgetPortalShadow(int tile) {
+        if (this.shadowCameras.remove(tile) != null) this.demandChanged = true;
+        return this.shadowCameras.isEmpty();
+    }
+
     private void publishDemand(long now) {
         if (!this.demandChanged || now < this.nextView) return;
-        if (this.mainView == null && this.portalCameras.isEmpty()) return;
-        var views = new ArrayList<LodDemandView>(this.portalCameras.size() + 1);
+        if (this.mainView == null && this.portalCameras.isEmpty() && this.shadowCameras.isEmpty()) return;
+        var views = new ArrayList<LodDemandView>(this.portalCameras.size() + this.shadowCameras.size() + 1);
         if (this.mainView != null) views.add(this.mainView);
         this.portalCameras.values().forEach(camera -> views.add(camera.view()));
+        this.shadowCameras.values().forEach(camera -> views.add(camera.view()));
         this.demandChanged = false;
         this.nextView = now + VIEW_INTERVAL;
         this.requested = new LodDemandSet(List.copyOf(views), this.mainView != null);
