@@ -177,6 +177,7 @@ final class ServerLodGenerator {
     private boolean generationOn;
     private boolean foregroundBusy;
     private int ticketStartsPerTick = Integer.MAX_VALUE;
+    private int previousBackfillLimit = Integer.MAX_VALUE;
     private int ticketTimeouts;
     private String lastTicketTimeout;
 
@@ -190,7 +191,12 @@ final class ServerLodGenerator {
 
     void tick(boolean playersOnline, int limit) {
         List<ServerPlayer> players = playersOnline ? this.service.generationPlayers() : List.of();
-        boolean foregroundBusy = playersOnline && this.service.hasPendingPlayerChunks();
+        var server = this.service.server();
+        boolean hasPlayers = server.getPlayerCount() != 0;
+        boolean foregroundBusy = hasPlayers && this.service.hasPendingPlayerChunks();
+        // The integrated owner can opt into idle generation while still requesting real chunks.
+        boolean overBudget = hasPlayers && server.getAverageTickTime() > 50.0f;
+        limit = admissionLimit(limit, foregroundBusy, overBudget);
         boolean enabled = this.service.config().get(ServerVoxyConfig.GENERATE);
         var layers = TerrainLayers.create(this.service.config().get(ServerVoxyConfig.RADIUS),
                 this.service.config().get(ServerVoxyConfig.LAYERED_PRIORITY));
@@ -235,6 +241,9 @@ final class ServerLodGenerator {
             this.previousPremeshEligible = premeshEligible;
         }
         int backfillLimit = limit == 0 ? 0 : this.service.config().get(ServerVoxyConfig.PREMESH_JOBS);
+        backfillLimit = admissionLimit(backfillLimit, foregroundBusy, overBudget);
+        if (hasPlayers) backfillLimit = (int) Math.min(backfillLimit, Math.max(1L, 2L * this.previousBackfillLimit));
+        this.previousBackfillLimit = backfillLimit;
         var readyBackfills = new HashMap<Column, Lookup>();
         this.active.entrySet().removeIf(entry -> {
             var job = entry.getValue();
@@ -258,13 +267,13 @@ final class ServerLodGenerator {
 
         boolean useChunky = this.chunky != null && this.generationOn && this.service.config().get(ServerVoxyConfig.USE_CHUNKY);
         if (this.chunky != null) {
-            this.chunky.tick(useChunky, playersOnline || limit == 0,
+            this.chunky.tick(useChunky, playersOnline || limit == 0 || overBudget,
                     (key, count) -> this.countCompleted(key, DistantGenerationReport.Mode.CHUNKY, count));
         }
         boolean allowIdle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground));
         Anchor idle = null;
         Anchor chunkyAnchor = null;
-        if (!playersOnline && useChunky && limit > 0) {
+        if (!playersOnline && useChunky && limit > 0 && !overBudget) {
             var next = IdleTerrainScheduler.select(background, this::needsChunkyTerrain,
                     this::generateWithChunky,
                     anchor -> this.chunkyCompleted.add(anchor.scanKey()));
@@ -323,10 +332,15 @@ final class ServerLodGenerator {
         if (foregroundBusy) {
             this.ticketStartsPerTick = 0;
         } else {
-            this.ticketStartsPerTick = playersOnline
+            this.ticketStartsPerTick = hasPlayers
                     ? (int) Math.min(limit, Math.max(1L, this.ticketStartsPerTick * 2L)) : limit;
             this.issueTickets(ticketAnchors, visits, limit, this.ticketStartsPerTick);
         }
+    }
+
+    static int admissionLimit(int configured, boolean playerDemand, boolean overBudget) {
+        if (playerDemand) return 0;
+        return overBudget ? Math.min(1, configured) : configured;
     }
 
     private Set<Area> scanAreas(Set<Anchor> anchors, boolean layered) {
