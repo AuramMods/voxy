@@ -22,6 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class LocalLodTerrainTest {
@@ -74,7 +75,20 @@ class LocalLodTerrainTest {
                 }
                 player.close();
                 assertTrue(main.active());
+                // Terrain consumers may cache a section across the client dimension change.
+                var retiring = sameWorldPortal.world();
+                var borrowed = retiring.acquireIfExists(key);
                 sameWorldPortal.close();
+                try {
+                    assertFalse(retiring.isLive());
+                    assertThrows(IllegalStateException.class, () -> retiring.acquire(key));
+                    assertEquals(Mapper.airWithLight(0x20), borrowed.copyData()[0]);
+                } finally {
+                    borrowed.release();
+                }
+                assertEquals(0, retiring.getActiveSectionCount());
+                var retiredStorage = (LodSectionStorage) retiring.storage;
+                assertThrows(IllegalStateException.class, () -> retiredStorage.read(key));
                 assertFalse(subscriptions.containsKey(Level.OVERWORLD));
                 assertTrue(remote.active());
             }
