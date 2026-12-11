@@ -7,12 +7,10 @@ import me.cortex.voxy.commonImpl.VoxyCommon;
 import net.minecraft.core.SectionPos;
 import org.lwjgl.system.MemoryUtil;
 
-/** Embeddium section coverage for the opaque and translucent terrain handoffs. */
+/** Section coverage for one view. Its opaque and translucent draws share section ownership. */
 public final class NearTerrainCoverage {
     private LongOpenHashSet submitted = new LongOpenHashSet();
-    private LongOpenHashSet submittedTranslucent = new LongOpenHashSet();
-    private LongOpenHashSet translucentSections = new LongOpenHashSet();
-    private LongOpenHashSet opaqueSections = new LongOpenHashSet();
+    private LongOpenHashSet coveredSections = new LongOpenHashSet();
     private GlBuffer buffer = new GlBuffer(48);
     private boolean dirty = true;
     private long revision;
@@ -22,23 +20,17 @@ public final class NearTerrainCoverage {
     }
     public void beginSolidPass() {
         this.submitted.clear();
-        this.submittedTranslucent.clear();
     }
 
     /** Chunk renderer replacement invalidates the old draw list immediately. */
     public void invalidateDraws() {
         this.beginSolidPass();
-        this.dirty |= !this.opaqueSections.isEmpty() || !this.translucentSections.isEmpty();
-        this.opaqueSections.clear();
-        this.translucentSections.clear();
+        this.dirty |= !this.coveredSections.isEmpty();
+        this.coveredSections.clear();
     }
 
     public void submit(int x, int y, int z) {
         this.submitted.add(sectionKey(x, y, z));
-    }
-
-    public void submitTranslucent(int x, int y, int z) {
-        this.submittedTranslucent.add(sectionKey(x, y, z));
     }
 
     public boolean fullySubmitsTile(int x, int y, int z, int minY, int maxY) {
@@ -47,7 +39,7 @@ public final class NearTerrainCoverage {
             if ((sectionY + 1) * 16 <= minY || sectionY * 16 >= maxY) continue;
             for (int dz = 0; dz < 2; dz++) {
                 for (int dx = 0; dx < 2; dx++) {
-                    if (!this.opaqueSections.contains(sectionKey(x + dx, sectionY, z + dz))) return false;
+                    if (!this.coveredSections.contains(sectionKey(x + dx, sectionY, z + dz))) return false;
                 }
             }
         }
@@ -66,18 +58,11 @@ public final class NearTerrainCoverage {
     public void upload(Viewport<?> viewport, boolean enabled) {
         if (!enabled) {
             this.submitted.clear();
-            this.submittedTranslucent.clear();
         }
-        if (!this.opaqueSections.equals(this.submitted)) {
-            var previous = this.opaqueSections;
-            this.opaqueSections = this.submitted;
+        if (!this.coveredSections.equals(this.submitted)) {
+            var previous = this.coveredSections;
+            this.coveredSections = this.submitted;
             this.submitted = previous;
-            this.dirty = true;
-        }
-        if (!this.translucentSections.equals(this.submittedTranslucent)) {
-            var previous = this.translucentSections;
-            this.translucentSections = this.submittedTranslucent;
-            this.submittedTranslucent = previous;
             this.dirty = true;
         }
         if (this.dirty) {
@@ -88,7 +73,6 @@ public final class NearTerrainCoverage {
         this.bind(viewport);
         // Never let a pass reuse a collection from a frame where no near draw ran.
         this.submitted.clear();
-        this.submittedTranslucent.clear();
     }
 
     public void bind(Viewport<?> viewport) {
@@ -96,9 +80,8 @@ public final class NearTerrainCoverage {
     }
 
     private void upload() {
-        int slots = tableSize(this.opaqueSections.size());
-        int translucentSlots = this.translucentSections.isEmpty() ? 0 : tableSize(this.translucentSections.size());
-        long bytes = (slots + translucentSlots + 1L) * 16;
+        int slots = tableSize(this.coveredSections.size());
+        long bytes = (slots + 1L) * 16;
         if (bytes > this.buffer.size()) {
             this.buffer.free();
             this.buffer = new GlBuffer(bytes);
@@ -106,16 +89,10 @@ public final class NearTerrainCoverage {
         long header = UploadStream.INSTANCE.upload(this.buffer, 0, bytes);
         MemoryUtil.memSet(header, 0, bytes);
         MemoryUtil.memPutInt(header, slots - 1);
-        MemoryUtil.memPutInt(header + 8, translucentSlots);
         long ptr = header + 16;
-        var opaque = this.opaqueSections.iterator();
-        while (opaque.hasNext()) {
-            writeSection(ptr, slots - 1, opaque.nextLong());
-        }
-        long translucentPtr = ptr + slots * 16L;
-        var translucent = this.translucentSections.iterator();
-        while (translucent.hasNext()) {
-            writeSection(translucentPtr, translucentSlots - 1, translucent.nextLong());
+        var sections = this.coveredSections.iterator();
+        while (sections.hasNext()) {
+            writeSection(ptr, slots - 1, sections.nextLong());
         }
         UploadStream.INSTANCE.commit();
     }
