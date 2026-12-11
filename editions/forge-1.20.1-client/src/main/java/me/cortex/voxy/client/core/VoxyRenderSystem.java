@@ -506,7 +506,7 @@ public class VoxyRenderSystem {
         if (this.portalTranslucentCoverage == null) this.portalTranslucentCoverage = new NearTerrainCoverage();
         if (this.portalTranslucentSections != nearSections) {
             for (long section : nearSections) {
-                this.portalTranslucentCoverage.submitTranslucent(
+                this.portalTranslucentCoverage.submit(
                         SectionPos.x(section), SectionPos.y(section), SectionPos.z(section));
             }
             this.portalTranslucentCoverage.upload(viewport, true);

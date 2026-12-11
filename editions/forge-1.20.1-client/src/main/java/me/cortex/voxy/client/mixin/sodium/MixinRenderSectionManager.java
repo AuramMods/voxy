@@ -4,14 +4,19 @@ import me.cortex.voxy.client.ICheekyClientChunkCache;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
+import me.cortex.voxy.client.core.util.IrisUtil;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import me.jellysquid.mods.sodium.client.gl.device.CommandList;
+import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSection;
 import me.jellysquid.mods.sodium.client.render.chunk.RenderSectionManager;
 import me.jellysquid.mods.sodium.client.render.chunk.compile.executor.ChunkBuilder;
 import me.jellysquid.mods.sodium.client.render.chunk.data.BuiltSectionInfo;
 import me.jellysquid.mods.sodium.client.render.chunk.map.ChunkTrackerHolder;
+import me.jellysquid.mods.sodium.client.render.chunk.occlusion.OcclusionCuller;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.DefaultTerrainRenderPasses;
+import me.jellysquid.mods.sodium.client.render.chunk.terrain.TerrainRenderPass;
 //? if 1.21.1
 //import me.jellysquid.mods.sodium.client.render.chunk.translucent_sorting.SortBehavior;
 import net.minecraft.client.multiplayer.ClientLevel;
@@ -25,14 +30,50 @@ import org.spongepowered.asm.mixin.Shadow;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
+import org.spongepowered.asm.mixin.injection.ModifyArg;
 import org.spongepowered.asm.mixin.injection.Redirect;
 import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+
+import java.util.ArrayList;
 
 @Mixin(value = RenderSectionManager.class, remap = false)
 public class MixinRenderSectionManager {
     @Shadow(aliases = "world") @Final private ClientLevel level;
 
     @Shadow @Final private ChunkBuilder builder;
+
+    // Keep the main view's selection for as long as Embeddium reuses its render list.
+    @Unique private final ArrayList<RenderSection> voxy$visibleBuiltSections = new ArrayList<>();
+
+    @Inject(method = "resetRenderLists", at = @At("HEAD"))
+    private void voxy$clearVisibleSections(CallbackInfo ci) {
+        if (!IrisUtil.irisShadowActive()) this.voxy$visibleBuiltSections.clear();
+    }
+
+    @ModifyArg(method = "createTerrainRenderList", index = 0, at = @At(value = "INVOKE", target =
+            "Lme/jellysquid/mods/sodium/client/render/chunk/occlusion/OcclusionCuller;findVisible(Lme/jellysquid/mods/sodium/client/render/chunk/occlusion/OcclusionCuller$Visitor;Lme/jellysquid/mods/sodium/client/render/viewport/Viewport;FZI)V"))
+    private OcclusionCuller.Visitor voxy$collectVisibleSections(OcclusionCuller.Visitor collector) {
+        if (IrisUtil.irisShadowActive()) return collector;
+        return (section, visible) -> {
+            collector.visit(section, visible);
+            // An empty build owns its air just as a mesh owns its blocks.
+            if (visible && section.isBuilt()) this.voxy$visibleBuiltSections.add(section);
+        };
+    }
+
+    @Inject(method = "renderLayer", at = @At("HEAD"))
+    private void voxy$submitVisibleSections(ChunkRenderMatrices matrices, TerrainRenderPass pass,
+                                            double x, double y, double z, CallbackInfo ci) {
+        if (pass != DefaultTerrainRenderPasses.SOLID || IrisUtil.irisShadowActive()) return;
+        var renderer = ((IGetVoxyRenderSystem) this.level.levelRenderer).voxy$getRenderSystem();
+        if (renderer == null) return;
+        var coverage = renderer.nearTerrainCoverage;
+        coverage.beginSolidPass();
+        for (var section : this.voxy$visibleBuiltSections) {
+            // Unloading clears the build even if the camera's render list was reused.
+            if (section.isBuilt()) coverage.submit(section.getChunkX(), section.getChunkY(), section.getChunkZ());
+        }
+    }
 
     @Inject(method = "<init>", at = @At("TAIL"))
     private void voxy$resetChunkTracker(

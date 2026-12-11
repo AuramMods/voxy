@@ -12,7 +12,7 @@ in vec2 UV;
 
 void main() {
     float vanillaDepth = texture(depthTex, UV * scaleFactor).r;
-    if (abs(vanillaDepth - FAR) < 1e-5) discard;
+    if (vanillaDepth == FAR) discard;
     gl_FragDepth = NEAR;
     if (matchNearTerrain) {
         // Test uncovered LOD sections against the depth actually drawn by nearby geometry.

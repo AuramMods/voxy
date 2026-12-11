@@ -233,27 +233,18 @@ ivec3 fragmentBlock() {
     return ivec3(floor(inside)) + baseSectionPos * 32;
 }
 
-int lookupNearSection(ivec3 section, uint mask, uint offset) {
+bool hasNearSection() {
+    ivec3 section = fragmentBlock() >> 4;
+    uint mask = nearTerrainHeader.x;
     uint slot = (uint(section.x) * 73856093u ^ uint(section.y) * 19349663u ^ uint(section.z) * 83492791u) & mask;
     for (uint probes = 0u; probes <= mask; probes++) {
-        ivec4 entry = nearTerrainSections[offset + slot];
-        if (entry.w == 0) return 0;
-        if (all(equal(entry.xyz, section))) return entry.w;
+        ivec4 entry = nearTerrainSections[slot];
+        if (entry.w == 0) return false;
+        if (all(equal(entry.xyz, section))) return true;
         slot = (slot + 1u) & mask;
     }
-    return 0;
+    return false;
 }
-
-int nearSectionState() {
-    return lookupNearSection(fragmentBlock() >> 4, nearTerrainHeader.x, 0u);
-}
-
-#ifdef TRANSLUCENT
-bool hasNearTranslucentSection() {
-    uint slots = nearTerrainHeader.z;
-    return slots != 0u && lookupNearSection(fragmentBlock() >> 4, slots - 1u, nearTerrainHeader.x + 1u) != 0;
-}
-#endif
 
 bool hasDedicatedTrack() {
     if (trackReplacement.x < 0.5 || ((interData.w >> 15u) & 1u) == 0u) return false;
@@ -389,16 +380,13 @@ void main() {
     if ((interData.x & (1u << 7u)) != 0u && getFace() != faceTowardViewer(getFace())) discard;
     #endif
 
+    if (hasNearSection()) discard;
     #ifdef VOXY_SHADOW_PASS
-    if (nearSectionState() != 0) discard;
     #ifdef VOXY_SHADOW_BOUNDS
     if (shadowTileResolution != 0
             && dirtyShadowTiles[shadowTileIndex(ivec2(gl_FragCoord.xy), shadowTileResolution)] == 0u) discard;
     #endif
-    #else
-    #ifdef TRANSLUCENT
-    if (hasNearTranslucentSection()) discard;
-    #ifdef VOXY_WATER_DEPTH_TEST
+    #elif defined(TRANSLUCENT) && defined(VOXY_WATER_DEPTH_TEST)
     #ifdef VOXY_PORTAL_TRANSLUCENCY
     if (owner == 0u)
     #endif
@@ -406,12 +394,6 @@ void main() {
         float nearDepth = texelFetch(nearOpaqueDepthTex, ivec2(gl_FragCoord.xy), 0).r;
         if (!voxy_inFrontOfNearDepth(nearDepth)) discard;
     }
-    #endif
-    #else
-    if (nearSectionState() != 0) discard;
-    #endif
-
-
     #endif
 
     vec2 texPos = baseUV + clamp(localUV, 0.5 / faceSize, 1.0 - 0.5 / faceSize) * faceScale;
