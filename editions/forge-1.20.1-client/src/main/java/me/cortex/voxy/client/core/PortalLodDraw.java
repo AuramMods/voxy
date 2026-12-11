@@ -13,7 +13,34 @@ import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 /** Render-thread inputs for a single Optics aperture in the main Bliss G-buffer. */
 public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int entryDepth, int owner, int stamp, int query,
                             int x, int y, int width, int height, int targetWidth, int targetHeight,
-                            Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
+                            Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection,
+                            Capture capture) {
+    public record Capture(int framebuffer, int nearDepth, int width, int height) {}
+
+    public PortalLodDraw(int framebuffer, int owners, int nearDepth, int entryDepth, int owner, int stamp, int query,
+                         int x, int y, int width, int height, int targetWidth, int targetHeight,
+                         Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
+        this(framebuffer, owners, nearDepth, entryDepth, owner, stamp, query, x, y, width, height, targetWidth,
+                targetHeight, nearClip, toSource, exitPlane, cullingProjection, null);
+    }
+
+    PortalLodDraw captured(Capture crop) {
+        return new PortalLodDraw(crop.framebuffer(), owners, crop.nearDepth(), entryDepth, owner, stamp, query,
+                x, y, width, height, targetWidth, targetHeight, nearClip, toSource, exitPlane, cullingProjection, crop);
+    }
+
+    void bindOpaqueViewport() {
+        if (capture == null) {
+            glViewport(0, 0, targetWidth, targetHeight);
+            glScissor(x, y, width, height);
+        } else {
+            float rx = (float) capture.width() / width;
+            float ry = (float) capture.height() / height;
+            org.lwjgl.opengl.GL41C.glViewportIndexedf(0, -x * rx, -y * ry, targetWidth * rx, targetHeight * ry);
+            glScissor(0, 0, capture.width(), capture.height());
+        }
+    }
+
     public TraversalBounds traversalBounds() {
         // A few conservative pixels keep the cull frustum stable through subpixel jitter.
         return new TraversalBounds(Math.max(0, (x - 2) & ~7), Math.max(0, (y - 2) & ~7),
@@ -39,6 +66,11 @@ public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int entr
     public void bind(Shader shader, int portalId, int opaqueDepth) {
         int program = shader.id();
         glUniform1ui(portalId, owner);
+        int crop = glGetUniformLocation(program, "voxyPortalCrop");
+        if (crop >= 0) {
+            if (capture == null) glUniform4f(crop, 0, 0, 0, 0);
+            else glUniform4f(crop, x, y, (float) width / capture.width(), (float) height / capture.height());
+        }
         glUniform1f(glGetUniformLocation(program, "voxyPortalStamp"), stamp);
         glBindTextureUnit(4, owners);
         glBindSampler(4, 0);

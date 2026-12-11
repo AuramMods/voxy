@@ -63,6 +63,31 @@ public final class PortalLodRenderer implements AutoCloseable {
                       Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
                       Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
                       int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query, int entryDepth) {
+        return draw(path, dimension, minY, maxY, frame, stamp, projection, cullingProjection, view, eyeX, eyeY, eyeZ,
+                nearClip, toSource, exitPlane, bounds, targetWidth, targetHeight, owners, nearDepth, owner, query, entryDepth, null, null);
+    }
+
+    /**
+     * Draw opaque LODs into the caller's cropped G-buffer. Attachments 0..2 contain Bliss materials and 4 receives
+     * RG32F distance/stamp. The caller owns the LOD depth attachment and supplies near depth in capture texels.
+     * On submission, resolve receives the full-size portal framebuffer (including its distance attachment).
+     * Traversal and the later translucent list retain the original view projection and output coordinates.
+     */
+    public int renderCropped(UUID path, ResourceLocation dimension, int minY, int maxY, int frame, int stamp,
+                             Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
+                             Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
+                             int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query, int entryDepth,
+                             int captureFramebuffer, int captureNearDepth, int captureWidth, int captureHeight, java.util.function.IntConsumer resolve) {
+        return draw(path, dimension, minY, maxY, frame, stamp, projection, cullingProjection, view, eyeX, eyeY, eyeZ,
+                nearClip, toSource, exitPlane, bounds, targetWidth, targetHeight, owners, nearDepth, owner, query, entryDepth,
+                new PortalLodDraw.Capture(captureFramebuffer, captureNearDepth, captureWidth, captureHeight), resolve);
+    }
+
+    private int draw(UUID path, ResourceLocation dimension, int minY, int maxY, int frame, int stamp,
+                     Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
+                     Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
+                     int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query, int entryDepth,
+                     PortalLodDraw.Capture capture, java.util.function.IntConsumer resolve) {
         var shaderData = RenderPipelineFactory.currentShaderData();
         var game = Minecraft.getInstance();
         if (shaderData == null || !shaderData.opaqueFragPatch().contains("voxyPortalId") || game.level == null
@@ -80,10 +105,12 @@ public final class PortalLodRenderer implements AutoCloseable {
             float configuredRadius = VoxyConfig.CONFIG.getLodRenderDistanceBlocks();
             float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
                     : Math.min(configuredRadius, destination.radius());
-            boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ, radius);
+            var opaque = capture == null ? draw : draw.captured(capture);
+            boolean submitted = renderer.renderPortal(path, opaque, frame, projection, view, eyeX, eyeY, eyeZ, radius);
             this.views.put(path, new UsedView(renderer, frame, submitted ? draw : null));
+            if (submitted && resolve != null) resolve.accept(framebuffer);
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
-                probe(dimension, draw, projection, renderer.portalListBuilds(path));
+                probe(dimension, opaque, projection, renderer.portalListBuilds(path));
             }
             return submitted ? distance : 0;
         }
@@ -98,10 +125,21 @@ public final class PortalLodRenderer implements AutoCloseable {
     /** Reuses the draw list of this frame's opaque destination view after ownership has settled. */
     public void renderTranslucent(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
                                   float depthProjection, long[] nearSections) {
+        renderTranslucentCropped(path, frame, target, opaqueDepth, lodDistances, contexts, depthProjection, nearSections, 0, 0);
+    }
+
+    /** Draws this frame's translucent list against the resolved full-size scene into a cropped optical buffer. */
+    public void renderTranslucentCropped(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
+                                         float depthProjection, long[] nearSections, int width, int height) {
         var view = views.get(path);
         if (view == null || view.frame() != frame || view.draw() == null) return;
         try (var state = new DrawState()) {
-            view.renderer().renderPortalTranslucent(path, view.draw(), target, opaqueDepth, lodDistances,
+            var draw = view.draw();
+            if (width > 0 && height > 0) {
+                draw = draw.captured(new PortalLodDraw.Capture(target, opaqueDepth, width, height));
+                draw.bindOpaqueViewport();
+            }
+            view.renderer().renderPortalTranslucent(path, draw, target, opaqueDepth, lodDistances,
                     contexts, depthProjection, nearSections);
         }
     }
@@ -177,7 +215,8 @@ public final class PortalLodRenderer implements AutoCloseable {
             glReadPixels(x, y, 1, 1, GL_RG, GL_FLOAT, sample);
             Logger.info("Optics Voxy portal probe " + dimension + " distance="
                     + (sample.get(1) == draw.stamp() ? sample.get(0) : 0.0f) + " gl=" + glGetError()
-                    + " listBuilds=" + listBuilds);
+                    + " listBuilds=" + listBuilds
+                    + (draw.capture() == null ? " direct" : " captured=" + draw.capture().width() + "x" + draw.capture().height()));
         } finally {
             glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
         }

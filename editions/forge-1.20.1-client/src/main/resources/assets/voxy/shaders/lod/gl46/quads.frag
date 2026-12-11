@@ -278,6 +278,7 @@ layout(binding = 4) uniform usampler2D voxyPortalOwners;
 layout(binding = 5) uniform sampler2D voxyPortalNearDepth;
 layout(binding = 6) uniform sampler2D voxyPortalEntryDepth;
 uniform bool voxyPortalClipToSurface;
+uniform vec4 voxyPortalCrop; // xy = original bounds origin, zw = original pixels per capture texel
 uniform float voxyPortalStamp;
 uniform mat4 voxyPortalNearClip;
 uniform vec4 voxyPortalExitPlane;
@@ -291,13 +292,25 @@ float voxyPortalSegmentEnd(uint owner, uint winner, vec3 position, float distanc
 bool voxyPortalAncestorSurface;
 #endif
 #else
-layout(location = 4) out vec2 voxyPortalDistance;
+layout(location = 4) out vec3 voxyPortalDistance;
 #endif
 uint voxyPortalOwner();
 
+#define VOXY_PORTAL_CROP_COORDS
+ivec2 voxyPortalSourcePixel() {
+    return voxyPortalCrop.z > 0.0 ? ivec2(voxyPortalCrop.xy + gl_FragCoord.xy * voxyPortalCrop.zw) : ivec2(gl_FragCoord.xy);
+}
+
 void testPortalSurface(uint owner) {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    uint winner = texelFetch(voxyPortalOwners, pixel, 0).r;
+    bool captured = voxyPortalCrop.z > 0.0;
+    ivec2 sourcePixel = voxyPortalSourcePixel();
+#ifdef TRANSLUCENT
+    pixel = sourcePixel; // Resolved depths, parent ownership and LOD stamps are in main viewport coordinates.
+    uint winner = texelFetch(voxyPortalOwners, sourcePixel, 0).r;
+#else
+    uint winner = captured ? owner : texelFetch(voxyPortalOwners, sourcePixel, 0).r;
+#endif
     vec3 position = trackLocalPosition - cameraSubPos;
     if (dot(voxyPortalExitPlane, vec4(position, 1.0)) > 0.0001) discard;
 #if defined(TRANSLUCENT) && defined(VOXY_PORTAL_ANCESTORS)
@@ -313,7 +326,7 @@ void testPortalSurface(uint owner) {
 #endif
     vec4 nearClip = voxyPortalNearClip * vec4(position, 1.0);
     float z = nearClip.z / nearClip.w * 0.5 + 0.5;
-    if (voxyPortalClipToSurface && z <= texelFetch(voxyPortalEntryDepth, pixel, 0).r + 2.0 / 16777215.0) discard;
+    if (voxyPortalClipToSurface && z <= texelFetch(voxyPortalEntryDepth, sourcePixel, 0).r + 2.0 / 16777215.0) discard;
     float nearSurface = texelFetch(voxyPortalNearDepth, pixel, 0).r;
     if (nearSurface < 1.0 && z >= nearSurface - 0.0000002) discard;
 #ifdef TRANSLUCENT
@@ -321,7 +334,7 @@ void testPortalSurface(uint owner) {
     voxyPortalOpaqueDistance = lod.y == voxyPortalStamp ? lod.x : 0.0;
     if (voxyPortalOpaqueDistance > 0.0 && length(position) >= voxyPortalOpaqueDistance) discard;
 #else
-    voxyPortalDistance = vec2(length(position), voxyPortalStamp);
+    voxyPortalDistance = vec3(length(position), voxyPortalStamp, z);
 #endif
 }
 #endif
