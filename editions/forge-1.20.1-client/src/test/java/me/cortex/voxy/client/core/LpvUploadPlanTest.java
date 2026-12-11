@@ -57,6 +57,17 @@ class LpvUploadPlanTest {
         }
     }
 
+    @Test
+    void touchingBrickRowsAndSlabsUseOneUpload() {
+        var before = ShortBuffer.allocate(SIDE * SIDE * SIDE);
+        var after = ShortBuffer.allocate(before.capacity());
+        for (int z : new int[]{0, 16}) {
+            for (int y : new int[]{0, 16}) after.put(index(2, y, z), (short) 1);
+        }
+        var plan = LpvUploadPlan.compare(SIDE, 0, 0, 0, before, after);
+        assertEquals(java.util.List.of(new LpvUploadPlan.Box(0, 0, 0, 16, 32, 32)), plan.uploads());
+    }
+
     private static void copy(ShortBuffer target, ShortBuffer source, LpvUploadPlan.Box box, int dx, int dy, int dz) {
         for (int z = box.z(); z < box.z() + box.depth(); z++) {
             for (int y = box.y(); y < box.y() + box.height(); y++) {
