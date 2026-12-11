@@ -155,7 +155,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             String vertex = ShaderLoader.parse("voxy:lod/gl46/quads3.vert");
             if (shadowPosition != null) {
-                this.shadowShader = this.buildShadowShader(vertex, shadowPosition, this.shadowBoundsPatch != null)
+                this.shadowShader = this.buildShadowShader(vertex, shadowPosition, this.shadowBoundsPatch != null,
+                                !Boolean.getBoolean("voxy.debug.disableExactShadowDepth"))
                         .name("Voxy sunlight casters");
             } else {
                 this.shadowShader = null;
@@ -557,20 +558,24 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     public void renderPortalShadowCasters(MDICViewport viewport) {
         if (this.portalShadowShader == null) {
             this.portalShadowShader = this.buildShadowShader(ShaderLoader.parse("voxy:lod/gl46/quads3.vert"),
-                    "vec4 voxyShadowPosition(vec4 position) { return position; }", false)
+                    "vec4 voxyShadowPosition(vec4 position) { return position; }", false, false)
                     .name("Voxy portal sunlight casters");
         }
         this.renderShadowCasters(viewport, this.portalShadowShader, true);
     }
 
-    private Shader buildShadowShader(String vertex, String transform, boolean shadowBounds) {
+    /** With exactDepth the fragment shader also gets the pack's transform, to place each caster fragment where
+     * the pack's nonlinear warp actually puts that point of the quad (see quads.frag). */
+    private Shader buildShadowShader(String vertex, String transform, boolean shadowBounds, boolean exactDepth) {
+        String fragment = ShaderLoader.parse("voxy:lod/gl46/quads.frag");
         var builder = Shader.make()
                 .apply(this.properties::apply)
                 .define("VOXY_SHADOW_PASS")
                 .defineIf("VOXY_DIRECT_TARGETS", this.pipeline.getDirectTerrain() != null)
                 .defineIf("VOXY_SHADOW_BOUNDS", shadowBounds)
+                .defineIf("VOXY_SHADOW_EXACT_DEPTH", exactDepth)
                 .addSource(ShaderType.VERTEX, vertex + "\n" + transform)
-                .add(ShaderType.FRAGMENT, "voxy:lod/gl46/quads.frag");
+                .addSource(ShaderType.FRAGMENT, exactDepth ? fragment + "\n" + transform : fragment);
         addDirectionalFaceTint(builder, Minecraft.getInstance().level);
         return builder.compile();
     }

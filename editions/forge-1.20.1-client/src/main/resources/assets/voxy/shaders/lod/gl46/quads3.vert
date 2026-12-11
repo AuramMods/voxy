@@ -58,6 +58,11 @@ uniform uint voxyPortalId;
 #ifdef VOXY_SHADOW_PASS
 vec4 voxyShadowPosition(vec4 position);
 #endif
+#ifdef VOXY_SHADOW_EXACT_DEPTH
+// Shadow clip position before and after the pack's warp, for quads.frag to correct the interpolation.
+layout(location = 6) noperspective out vec3 shadowLinearPosition;
+layout(location = 8) noperspective out vec3 shadowWarpedPosition;
+#endif
 
 //TODO: add a mechanism so that some quads can ignore backface culling
 // this would help alot with stuff like crops as they would look kinda weird i think,
@@ -92,7 +97,13 @@ void main() {
     #endif
     (getQuadCornerPos(quad, cornerId));
     #ifdef VOXY_SHADOW_PASS
+        #ifdef VOXY_SHADOW_EXACT_DEPTH
+        shadowLinearPosition = gl_Position.xyz / gl_Position.w;
+        #endif
         gl_Position = voxyShadowPosition(gl_Position);
+        #ifdef VOXY_SHADOW_EXACT_DEPTH
+        shadowWarpedPosition = gl_Position.xyz / gl_Position.w;
+        #endif
     #endif
 
 

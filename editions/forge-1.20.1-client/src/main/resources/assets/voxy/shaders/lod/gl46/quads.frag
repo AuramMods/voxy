@@ -37,6 +37,66 @@ layout(binding = 2, std430) readonly buffer TrackReplacementBlocks { ivec4 repla
 layout(location = 7) in flat uint quadDebug;
 #endif
 
+#ifdef VOXY_SHADOW_EXACT_DEPTH
+layout(location = 6) noperspective in vec3 shadowLinearPosition;
+layout(location = 8) noperspective in vec3 shadowWarpedPosition;
+vec4 voxyShadowPosition(vec4 position);
+
+vec2 voxyWarpShadow(vec2 position, vec2 base, vec2 depthSlope) {
+    vec4 warped = voxyShadowPosition(vec4(position, shadowLinearPosition.z + dot(depthSlope, position - base), 1.0));
+    return warped.xy / warped.w;
+}
+
+// The pack warps shadow clip space at each vertex, but the rasterizer interpolates linearly between the
+// warped corners. A merged LOD quad spans many blocks, so the middle of it lands at the wrong depth and
+// position, worst near the player where the warp is strongest. Find the point of this fragment's plane
+// that the warp sends to this texel and return how far, in pixels, the interpolants must move to reach it.
+vec2 voxyShadowScreenCorrection() {
+    mat2 linearPerPixel = mat2(dFdx(shadowLinearPosition.xy), dFdy(shadowLinearPosition.xy));
+    vec2 depthPerPixel = vec2(dFdx(shadowLinearPosition.z), dFdy(shadowLinearPosition.z));
+    if (!(abs(determinant(linearPerPixel)) > 1.0e-20)) return vec2(0.0);
+    mat2 pixelPerLinear = inverse(linearPerPixel);
+    vec2 depthSlope = depthPerPixel * pixelPerLinear;
+    vec2 base = shadowLinearPosition.xy;
+    vec2 target = shadowWarpedPosition.xy;
+
+    // Shadow warps scale points about the shadow origin, so the scale at the interpolated point is a close
+    // first guess. Damped Newton steps refine it; a step that does not reduce the error is halved.
+    vec2 position = base;
+    float warpedLength = length(voxyWarpShadow(base, base, depthSlope));
+    if (warpedLength > 1.0e-9) position = target * (length(base) / warpedLength);
+    vec2 error = voxyWarpShadow(position, base, depthSlope) - target;
+    const float probe = 1.0 / 8192.0;
+    for (int i = 0; i < 5; i++) {
+        vec2 alongX = voxyWarpShadow(position + vec2(probe, 0.0), base, depthSlope) - target - error;
+        vec2 alongY = voxyWarpShadow(position + vec2(0.0, probe), base, depthSlope) - target - error;
+        mat2 jacobian = mat2(alongX, alongY) / probe;
+        if (!(abs(determinant(jacobian)) > 1.0e-12)) break;
+        vec2 newtonStep = inverse(jacobian) * error;
+        bool improved = false;
+        for (int attempt = 0; attempt < 3 && !improved; attempt++) {
+            vec2 candidate = position - newtonStep;
+            vec2 candidateError = voxyWarpShadow(candidate, base, depthSlope) - target;
+            if (dot(candidateError, candidateError) < dot(error, error)) {
+                position = candidate;
+                error = candidateError;
+                improved = true;
+            }
+            newtonStep *= 0.5;
+        }
+        if (!improved) break;
+    }
+    vec2 pixels = pixelPerLinear * (position - base);
+    // A solve that went wrong must not throw the caster across the map.
+    return all(lessThan(abs(pixels), vec2(4096.0))) ? pixels : vec2(0.0);
+}
+#endif
+
+vec3 fragTrackLocalPosition;
+#ifdef VOXY_DIRECT_TARGETS
+vec3 fragCoverLocalPosition;
+#endif
+
 
 #ifndef PATCHED_SHADER
 #if defined VOXY_SHADOW_PASS && defined VOXY_SHADOW_BOUNDS
@@ -227,7 +287,7 @@ vec4 computeColour(vec2 texturePos, vec4 colour) {
 
 ivec3 fragmentBlock() {
     uint face = getFace();
-    vec3 inside = trackLocalPosition;
+    vec3 inside = fragTrackLocalPosition;
     uint axis = face < 2u ? 1u : (face < 4u ? 2u : 0u);
     inside[axis] += (face & 1u) == 0u ? 0.001 : -0.001;
     return ivec3(floor(inside)) + baseSectionPos * 32;
@@ -301,7 +361,7 @@ void testPortalSurface(uint owner) {
 #else
     uint winner = captured ? owner : texelFetch(voxyPortalOwners, sourcePixel, 0).r;
 #endif
-    vec3 position = trackLocalPosition - cameraSubPos;
+    vec3 position = fragTrackLocalPosition - cameraSubPos;
     if (dot(voxyPortalExitPlane, vec4(position, 1.0)) > 0.0001) discard;
 #if defined(TRANSLUCENT) && defined(VOXY_PORTAL_ANCESTORS)
     voxyPortalAncestorSurface = winner != owner;
@@ -330,6 +390,23 @@ void testPortalSurface(uint owner) {
 #endif
 
 void main() {
+    fragTrackLocalPosition = trackLocalPosition;
+    #ifdef VOXY_DIRECT_TARGETS
+    fragCoverLocalPosition = coverLocalPosition;
+    #endif
+    #ifdef VOXY_SHADOW_EXACT_DEPTH
+    // Every interpolant is affine across the triangle, so moving them all by the same pixel offset
+    // reaches the solved point exactly.
+    vec2 shadowShift = voxyShadowScreenCorrection();
+    fragTrackLocalPosition += dFdx(trackLocalPosition) * shadowShift.x + dFdy(trackLocalPosition) * shadowShift.y;
+    #ifdef VOXY_DIRECT_TARGETS
+    fragCoverLocalPosition += dFdx(coverLocalPosition) * shadowShift.x + dFdy(coverLocalPosition) * shadowShift.y;
+    #endif
+    #ifndef USE_NV_BARRY
+    vec2 shadowUvShift = dFdx(uv) * shadowShift.x + dFdy(uv) * shadowShift.y;
+    #endif
+    gl_FragDepth = gl_FragCoord.z + dFdx(gl_FragCoord.z) * shadowShift.x + dFdy(gl_FragCoord.z) * shadowShift.y;
+    #endif
 #if defined(PATCHED_SHADER) && ((defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)) || defined(VOXY_PORTAL_TRANSLUCENCY))
     uint owner = voxyPortalOwner();
     if (owner != 0u) testPortalSurface(owner);
@@ -348,7 +425,11 @@ void main() {
     #endif
 
     uint leafHash = 0u;
+    #if defined(VOXY_SHADOW_EXACT_DEPTH) && !defined(USE_NV_BARRY)
+    vec2 localUV = modf(uv + shadowUvShift, tile);
+    #else
     vec2 localUV = modf(uv, tile);
+    #endif
     if (useBalancedLeafCutout()) {
         localUV = varyBalancedLeafUV(localUV, tile, leafHash);
     }
@@ -363,7 +444,7 @@ void main() {
     if (coverMask.x < 0) discard;
     if (coverMask.x > 0) {
         uint face = getFace();
-        vec3 inside = coverLocalPosition;
+        vec3 inside = fragCoverLocalPosition;
         uint axis = face < 2u ? 1u : (face < 4u ? 2u : 0u);
         inside[axis] += (face & 1u) == 0u ? 0.001 : -0.001;
         int side = coverMask.y;
@@ -434,7 +515,7 @@ void main() {
     }
 
     if (streamedTerrainRadiusSquared > 0.0) {
-        vec2 offset = trackLocalPosition.xz - cameraSubPos.xz;
+        vec2 offset = fragTrackLocalPosition.xz - cameraSubPos.xz;
         if (dot(offset, offset) > streamedTerrainRadiusSquared) discard;
     }
 
@@ -507,7 +588,7 @@ void main() {
     if (owner != 0u) {
         voxy_emitPortalTranslucent(
             VoxyFragmentParameters(colour, tile, texPos, getFace(), modelId, getLightmapUv(interData.y), tint, model.customId),
-            owner, trackLocalPosition - cameraSubPos, voxyPortalOpaqueDistance);
+            owner, fragTrackLocalPosition - cameraSubPos, voxyPortalOpaqueDistance);
         return;
     }
     #endif
