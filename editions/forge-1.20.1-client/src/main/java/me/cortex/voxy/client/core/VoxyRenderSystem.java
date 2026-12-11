@@ -389,8 +389,21 @@ public class VoxyRenderSystem {
         {//Apply render scaling factor
             var factor = this.pipeline.getRenderScalingFactor();
             if (factor != null) {
-                width = (int) (width*factor[0]);
-                height = (int) (height*factor[1]);
+                float scaledWidth = width * factor[0];
+                float scaledHeight = height * factor[1];
+                if (this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.usesViewportDimensions()
+                        && width > 0 && height > 0) {
+                    width = Math.max(1, (int) Math.ceil(scaledWidth - 0.5f));
+                    height = Math.max(1, (int) Math.ceil(scaledHeight - 0.5f));
+                    // Bliss scales clip coordinates around the lower-left framebuffer corner.
+                    // Map that fractional extent into our integer viewport at the same pixel centers.
+                    float xScale = scaledWidth / width;
+                    float yScale = scaledHeight / height;
+                    voxyProjection.scaleLocal(xScale, yScale, 1).translateLocal(xScale - 1, yScale - 1, 0);
+                } else {
+                    width = (int) scaledWidth;
+                    height = (int) scaledHeight;
+                }
             }
         }
         if (width <= 0 || height <= 0) {
