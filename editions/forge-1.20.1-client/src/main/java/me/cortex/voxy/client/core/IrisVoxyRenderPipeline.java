@@ -31,6 +31,8 @@ import static org.lwjgl.opengl.GL43C.glCopyImageSubData;
 import static org.lwjgl.opengl.GL45C.*;
 
 public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
+    // Units 0..6 are renderer inputs, including the optional portal surface depth on unit 6.
+    private static final int PACK_SAMPLER_BASE = 7;
     private final IrisVoxyRenderPipelineData data;
     private final FullscreenBlit depthBlit;
     public final DepthFramebuffer fbTranslucent;
@@ -230,7 +232,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             this.data.getSsboSet().bindingFunction().accept(10);
         }
         if (this.data.getImageSet() != null) {
-            this.data.getImageSet().bindingFunction().accept(6);
+            this.data.getImageSet().bindingFunction().accept(PACK_SAMPLER_BASE);
         }
     }
     @Override
@@ -290,7 +292,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         }
 
         if (this.data.getImageSet() != null) {
-            builder.append("#define BASE_SAMPLER_BINDING_INDEX 6\n");//TODO: DONT RANDOMLY MAKE THIS 6
+            builder.append("#define BASE_SAMPLER_BINDING_INDEX ").append(PACK_SAMPLER_BASE).append('\n');
             builder.append(this.data.getImageSet().layout()).append("\n\n");
         }
 

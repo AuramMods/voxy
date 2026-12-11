@@ -54,6 +54,15 @@ public final class PortalLodRenderer implements AutoCloseable {
                       Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
                       Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
                       int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query) {
+        return render(path, dimension, minY, maxY, frame, stamp, projection, cullingProjection, view, eyeX, eyeY, eyeZ,
+                nearClip, toSource, exitPlane, bounds, targetWidth, targetHeight, owners, nearDepth, owner, query, 0);
+    }
+
+    /** entryDepth holds per-pixel source surface depth in nearClip coordinates, or zero for a planar cut. */
+    public int render(UUID path, ResourceLocation dimension, int minY, int maxY, int frame, int stamp,
+                      Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
+                      Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
+                      int targetWidth, int targetHeight, int owners, int nearDepth, int owner, int query, int entryDepth) {
         var shaderData = RenderPipelineFactory.currentShaderData();
         var game = Minecraft.getInstance();
         if (shaderData == null || !shaderData.opaqueFragPatch().contains("voxyPortalId") || game.level == null
@@ -64,7 +73,7 @@ public final class PortalLodRenderer implements AutoCloseable {
             prepare(shaderData.opaqueDrawTargets, targetWidth, targetHeight);
             if (stamp < lastStamp) clearDistances();
             lastStamp = stamp;
-            var draw = new PortalLodDraw(framebuffer, owners, nearDepth, owner, stamp, query,
+            var draw = new PortalLodDraw(framebuffer, owners, nearDepth, entryDepth, owner, stamp, query,
                     bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight,
                     nearClip, toSource, exitPlane, cullingProjection);
             var destination = this.destinations.get(dimension);

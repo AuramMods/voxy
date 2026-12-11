@@ -275,6 +275,8 @@ bool hasDedicatedTrack() {
 #if defined(PATCHED_SHADER) && ((defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)) || defined(VOXY_PORTAL_TRANSLUCENCY))
 layout(binding = 4) uniform usampler2D voxyPortalOwners;
 layout(binding = 5) uniform sampler2D voxyPortalNearDepth;
+layout(binding = 6) uniform sampler2D voxyPortalEntryDepth;
+uniform bool voxyPortalClipToSurface;
 uniform float voxyPortalStamp;
 uniform mat4 voxyPortalNearClip;
 uniform vec4 voxyPortalExitPlane;
@@ -310,6 +312,7 @@ void testPortalSurface(uint owner) {
 #endif
     vec4 nearClip = voxyPortalNearClip * vec4(position, 1.0);
     float z = nearClip.z / nearClip.w * 0.5 + 0.5;
+    if (voxyPortalClipToSurface && z <= texelFetch(voxyPortalEntryDepth, pixel, 0).r + 2.0 / 16777215.0) discard;
     float nearSurface = texelFetch(voxyPortalNearDepth, pixel, 0).r;
     if (nearSurface < 1.0 && z >= nearSurface - 0.0000002) discard;
 #ifdef TRANSLUCENT
