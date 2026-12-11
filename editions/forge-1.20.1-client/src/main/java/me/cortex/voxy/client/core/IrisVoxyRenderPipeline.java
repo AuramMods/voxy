@@ -46,6 +46,10 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         return this.data.shadowPositionPatch;
     }
 
+    public boolean usesViewportDimensions() {
+        return this.data.useViewportDims;
+    }
+
     public boolean hasTerrainDepthTest() {
         return this.terrainDepthTest;
     }
