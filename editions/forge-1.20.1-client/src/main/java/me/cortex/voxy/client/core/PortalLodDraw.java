@@ -11,7 +11,7 @@ import static org.lwjgl.opengl.GL33C.*;
 import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 
 /** Render-thread inputs for a single Optics aperture in the main Bliss G-buffer. */
-public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int owner, int stamp, int query,
+public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int entryDepth, int owner, int stamp, int query,
                             int x, int y, int width, int height, int targetWidth, int targetHeight,
                             Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
     public TraversalBounds traversalBounds() {
@@ -44,6 +44,11 @@ public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int owne
         glBindSampler(4, 0);
         glBindTextureUnit(5, opaqueDepth);
         glBindSampler(5, 0);
+        glUniform1i(glGetUniformLocation(program, "voxyPortalClipToSurface"), entryDepth != 0 ? 1 : 0);
+        if (entryDepth != 0) {
+            glBindTextureUnit(6, entryDepth);
+            glBindSampler(6, 0);
+        }
         try (MemoryStack stack = MemoryStack.stackPush()) {
             glUniformMatrix4fv(glGetUniformLocation(program, "voxyPortalNearClip"), false, nearClip.get(stack.mallocFloat(16)));
             glUniformMatrix3fv(glGetUniformLocation(program, "voxyPortalToSource"), false, toSource.get(stack.mallocFloat(9)));
