@@ -49,6 +49,7 @@ import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
+import me.jellysquid.mods.sodium.client.render.SodiumWorldRenderer;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.SectionPos;
@@ -371,6 +372,7 @@ public class VoxyRenderSystem {
             return null;
         }
 
+        double nearCameraX = cameraX, nearCameraY = cameraY, nearCameraZ = cameraZ;
         //Do some very cheeky stuff for MiB
         if (VoxyCommon.IS_MINE_IN_ABYSS) {
             int sector = (((int)Math.floor(cameraX)>>4)+512)>>10;
@@ -379,6 +381,7 @@ public class VoxyRenderSystem {
         }
 
         //cameraY += 100;
+        voxyNearPlane = computeVoxyNearPlane(vanillaProjection, nearCameraX, nearCameraY, nearCameraZ);
         var voxyProjection = computeProjectionMat(this.properties, vanillaProjection);
 
         int[] dims = new int[4];
@@ -816,8 +819,62 @@ public class VoxyRenderSystem {
         return Minecraft.getInstance().options.getEffectiveRenderDistance()*16;
     }
 
+    // Vanilla's own near plane, used while Voxy has to draw right up to the camera.
+    private static final float MIN_VOXY_NEAR_PLANE = 0.05f;
+    private static float voxyNearPlane = 16;
+
     public static float getVoxyNearPlane() {
+        return voxyNearPlane;
+    }
+
+    private static float defaultVoxyNearPlane() {
         return VoxyClient.disableSodiumChunkRender() ? 0.1f : (getRenderDistance() <= 32 ? 8 : 16);
+    }
+
+    /**
+     * The distant near plane assumes Embeddium terrain covers everything in front of it. A section
+     * near the camera that Embeddium has not built leaves Voxy's terrain to fill it, so pull the
+     * plane in front of that section instead of clipping the terrain.
+     */
+    private static float computeVoxyNearPlane(Matrix4fc vanillaProjection, double x, double y, double z) {
+        float near = defaultVoxyNearPlane();
+        var renderer = SodiumWorldRenderer.instanceNullable();
+        var level = Minecraft.getInstance().level;
+        if (near <= MIN_VOXY_NEAR_PLANE || renderer == null || level == null) {
+            return near;
+        }
+        // In the corners of the view a point just past the near plane lies furthest from the camera.
+        float tanX = 1.0f / Math.abs(vanillaProjection.m00());
+        float tanY = 1.0f / Math.abs(vanillaProjection.m11());
+        double cornerCos = 1.0 / Math.sqrt(1.0 + tanX * tanX + tanY * tanY);
+        if (!(cornerCos > 0.0)) {
+            return MIN_VOXY_NEAR_PLANE;
+        }
+        double radius = near / cornerCos;
+        int minY = Math.max(level.getMinSection(), SectionPos.blockToSectionCoord(y - radius));
+        int maxY = Math.min(level.getMaxSection() - 1, SectionPos.blockToSectionCoord(y + radius));
+        int minX = SectionPos.blockToSectionCoord(x - radius), maxX = SectionPos.blockToSectionCoord(x + radius);
+        int minZ = SectionPos.blockToSectionCoord(z - radius), maxZ = SectionPos.blockToSectionCoord(z + radius);
+        double closest = radius;
+        for (int sx = minX; sx <= maxX; sx++) {
+            double dx = axisDistance(x, sx);
+            for (int sz = minZ; sz <= maxZ; sz++) {
+                double dz = axisDistance(z, sz);
+                for (int sy = minY; sy <= maxY; sy++) {
+                    double dy = axisDistance(y, sy);
+                    double distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+                    if (distance < closest && !renderer.isSectionReady(sx, sy, sz)) {
+                        closest = distance;
+                    }
+                }
+            }
+        }
+        return (float) Math.max(MIN_VOXY_NEAR_PLANE, Math.min(near, closest * cornerCos));
+    }
+
+    private static double axisDistance(double position, int section) {
+        double min = section * 16.0;
+        return Math.max(0.0, Math.max(min - position, position - (min + 16.0)));
     }
 
     public static final float VOXY_FAR_PLANE = 48_000;
