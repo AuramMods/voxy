@@ -470,14 +470,14 @@ public class VoxyRenderSystem {
             renderer.buildDrawCalls(viewport);
         }
         glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw.framebuffer());
-        glViewport(0, 0, draw.targetWidth(), draw.targetHeight());
         glEnable(GL_SCISSOR_TEST);
-        glScissor(draw.x(), draw.y(), draw.width(), draw.height());
+        draw.bindOpaqueViewport();
         glDisable(GL_STENCIL_TEST);
         glDepthMask(true);
         glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
         try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
             glClearBufferfv(GL_DEPTH, 0, stack.floats(this.properties.clearDepth()));
+            if (draw.capture() != null) glClearBufferfv(GL_COLOR, 4, stack.floats(0, 0, 0, 0));
             renderer.renderOpaque(viewport);
         } finally {
             glEndConditionalRender();

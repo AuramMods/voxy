@@ -277,6 +277,7 @@ layout(binding = 4) uniform usampler2D voxyPortalOwners;
 layout(binding = 5) uniform sampler2D voxyPortalNearDepth;
 layout(binding = 6) uniform sampler2D voxyPortalEntryDepth;
 uniform bool voxyPortalClipToSurface;
+uniform vec4 voxyPortalCrop; // xy = original bounds origin, zw = original pixels per capture texel
 uniform float voxyPortalStamp;
 uniform mat4 voxyPortalNearClip;
 uniform vec4 voxyPortalExitPlane;
@@ -296,7 +297,9 @@ uint voxyPortalOwner();
 
 void testPortalSurface(uint owner) {
     ivec2 pixel = ivec2(gl_FragCoord.xy);
-    uint winner = texelFetch(voxyPortalOwners, pixel, 0).r;
+    bool captured = voxyPortalCrop.z > 0.0;
+    ivec2 sourcePixel = captured ? ivec2(voxyPortalCrop.xy + gl_FragCoord.xy * voxyPortalCrop.zw) : pixel;
+    uint winner = captured ? owner : texelFetch(voxyPortalOwners, sourcePixel, 0).r;
     vec3 position = trackLocalPosition - cameraSubPos;
     if (dot(voxyPortalExitPlane, vec4(position, 1.0)) > 0.0001) discard;
 #if defined(TRANSLUCENT) && defined(VOXY_PORTAL_ANCESTORS)
@@ -312,7 +315,7 @@ void testPortalSurface(uint owner) {
 #endif
     vec4 nearClip = voxyPortalNearClip * vec4(position, 1.0);
     float z = nearClip.z / nearClip.w * 0.5 + 0.5;
-    if (voxyPortalClipToSurface && z <= texelFetch(voxyPortalEntryDepth, pixel, 0).r + 2.0 / 16777215.0) discard;
+    if (voxyPortalClipToSurface && z <= texelFetch(voxyPortalEntryDepth, sourcePixel, 0).r + 2.0 / 16777215.0) discard;
     float nearSurface = texelFetch(voxyPortalNearDepth, pixel, 0).r;
     if (nearSurface < 1.0 && z >= nearSurface - 0.0000002) discard;
 #ifdef TRANSLUCENT
