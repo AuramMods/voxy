@@ -21,6 +21,11 @@ public record LodSectionSnapshot(long key, byte children, SurfaceDataCoverage co
         }
     }
 
+    public LodSectionSnapshot copy() {
+        var privateCoverage = coverage.mode() == 2 ? copyPartialCoverage(coverage) : coverage;
+        return new LodSectionSnapshot(key, children, privateCoverage, voxels.clone());
+    }
+
     public void copyInto(WorldSection section) {
         if (section.key != this.key) throw new IllegalArgumentException("Section keys differ");
         synchronized (section) {
