@@ -10,6 +10,7 @@ import java.lang.invoke.VarHandle;
 import java.util.Arrays;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.StampedLock;
 
 public final class ActiveSectionTracker {
@@ -46,6 +47,9 @@ public final class ActiveSectionTracker {
     private final Long2ObjectOpenHashMap<VolatileHolder<WorldSection>>[] loadedSectionCache;
     private final StampedLock[] locks;
     private final SectionLoader loader;
+    // Each flag is protected by the corresponding slice lock.
+    private final boolean[] closedSlices;
+    private final AtomicReference<Runnable> afterDrain = new AtomicReference<>();
 
     private final IdleSectionCache idleCache;
     // Accessed under the idle cache's monitor.
@@ -69,6 +73,7 @@ public final class ActiveSectionTracker {
         this.loadedSectionCache = new Long2ObjectOpenHashMap[1<<numSlicesBits];
         this.idleCache = idleCache;
         this.locks = new StampedLock[1<<numSlicesBits];
+        this.closedSlices = new boolean[this.locks.length];
         for (int i = 0; i < this.loadedSectionCache.length; i++) {
             this.loadedSectionCache[i] = new Long2ObjectOpenHashMap<>(1024);
             this.locks[i] = new StampedLock();
@@ -110,6 +115,7 @@ public final class ActiveSectionTracker {
         {
             long stamp = lock.readLock();
             try {
+                if (this.closedSlices[index]) throw new IllegalStateException("Terrain reader is closed");
                 holder = cache.get(key);
                 if (holder != null) {//Return already loaded entry
                     section = holder.obj;
@@ -131,7 +137,9 @@ public final class ActiveSectionTracker {
                     } else {
                         stamp = ws;
                     }
+                    if (this.closedSlices[index]) throw new IllegalStateException("Terrain reader is closed");
                     var eHolder = cache.putIfAbsent(key, holder);//We put if absent because on failure to convert to write, it leaves race condition
+                    if (eHolder == null) this.loadedSections.incrementAndGet();
                     lock.unlockWrite(stamp);
                     stamp = 0;
                     if (eHolder == null) {//We are the loader
@@ -186,7 +194,6 @@ public final class ActiveSectionTracker {
             return this.acquire(key, nullOnEmpty, freshLoad);
         }
 
-        this.loadedSections.incrementAndGet();
         try {
             section = this.idleCache.take(this, key);
 
@@ -227,7 +234,6 @@ public final class ActiveSectionTracker {
                 long stamp = lock.writeLock();
                 try {
                     cache.remove(key, holder);
-                    this.loadedSections.decrementAndGet();
                     synchronized (holder) {
                         holder.failure = failure;
                         holder.notifyAll();
@@ -236,6 +242,7 @@ public final class ActiveSectionTracker {
                     lock.unlockWrite(stamp);
                 }
                 if (section != null) section._releaseArray();
+                this.sectionUnloaded();
             }
             throw failure;
         }
@@ -346,12 +353,40 @@ public final class ActiveSectionTracker {
                 } else {
                     sec._releaseArray();
                 }
-                this.loadedSections.decrementAndGet();
             }
         } finally {
             if (stamp != 0) {
                 lock.unlockWrite(stamp);
             }
+        }
+        if (sec != null) this.sectionUnloaded();
+    }
+
+    // A reader can outlive its renderer while a terrain consumer holds sampled sections.
+    void closeWhenDrained(Runnable cleanup) {
+        for (int index = 0; index < this.locks.length; index++) {
+            var lock = this.locks[index];
+            long stamp = lock.writeLock();
+            try {
+                this.closedSlices[index] = true;
+            } finally {
+                lock.unlockWrite(stamp);
+            }
+        }
+        this.afterDrain.set(cleanup);
+        this.finishIfDrained();
+    }
+
+    private void sectionUnloaded() {
+        if (this.loadedSections.decrementAndGet() == 0 && this.afterDrain.get() != null) {
+            this.finishIfDrained();
+        }
+    }
+
+    private void finishIfDrained() {
+        if (this.loadedSections.get() == 0) {
+            Runnable cleanup = this.afterDrain.getAndSet(null);
+            if (cleanup != null) cleanup.run();
         }
     }
 

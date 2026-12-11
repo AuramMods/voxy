@@ -6,30 +6,18 @@ import net.minecraft.world.level.ChunkPos;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ShortBuffer;
-import java.util.Arrays;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class VoxyLpvVolumeTest {
     @Test
-    void cachedBlockRunsPreserveTwentyBitIdsAcrossLongRunsAndIgnoreLightingAndBiome() {
-        long[] voxels = new long[WorldSection.SECTION_VOLUME];
-        int[] scratch = new int[voxels.length];
-        Arrays.fill(voxels, Mapper.composeMappingId((byte) 1, 0xfffff, 2));
-        int[] runs = VoxyLpvVolume.encodeBlockRuns(voxels, scratch);
-        assertEquals(voxels.length / 4096, runs.length);
-        var saved = new VoxyLpvVolume.CachedSection(runs, 15, true);
-        Arrays.fill(voxels, Mapper.composeMappingId((byte) 37, 0xfffff, 18));
-        assertTrue(saved.matches(voxels));
-        voxels[4096] = Mapper.composeMappingId((byte) 37, 0x7ffff, 18);
-        assertFalse(saved.matches(voxels));
-        for (int i = 0; i < voxels.length; i++) {
-            voxels[i] = Mapper.composeMappingId((byte) 0, 1 + (i & 1), 0);
-        }
-        var alternating = VoxyLpvVolume.encodeBlockRuns(voxels, scratch);
-        assertEquals(voxels.length, alternating.length);
-        assertTrue(new VoxyLpvVolume.CachedSection(alternating, 15, true).matches(voxels));
-        assertEquals(0xfffff, runs[0] >>> 12);
+    void cachedPublicationTracksEditsAndSectionReplacementAtTheSameCoordinates() {
+        var section = WorldSection._createRawUntrackedUnsafeSection(0, 1, 0, -1);
+        var saved = new VoxyLpvVolume.CachedSection(section, section.voxelRevision(), 15, true);
+        assertTrue(saved.matches(section));
+        assertFalse(saved.matches(WorldSection._createRawUntrackedUnsafeSection(0, 1, 0, -1)));
+        section.set(2, 3, 4, Mapper.composeMappingId((byte) 0, 0xfffff, 2));
+        assertFalse(saved.matches(section));
     }
 
     @Test

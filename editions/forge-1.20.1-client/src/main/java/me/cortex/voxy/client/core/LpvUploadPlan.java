@@ -51,7 +51,7 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
                     int endX = Math.min(x + BRICK, x1);
                     if (matches(previous, next, side, dx, dy, dz, x, y, z, endX, endY, endZ)) {
                         if (dirtyStart >= 0) {
-                            add(dirty, dirtyStart, y, z, x - dirtyStart, endY - y, endZ - z);
+                            addDirtyBand(dirty, dirtyStart, y, z, x - dirtyStart, endY - y, endZ - z);
                             dirtyStart = -1;
                         }
                     } else {
@@ -60,7 +60,7 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
                         if (changed >= budget) return FULL;
                     }
                 }
-                if (dirtyStart >= 0) add(dirty, dirtyStart, y, z, x1 - dirtyStart, endY - y, endZ - z);
+                if (dirtyStart >= 0) addDirtyBand(dirty, dirtyStart, y, z, x1 - dirtyStart, endY - y, endZ - z);
                 if (dirty.size() > MAX_UPLOADS) return FULL;
             }
         }
@@ -76,6 +76,26 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
             copies = retained;
         }
         return new LpvUploadPlan(false, List.copyOf(copies), List.copyOf(dirty));
+    }
+
+    private static void addDirtyBand(ArrayList<Box> boxes, int x, int y, int z, int width, int height, int depth) {
+        // X runs are already contiguous. Join matching Y bands and completed Z slabs
+        // without including unchanged texels or changing the disjoint-copy guarantee.
+        for (int i = boxes.size() - 1; i >= 0; i--) {
+            var prior = boxes.get(i);
+            if (prior.x != x || prior.width != width) continue;
+            if (prior.z == z && prior.depth == depth && prior.y + prior.height == y) {
+                y = prior.y;
+                height += prior.height;
+            } else if (prior.y == y && prior.height == height && prior.z + prior.depth == z) {
+                z = prior.z;
+                depth += prior.depth;
+            } else {
+                continue;
+            }
+            boxes.remove(i);
+        }
+        boxes.add(new Box(x, y, z, width, height, depth));
     }
 
     private static boolean bandMatches(ShortBuffer oldView, ShortBuffer newView, int side, int offset,

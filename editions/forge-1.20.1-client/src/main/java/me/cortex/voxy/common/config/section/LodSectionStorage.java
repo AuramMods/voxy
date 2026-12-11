@@ -21,6 +21,7 @@ import java.sql.SQLException;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
+import java.util.LinkedHashMap;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -38,7 +39,25 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
     public record TileVersion(long revision, long content) {}
     public record WireTile(TileVersion version, byte[] data) {}
 
+    // One decoded tile occupies about 256 KiB. Bound the per-dimension working set.
+    private final LinkedHashMap<Long, StoredTile> recentReads = new LinkedHashMap<>(16, 0.75f, true);
     private final Connection db;
+
+    private static final class StoredTile {
+        final long revision;
+        final byte[] encoded;
+        private LodSectionSnapshot decoded;
+
+        StoredTile(long revision, byte[] encoded) {
+            this.revision = revision;
+            this.encoded = encoded;
+        }
+
+        synchronized LodSectionSnapshot decodeOnce(long key) throws IOException {
+            if (decoded == null) decoded = decode(key, encoded);
+            return decoded;
+        }
+    }
 
     public static LodSectionStorage openReadOnly(Path path) throws SQLException {
         var config = new SQLiteConfig();
@@ -270,26 +289,38 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
     }
 
     public Revision read(long key) {
-        return this.read(key, null);
+        Revision cached = this.readCached(key);
+        return cached == null ? null : new Revision(cached.number(), cached.section().copy());
     }
 
-    private Revision read(long key, long[] destination) {
-        byte[] data;
-        long revision;
+    private Revision readCached(long key) {
+        StoredTile tile;
         synchronized (this) {
             try (var query = this.db.prepareStatement("SELECT revision, data FROM section_v1 WHERE id=?")) {
                 query.setLong(1, key);
                 try (var result = query.executeQuery()) {
-                    if (!result.next()) return null;
-                    revision = result.getLong(1);
-                    data = result.getBytes(2);
+                    if (!result.next()) {
+                        this.recentReads.remove(key);
+                        return null;
+                    }
+                    long revision = result.getLong(1);
+                    byte[] encoded = result.getBytes(2);
+                    tile = this.recentReads.get(key);
+                    // Another connection may delete and recreate revision 1 at the same key.
+                    if (tile == null || tile.revision != revision || !Arrays.equals(tile.encoded, encoded)) {
+                        tile = new StoredTile(revision, encoded);
+                        if (this.recentReads.size() >= 8 && !this.recentReads.containsKey(key)) {
+                            this.recentReads.remove(this.recentReads.keySet().iterator().next());
+                        }
+                        this.recentReads.put(key, tile);
+                    }
                 }
             } catch (SQLException ex) {
                 throw storageFailure(ex);
             }
         }
         try {
-            return new Revision(revision, decode(key, data, destination));
+            return new Revision(tile.revision, tile.decodeOnce(key));
         } catch (IOException ex) {
             throw storageFailure(ex);
         }
@@ -297,22 +328,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     @Override
     public int loadSection(WorldSection into) {
-        // A live section keeps its old contents until the complete stream validates.
-        long[] scratch = WorldSection.borrowVoxelArray();
-        try {
-            return this.loadSection(into, scratch);
-        } finally {
-            WorldSection.recycleVoxelArray(scratch);
-        }
-    }
-
-    @Override
-    public int loadNewSection(WorldSection into) {
-        return this.loadSection(into, into._unsafeGetRawDataArray());
-    }
-
-    private int loadSection(WorldSection into, long[] destination) {
-        var stored = this.read(into.key, destination);
+        var stored = this.readCached(into.key);
         if (stored == null) return 1;
         stored.section().copyInto(into);
         return 0;
@@ -339,6 +355,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     private boolean write(long[] columns, Collection<LodSectionSnapshot> sections, BooleanSupplier stillCurrent,
                           ThreadPoolExecutor compression) {
+        if (!stillCurrent.getAsBoolean()) return false;
         var ordered = List.copyOf(sections);
         byte[][] data = new byte[ordered.size()][];
         if (data.length != 0) {
@@ -471,6 +488,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
     @Override
     public synchronized void close() {
         try {
+            this.recentReads.clear();
             this.db.close();
         } catch (SQLException ex) {
             throw storageFailure(ex);
@@ -542,7 +560,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
         }
     }
 
-    private static LodSectionSnapshot decode(long key, byte[] data, long[] destination) throws IOException {
+    private static LodSectionSnapshot decode(long key, byte[] data) throws IOException {
         try (var input = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(data)))) {
             byte[] encoded = new byte[SECTION_IO_BUFFER_SIZE];
             LongBuffer wordsView = ByteBuffer.wrap(encoded).asLongBuffer();
@@ -558,7 +576,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
                 }
                 default -> throw new IOException("Unknown server section coverage mode");
             };
-            long[] voxels = destination == null ? new long[WorldSection.SECTION_VOLUME] : destination;
+            long[] voxels = new long[WorldSection.SECTION_VOLUME];
             readLongs(input, encoded, wordsView, voxels);
             if (input.read() != -1) throw new IOException("Unexpected data after stored Voxy section");
             return new LodSectionSnapshot(key, children, coverage, voxels);

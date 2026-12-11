@@ -309,20 +309,11 @@ public class RenderDataFactory {
     private static final boolean TRACK_SEASONAL_TINTS = VoxyCommon.getPlatformUtil().isModLoaded("sereneseasons");
     private final int[][] blendPrefix = new int[TRACK_SEASONAL_TINTS ? 7 : 5][47 * 47];
     private final IntOpenHashSet blendedTintModels = new IntOpenHashSet();
-    private final IntOpenHashSet modelInputs = new IntOpenHashSet();
-    private int lastModelInput;
+    private final MeshModelInputs modelInputs = new MeshModelInputs();
     private int tintRevision;
 
-    private int trackModelInput(int blockId) {
-        if (blockId != this.lastModelInput) {
-            this.modelInputs.add(blockId);
-            this.lastModelInput = blockId;
-        }
-        return blockId;
-    }
-
     private int getInputModelId(int blockId) {
-        return this.modelMan.getModelId(this.trackModelInput(blockId));
+        return this.modelMan.getModelId(this.modelInputs.track(blockId));
     }
 
     private static int haloIndex(int x, int y, int z) {
@@ -502,7 +493,7 @@ public class RenderDataFactory {
                             ? UNKNOWN_AIR : (block & (0xFFL << 56)) >>> 1;
                     sectionData[i * 2 + 1] = 0;
                 } else {
-                    int blockId = this.trackModelInput(Mapper.getBlockId(block));
+                    int blockId = this.modelInputs.track(Mapper.getBlockId(block));
                     int modelId = rawModelIds[blockId];
                     if (modelId == -1) {//Failed, so just return error
                         return Mapper.getBlockId(block) | (1 << 31);
@@ -2424,7 +2415,6 @@ public class RenderDataFactory {
         this.worldFloorLayer = worldFloorLayer(this.minBuildHeight, section.y, section.lvl);
         this.bedrockFloorLayers = bedrockFloorLayers(this.minBuildHeight, section.y, section.lvl);
         this.modelInputs.clear();
-        this.lastModelInput = 0;
         this.connectedVoxels.clear();
         this.connectedFacesActive = false;
         //TODO: FIXME: because of the exceptions that are thrown when aquiring modelId
@@ -2521,8 +2511,8 @@ public class RenderDataFactory {
                     + ": dropped " + this.droppedQuads + " quads");
         }
 
-        var dependencies = this.modelInputs.isEmpty() ? null
-                : new BuiltSection.ModelDependencies(modelRevision, this.modelInputs.toIntArray());
+        int[] inputs = this.modelInputs.snapshot();
+        var dependencies = inputs == null ? null : new BuiltSection.ModelDependencies(modelRevision, inputs);
         if (this.quadCount == 0) {
             return BuiltSection.emptyWithChildren(section.key, section.getNonEmptyChildren()).withModelInputs(dependencies);
         }

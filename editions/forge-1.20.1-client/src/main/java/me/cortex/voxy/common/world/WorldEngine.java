@@ -172,6 +172,7 @@ public final class WorldEngine {
         if (section.tracker != this.sectionTracker) {
             throw new IllegalStateException("Section is not from here");
         }
+        if (section.lvl == 0 && (changeState & UPDATE_TYPE_BLOCK_BIT) != 0) section.voxelsPublished();
         if ((changeState&UPDATE_TYPE_DONT_SAVE)==0) {
             section.markDirty();
         }
@@ -202,16 +203,30 @@ public final class WorldEngine {
         return this.sectionTracker.getLoadedCacheCount();
     }
 
-    public void free() {
+    /** Detaches an integrated read-only terrain view. Borrowers may return their sections later. */
+    public void retireLocalReader() {
+        this.stopAcquisitions();
+        this.sectionTracker.closeWhenDrained(this::closeResources);
+    }
+
+    private void stopAcquisitions() {
         if (!this.isLive) throw new IllegalStateException();
         this.isLive = false;
         VarHandle.fullFence();
         this.sectionTracker.clearIdleSections();
+    }
+
+    public void free() {
+        this.stopAcquisitions();
         //Cannot free while there are loaded sections
         if (this.sectionTracker.getLoadedCacheCount() != 0) {
             throw new IllegalStateException();
         }
 
+        this.closeResources();
+    }
+
+    private void closeResources() {
         this.thisTracker.free();
         if (this.ownsMapper) {
             try {this.mapper.close();} catch (Exception e) {Logger.error(e);}

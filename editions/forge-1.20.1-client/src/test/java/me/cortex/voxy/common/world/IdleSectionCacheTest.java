@@ -7,11 +7,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
 class IdleSectionCacheTest {
     @Test
@@ -45,6 +49,32 @@ class IdleSectionCacheTest {
         assertEquals(1, second.cacheStats().idle());
         second.clearIdleSections();
         assertEquals(0, cache.size());
+    }
+
+    @Test
+    void retirementWaitsForAnAdmittedStorageReadAndItsBorrower() throws Exception {
+        var loading = new CompletableFuture<Void>();
+        var resume = new CompletableFuture<Void>();
+        var cleanups = new AtomicInteger();
+        var tracker = new ActiveSectionTracker(1, section -> {
+            loading.complete(null);
+            resume.join();
+            return 0;
+        }, null, new IdleSectionCache(0));
+        var borrow = CompletableFuture.supplyAsync(() -> tracker.acquire(0, false));
+        try {
+            loading.get(10, TimeUnit.SECONDS);
+            tracker.closeWhenDrained(cleanups::incrementAndGet);
+            assertEquals(0, cleanups.get());
+            assertThrows(IllegalStateException.class, () -> tracker.acquire(16, false));
+        } finally {
+            resume.complete(null);
+        }
+        var section = borrow.get(10, TimeUnit.SECONDS);
+        assertEquals(0, cleanups.get());
+        section.release();
+        assertEquals(1, cleanups.get());
+        assertEquals(0, tracker.getLoadedCacheCount());
     }
 
     @Test

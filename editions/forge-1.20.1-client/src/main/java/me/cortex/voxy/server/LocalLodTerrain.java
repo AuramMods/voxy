@@ -42,7 +42,7 @@ public final class LocalLodTerrain implements AutoCloseable {
             this.stopUpdates();
             if (--this.reader.leases == 0) {
                 this.reader.retire();
-                this.reader.world.free();
+                this.reader.world.retireLocalReader();
             }
         }
     }
