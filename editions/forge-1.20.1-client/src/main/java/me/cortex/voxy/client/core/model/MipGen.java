@@ -14,8 +14,8 @@ public class MipGen {
     static {
         if (MODEL_TEXTURE_SIZE>16) throw new IllegalStateException("TODO: THIS MUST BE UPDATED, IT CURRENTLY ASSUMES 16 OR SMALLER SIZE");
     }
-    private static final short[] SCRATCH = new short[MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE];
-    private static final ByteArrayFIFOQueue QUEUE = new ByteArrayFIFOQueue(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE);
+    private final short[] scratch = new short[MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE];
+    private final ByteArrayFIFOQueue queue = new ByteArrayFIFOQueue(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE);
 
     private static long getOffset(int bx, int by, int i) {
         bx += i&(MODEL_TEXTURE_SIZE-1);
@@ -23,44 +23,44 @@ public class MipGen {
         return bx+by*MODEL_TEXTURE_SIZE*3;
     }
 
-    private static void solidify(long baseAddr, byte msk) {
+    private void solidify(long baseAddr, byte msk) {
         for (int idx = 0; idx < 6; idx++) {
             if (((msk>>idx)&1)==0) continue;
             int bx = (idx>>1)*MODEL_TEXTURE_SIZE;
             int by = (idx&1)*MODEL_TEXTURE_SIZE;
             long cAddr = baseAddr + (long)(bx+by*MODEL_TEXTURE_SIZE*3)*4;
-            Arrays.fill(SCRATCH, (short) -1);
+            Arrays.fill(this.scratch, (short) -1);
             for (int y = 0; y<MODEL_TEXTURE_SIZE;y++) {
                 for (int x = 0; x<MODEL_TEXTURE_SIZE;x++) {
                     int colour = MemoryUtil.memGetInt(cAddr+(x+y*MODEL_TEXTURE_SIZE*3)*4);
                     if ((colour&0xFF000000)!=0) {
                         int pos = x+y*MODEL_TEXTURE_SIZE;
-                        SCRATCH[pos] = ((short)pos);
-                        QUEUE.enqueue((byte) pos);
+                        this.scratch[pos] = (short) pos;
+                        this.queue.enqueue((byte) pos);
                     }
                 }
             }
 
-            while (!QUEUE.isEmpty()) {
-                int pos = Byte.toUnsignedInt(QUEUE.dequeueByte());
+            while (!this.queue.isEmpty()) {
+                int pos = Byte.toUnsignedInt(this.queue.dequeueByte());
                 int x = pos&(MODEL_TEXTURE_SIZE-1);
                 int y = pos/MODEL_TEXTURE_SIZE;//this better be turned into a bitshift
-                short newVal = (short) (SCRATCH[pos]+(short) 0x0100);
+                short newVal = (short) (this.scratch[pos]+(short) 0x0100);
                 for (int D = 3; D!=-1; D--) {
                     int d = 2*(D&1)-1;
                     int x2 = x+(((D&2)==2)?d:0);
                     int y2 = y+(((D&2)==0)?d:0);
                     if (x2<0||x2>=MODEL_TEXTURE_SIZE||y2<0||y2>=MODEL_TEXTURE_SIZE) continue;
                     int pos2 = x2+y2*MODEL_TEXTURE_SIZE;
-                    if ((newVal&0xFF00)<(SCRATCH[pos2]&0xFF00)) {
-                        SCRATCH[pos2] = newVal;
-                        QUEUE.enqueue((byte) pos2);
+                    if ((newVal&0xFF00)<(this.scratch[pos2]&0xFF00)) {
+                        this.scratch[pos2] = newVal;
+                        this.queue.enqueue((byte) pos2);
                     }
                 }
             }
 
             for (int i = 0; i < MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE; i++) {
-                int d = Short.toUnsignedInt(SCRATCH[i]);
+                int d = Short.toUnsignedInt(this.scratch[i]);
                 if ((d&0xFF00)!=0) {
                     int c = MemoryUtil.memGetInt(baseAddr+getOffset(bx, by, d&0xFF)*4)&0x00FFFFFF;
                     MemoryUtil.memPutInt(baseAddr+getOffset(bx, by, i)*4, c);
@@ -81,7 +81,7 @@ public class MipGen {
         return (colour & 0x00FFFFFF) | (alpha << 24);
     }
 
-    public static void putTextures(boolean darkened, ColourDepthTextureData[] textures, MemoryBuffer into) {
+    public void putTextures(boolean darkened, ColourDepthTextureData[] textures, MemoryBuffer into) {
         //if (MODEL_TEXTURE_SIZE != 16) {throw new IllegalStateException("THIS METHOD MUST BE REDONE IF THIS CONST CHANGES");}
 
         //TODO: need to use a write mask to see what pixels must be used to contribute to mipping

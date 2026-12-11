@@ -95,6 +95,7 @@ public class ModelFactory {
 
     public final SoftwareModelTextureBakery bakery2;
     private final long bakeScratchBuffer = MemoryUtil.nmemAlloc(MODEL_TEXTURE_SIZE*MODEL_TEXTURE_SIZE*8*6);
+    private final MipGen mipGen = new MipGen();
 
 
     //Model data might also contain a constant colour if the colour resolver produces a constant colour, this saves space in the
@@ -935,7 +936,7 @@ public class ModelFactory {
             var previous = this.modelEntries.get(previousModelId);
             if (previous.sameMeshInputs(entry)) {
                 var update = new TextureUpdate(bake, generation, previousModelId, previous, entry);
-                MipGen.putTextures(darkenedTinting, textureData, update.pixels);
+                this.mipGen.putTextures(darkenedTinting, textureData, update.pixels);
                 this.pendingResourceResults.incrementAndGet();
                 return update;
             }
@@ -1208,7 +1209,7 @@ public class ModelFactory {
         //TODO callback to inject extra data into the model data
 
 
-        MipGen.putTextures(darkenedTinting, textureData, uploadResult.texture);
+        this.mipGen.putTextures(darkenedTinting, textureData, uploadResult.texture);
 
         //glGenerateTextureMipmap(this.textures.id);
 
