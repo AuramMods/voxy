@@ -125,10 +125,21 @@ public final class PortalLodRenderer implements AutoCloseable {
     /** Reuses the draw list of this frame's opaque destination view after ownership has settled. */
     public void renderTranslucent(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
                                   float depthProjection, long[] nearSections) {
+        renderTranslucentCropped(path, frame, target, opaqueDepth, lodDistances, contexts, depthProjection, nearSections, 0, 0);
+    }
+
+    /** Draws this frame's translucent list against the resolved full-size scene into a cropped optical buffer. */
+    public void renderTranslucentCropped(UUID path, int frame, int target, int opaqueDepth, int lodDistances, int contexts,
+                                         float depthProjection, long[] nearSections, int width, int height) {
         var view = views.get(path);
         if (view == null || view.frame() != frame || view.draw() == null) return;
         try (var state = new DrawState()) {
-            view.renderer().renderPortalTranslucent(path, view.draw(), target, opaqueDepth, lodDistances,
+            var draw = view.draw();
+            if (width > 0 && height > 0) {
+                draw = draw.captured(new PortalLodDraw.Capture(target, opaqueDepth, width, height));
+                draw.bindOpaqueViewport();
+            }
+            view.renderer().renderPortalTranslucent(path, draw, target, opaqueDepth, lodDistances,
                     contexts, depthProjection, nearSections);
         }
     }
