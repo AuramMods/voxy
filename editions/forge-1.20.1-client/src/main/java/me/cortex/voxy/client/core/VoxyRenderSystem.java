@@ -13,6 +13,7 @@ import me.cortex.voxy.client.compat.MenuTerrainVisibility;
 import me.cortex.voxy.client.compat.DynamicFpsCompat;
 import me.cortex.voxy.client.VoxyKeyBindings;
 import me.cortex.voxy.client.compat.JustZoomCompat;
+import me.cortex.voxy.client.compat.PlanetTerrainBatches;
 import me.cortex.voxy.client.core.rendering.DirectLodTerrain;
 import me.cortex.voxy.client.core.rendering.SectionUpdateRouter;
 import me.cortex.voxy.client.config.VoxyConfig;
@@ -49,14 +50,18 @@ import me.cortex.voxy.common.thread.ServiceManager;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.VoxyCommon;
+import me.jellysquid.mods.sodium.client.render.SodiumWorldRenderer;
 import me.jellysquid.mods.sodium.client.render.chunk.ChunkRenderMatrices;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.SectionPos;
 import net.minecraft.core.BlockPos;
 import net.minecraft.network.chat.Component;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
+import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 import org.joml.Matrix4fc;
+import org.joml.Vector3d;
 import org.lwjgl.opengl.GL11;
 
 import java.util.Collections;
@@ -371,6 +376,7 @@ public class VoxyRenderSystem {
             return null;
         }
 
+        double nearCameraX = cameraX, nearCameraY = cameraY, nearCameraZ = cameraZ;
         //Do some very cheeky stuff for MiB
         if (VoxyCommon.IS_MINE_IN_ABYSS) {
             int sector = (((int)Math.floor(cameraX)>>4)+512)>>10;
@@ -379,6 +385,7 @@ public class VoxyRenderSystem {
         }
 
         //cameraY += 100;
+        voxyNearPlane = computeVoxyNearPlane(vanillaProjection, nearCameraX, nearCameraY, nearCameraZ);
         var voxyProjection = computeProjectionMat(this.properties, vanillaProjection);
 
         int[] dims = new int[4];
@@ -816,8 +823,104 @@ public class VoxyRenderSystem {
         return Minecraft.getInstance().options.getEffectiveRenderDistance()*16;
     }
 
+    // Vanilla's own near plane, used while Voxy has to draw right up to the camera.
+    private static final float MIN_VOXY_NEAR_PLANE = 0.05f;
+    private static float voxyNearPlane = 16;
+
     public static float getVoxyNearPlane() {
+        return voxyNearPlane;
+    }
+
+    private static float defaultVoxyNearPlane() {
         return VoxyClient.disableSodiumChunkRender() ? 0.1f : (getRenderDistance() <= 32 ? 8 : 16);
+    }
+
+    /**
+     * The distant near plane assumes Embeddium terrain covers everything in front of it. A section
+     * near the camera that Embeddium has not built leaves Voxy's terrain to fill it, so pull the
+     * plane in front of that section instead of clipping the terrain.
+     */
+    private static float computeVoxyNearPlane(Matrix4fc vanillaProjection, double x, double y, double z) {
+        float near = defaultVoxyNearPlane();
+        var renderer = SodiumWorldRenderer.instanceNullable();
+        var level = Minecraft.getInstance().level;
+        if (near <= MIN_VOXY_NEAR_PLANE || renderer == null || level == null) {
+            return near;
+        }
+        // In the corners of the view a point just past the near plane lies furthest from the camera.
+        float tanX = 1.0f / Math.abs(vanillaProjection.m00());
+        float tanY = 1.0f / Math.abs(vanillaProjection.m11());
+        double cornerCos = 1.0 / Math.sqrt(1.0 + tanX * tanX + tanY * tanY);
+        if (!(cornerCos > 0.0)) {
+            return MIN_VOXY_NEAR_PLANE;
+        }
+        double radius = near / cornerCos;
+        double closestSquared = radius * radius;
+        var frames = PlanetTerrainBatches.frames(level);
+        var camera = new Vector3d(x, y, z);
+        var cameraFrame = frames.stream().filter(frame -> {
+            var bounds = frame.getFirst();
+            return x >= bounds.minX && x < bounds.maxX && z >= bounds.minZ && z < bounds.maxZ;
+        }).findFirst();
+        if (cameraFrame.isEmpty()) {
+            closestSquared = closestUnbuiltSection(renderer, camera, closestSquared,
+                    level.getMinBuildHeight(), level.getMaxBuildHeight(), null, 0);
+        } else {
+            var cube = cameraFrame.get().getSecond().transformPosition(camera);
+            // Cubism publishes its six terrain faces first, followed by the space camera frame.
+            for (int i = 0; i < 6; i++) {
+                var face = frames.get(i);
+                var fromCube = face.getSecond().invert(new Matrix4d());
+                var eye = fromCube.transformPosition(cube, new Vector3d());
+                var bounds = face.getFirst();
+                closestSquared = closestUnbuiltSection(renderer, eye, closestSquared, (int) bounds.minY,
+                        (int) bounds.maxY, bounds, (int) Math.floor(fromCube.m31()));
+                if (closestSquared == 0.0) break;
+            }
+        }
+        return (float) Math.max(MIN_VOXY_NEAR_PLANE, Math.min(near, Math.sqrt(closestSquared) * cornerCos));
+    }
+
+    private static double closestUnbuiltSection(SodiumWorldRenderer renderer, Vector3d eye, double closestSquared,
+                                                int bottom, int top, AABB face, int centerY) {
+        double radius = Math.sqrt(closestSquared);
+        int minX = SectionPos.blockToSectionCoord(eye.x - radius), maxX = SectionPos.blockToSectionCoord(eye.x + radius);
+        int minZ = SectionPos.blockToSectionCoord(eye.z - radius), maxZ = SectionPos.blockToSectionCoord(eye.z + radius);
+        if (face != null) {
+            minX = Math.max(minX, SectionPos.blockToSectionCoord(face.minX));
+            maxX = Math.min(maxX, SectionPos.blockToSectionCoord(face.maxX - 1));
+            minZ = Math.max(minZ, SectionPos.blockToSectionCoord(face.minZ));
+            maxZ = Math.min(maxZ, SectionPos.blockToSectionCoord(face.maxZ - 1));
+        }
+        int minY = SectionPos.blockToSectionCoord(Math.max(bottom, eye.y - radius));
+        int maxY = SectionPos.blockToSectionCoord(Math.min(top - 1, eye.y + radius));
+        int centerX = face == null ? 0 : (int) ((face.minX + face.maxX) / 2);
+        for (int sx = minX; sx <= maxX; sx++) {
+            double dx = axisDistance(eye.x, sx);
+            for (int sz = minZ; sz <= maxZ; sz++) {
+                double dz = axisDistance(eye.z, sz);
+                int firstY = minY;
+                if (face != null) {
+                    // Sections wholly outside the owning wedge cannot supply a folded terrain draw.
+                    int wedgeY = centerY + (int) Math.max(axisDistance(centerX, sx), axisDistance(0, sz));
+                    firstY = Math.max(firstY, SectionPos.blockToSectionCoord(wedgeY));
+                }
+                for (int sy = firstY; sy <= maxY; sy++) {
+                    double dy = axisDistance(eye.y, sy);
+                    double distanceSquared = dx * dx + dy * dy + dz * dz;
+                    if (distanceSquared < closestSquared && !renderer.isSectionReady(sx, sy, sz)) {
+                        if (distanceSquared == 0.0) return 0.0;
+                        closestSquared = distanceSquared;
+                    }
+                }
+            }
+        }
+        return closestSquared;
+    }
+
+    private static double axisDistance(double position, int section) {
+        double min = section * 16.0;
+        return Math.max(0.0, Math.max(min - position, position - (min + 16.0)));
     }
 
     public static final float VOXY_FAR_PLANE = 48_000;
