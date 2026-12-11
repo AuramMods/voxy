@@ -91,6 +91,7 @@ public class VoxyRenderSystem {
     private final WorldEngine worldIn;
     private final boolean destinationOnly;
     private NearTerrainCoverage portalNearCoverage;
+    private long[] portalOpaqueSections;
     private NearTerrainCoverage portalTranslucentCoverage;
     private long[] portalTranslucentSections;
     private MDICViewport portalShadowViewport;
@@ -427,7 +428,7 @@ public class VoxyRenderSystem {
     }
 
     boolean renderPortal(UUID path, PortalLodDraw draw, int frame, Matrix4fc projection,
-                         Matrix4fc view, double eyeX, double eyeY, double eyeZ, float radius) {
+                         Matrix4fc view, double eyeX, double eyeY, double eyeZ, float radius, long[] nearSections) {
         this.refreshPipeline();
         if (!(this.pipeline instanceof IrisVoxyRenderPipeline iris) || !iris.supportsPortalGbuffer()
                 || this.directTerrain == null) return false;
@@ -449,7 +450,15 @@ public class VoxyRenderSystem {
         viewport.frameId++;
 
         if (this.portalNearCoverage == null) this.portalNearCoverage = new NearTerrainCoverage();
-        this.portalNearCoverage.upload(viewport, false);
+        if (this.portalOpaqueSections != nearSections) {
+            for (long section : nearSections) {
+                this.portalNearCoverage.submit(SectionPos.x(section), SectionPos.y(section), SectionPos.z(section));
+            }
+            this.portalNearCoverage.upload(viewport, true);
+            this.portalOpaqueSections = nearSections;
+        } else {
+            this.portalNearCoverage.bind(viewport);
+        }
         this.directTerrain.capturePortal(path, viewport, radius, VoxyConfig.CONFIG.subDivisionSize);
         if (this.destinationOnly && this.portalPreparedFrame != frame) {
             this.portalPreparedFrame = frame;

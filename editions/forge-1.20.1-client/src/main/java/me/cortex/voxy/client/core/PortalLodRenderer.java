@@ -50,6 +50,14 @@ public final class PortalLodRenderer implements AutoCloseable {
     private int[] drawTargets;
     private int lastStamp;
 
+    private static final long[] NO_NEAR_SECTIONS = {};
+    private java.util.function.Function<ResourceLocation, long[]> nearSections = dim -> NO_NEAR_SECTIONS;
+
+    /** Immutable packed SectionPos snapshots. Include empty resident sections and replace the array on changes. */
+    public void setNearSectionProvider(java.util.function.Function<ResourceLocation, long[]> provider) {
+        nearSections = java.util.Objects.requireNonNull(provider);
+    }
+
     public int render(UUID path, ResourceLocation dimension, int minY, int maxY, int frame, int stamp,
                       Matrix4fc projection, Matrix4fc cullingProjection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
                       Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Vector4ic bounds,
@@ -106,7 +114,7 @@ public final class PortalLodRenderer implements AutoCloseable {
             float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
                     : Math.min(configuredRadius, destination.radius());
             var opaque = capture == null ? draw : draw.captured(capture);
-            boolean submitted = renderer.renderPortal(path, opaque, frame, projection, view, eyeX, eyeY, eyeZ, radius);
+            boolean submitted = renderer.renderPortal(path, opaque, frame, projection, view, eyeX, eyeY, eyeZ, radius, nearSections.apply(dimension));
             this.views.put(path, new UsedView(renderer, frame, submitted ? draw : null));
             if (submitted && resolve != null) resolve.accept(framebuffer);
             if (submitted && DISTANCE_PROBE && frame % 60 == 0) {
