@@ -50,6 +50,17 @@ public final class WorldSection {
     //Serialized states
     long metadata;
     long[] data = null;
+    // Read under the same section lock as the voxel array by lighting consumers.
+    private long voxelRevision;
+
+    public long voxelRevision() {
+        return this.voxelRevision;
+    }
+
+    synchronized void voxelsPublished() {
+        this.voxelRevision++;
+    }
+
     volatile int nonEmptyBlockCount = 0;//Note: only needed for level 0 sections
     volatile byte nonEmptyChildren;
 
@@ -229,11 +240,12 @@ public final class WorldSection {
         return ((y&M)<<10)|((z&M)<<5)|(x&M);
     }
 
-    public long set(int x, int y, int z, long id) {
+    public synchronized long set(int x, int y, int z, long id) {
         //TODO: this needs to update the block counts
         int idx = getIndex(x,y,z);
         long old = this.data[idx];
         this.data[idx] = id;
+        if (id != old) this.voxelRevision++;
         return old;
     }
 

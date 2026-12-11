@@ -27,6 +27,7 @@ public record LodSectionSnapshot(long key, byte children, SurfaceDataCoverage co
             if (this.voxels != section.data) {
                 System.arraycopy(this.voxels, 0, section.data, 0, this.voxels.length);
             }
+            if (section.lvl == 0) section.voxelsPublished();
             section.surfaceData = this.coverage.mode() == 2
                     ? copyPartialCoverage(this.coverage) : this.coverage;
             section.legacySurfaceSource = section.lvl == 0 && this.coverage.mode() == 0;

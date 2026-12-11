@@ -172,6 +172,7 @@ public final class WorldEngine {
         if (section.tracker != this.sectionTracker) {
             throw new IllegalStateException("Section is not from here");
         }
+        if (section.lvl == 0 && (changeState & UPDATE_TYPE_BLOCK_BIT) != 0) section.voxelsPublished();
         if ((changeState&UPDATE_TYPE_DONT_SAVE)==0) {
             section.markDirty();
         }
