@@ -19,7 +19,6 @@ import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.SectionPos;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.ChunkGenerator;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.phys.AABB;
@@ -91,9 +90,8 @@ public final class PlanetSectionSamples {
     }
 
     static Long2ObjectOpenHashMap<ServerChunkSnapshot.Section> capture(ServerLevel level, LevelChunk chunk,
-            LongFunction<LongUnaryOperator> owners) {
+            LongFunction<LongUnaryOperator> owners, ServerChunkSnapshot.LiveSky sky) {
         var neighbors = new Long2ObjectOpenHashMap<ServerChunkSnapshot.Section>();
-        var heights = new Long2ObjectOpenHashMap<int[]>();
         int bx = chunk.getPos().getMinBlockX(), bz = chunk.getPos().getMinBlockZ();
         for (int sy = chunk.getMinSection(); sy < chunk.getMaxSection(); sy++) {
             var owner = owners.apply(SectionPos.asLong(chunk.getPos().x, sy, chunk.getPos().z));
@@ -102,18 +100,18 @@ public final class PlanetSectionSamples {
                 long here = BlockPos.asLong(bx + (i & 15), (sy << 4) + (i >> 8), bz + ((i >> 4) & 15));
                 long target = owner.applyAsLong(here);
                 if (target == here) continue;
-                captureSection(level, chunk, target, neighbors, heights);
+                captureSection(level, chunk, target, neighbors, sky);
                 if (owned(owner, BlockPos.offset(here, Direction.DOWN))) continue;
                 long below = BlockPos.offset(target, Direction.DOWN);
                 if (owned(owner, below)) {
-                    captureSection(level, chunk, below, neighbors, heights);
+                    captureSection(level, chunk, below, neighbors, sky);
                 } else {
                     for (var direction : HORIZONTAL) {
                         long beside = BlockPos.offset(here, direction);
                         long above = BlockPos.offset(beside, Direction.UP);
                         if (!owned(owner, beside) || !owned(owner, above)) continue;
-                        captureSection(level, chunk, beside, neighbors, heights);
-                        captureSection(level, chunk, above, neighbors, heights);
+                        captureSection(level, chunk, beside, neighbors, sky);
+                        captureSection(level, chunk, above, neighbors, sky);
                     }
                 }
             }
@@ -122,7 +120,7 @@ public final class PlanetSectionSamples {
     }
 
     private static void captureSection(ServerLevel level, LevelChunk chunk, long pos,
-            Long2ObjectOpenHashMap<ServerChunkSnapshot.Section> neighbors, Long2ObjectOpenHashMap<int[]> heights) {
+            Long2ObjectOpenHashMap<ServerChunkSnapshot.Section> neighbors, ServerChunkSnapshot.LiveSky sky) {
         if (level.isOutsideBuildHeight(BlockPos.getY(pos))) return;
         long key = SectionPos.blockToSection(pos);
         int x = SectionPos.x(key), z = SectionPos.z(key);
@@ -132,9 +130,7 @@ public final class PlanetSectionSamples {
             neighbors.put(key, null);
             return;
         }
-        long column = ChunkPos.asLong(x, z);
-        if (!heights.containsKey(column)) heights.put(column, ServerChunkSnapshot.heights(level, real));
-        neighbors.put(key, ServerChunkSnapshot.copySection(level, real, SectionPos.y(key), heights.get(column)));
+        neighbors.put(key, ServerChunkSnapshot.copySection(level, real, SectionPos.y(key), sky));
     }
 
     /** The column writer serializes edits. Padding samples only canonical inputs under that same lock. */

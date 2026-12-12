@@ -29,14 +29,16 @@ import net.minecraft.world.level.chunk.PalettedContainer;
 import net.minecraft.world.level.chunk.PalettedContainerRO;
 
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.ArrayBlockingQueue;
 
 /** Only owned palettes and lights cross from the chunk lifecycle into the Voxy storage worker. */
 record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections,
-                           Long2ObjectOpenHashMap<Section> neighbors) {
+                           Long2ObjectOpenHashMap<Section> neighbors, List<PackedHeights> packedHeights) {
     ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections) {
-        this(position, minSection, sections, null);
+        this(position, minSection, sections, null, List.of());
     }
     private static final Codec<PalettedContainer<BlockState>> STATES = PalettedContainer.codecRW(
             Block.BLOCK_STATE_REGISTRY, BlockState.CODEC, PalettedContainer.Strategy.SECTION_STATES,
@@ -84,30 +86,66 @@ record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections
         var minSection = level.getMinSection();
         var source = chunk.getSections();
         var sections = new Section[source.length];
-        var heights = heights(level, chunk);
+        var sky = new LiveSky(level.dimensionType().hasSkyLight());
         for (int index = 0; index < source.length; index++) {
-            sections[index] = copySection(level, chunk, minSection + index, heights);
+            sections[index] = copySection(level, chunk, minSection + index, sky);
         }
         var owners = PlanetSectionSamples.forGenerator(level.getChunkSource().getGenerator());
-        var neighbors = owners == null ? null : PlanetSectionSamples.capture(level, chunk, owners);
-        return new ServerChunkSnapshot(position, minSection, sections, neighbors);
+        var neighbors = owners == null ? null : PlanetSectionSamples.capture(level, chunk, owners, sky);
+        return new ServerChunkSnapshot(position, minSection, sections, neighbors, List.copyOf(sky.packed));
     }
 
-    static int[] heights(ServerLevel level, LevelChunk chunk) {
-        if (!level.dimensionType().hasSkyLight()) return null;
-        var heights = new int[256];
-        for (int z = 0; z < 16; z++) {
-            for (int x = 0; x < 16; x++) heights[x | z << 4] = chunk.getHeight(Heightmap.Types.WORLD_SURFACE, x, z) + 1;
+    private record PackedHeights(long[] words, int bits, int minY, int[] result) {
+        void unpack() {
+            unpackHeights(words, bits, minY, result);
         }
-        return heights;
     }
 
-    static Section copySection(ServerLevel level, LevelChunk chunk, int y, int[] heights) {
+    /** Owner-thread capture shared by the column and any folded-face neighbor sections. */
+    static final class LiveSky {
+        final boolean enabled;
+        private final List<PackedHeights> packed = new ArrayList<>();
+        private Long2ObjectOpenHashMap<int[]> columns;
+
+        LiveSky(boolean enabled) {
+            this.enabled = enabled;
+        }
+
+        int[] fallback(LevelChunk chunk) {
+            if (columns == null) columns = new Long2ObjectOpenHashMap<>();
+            long key = chunk.getPos().toLong();
+            int[] heights = columns.get(key);
+            if (heights != null) return heights;
+
+            heights = new int[256];
+            var type = Heightmap.Types.WORLD_SURFACE;
+            if (chunk.getClass() == LevelChunk.class) {
+                // getHeight primes a missing map before reading it.
+                if (!chunk.hasPrimedHeightmap(type)) chunk.getHeight(type, 0, 0);
+                var map = chunk.getOrCreateHeightmapUnprimed(type);
+                if (map.getClass() == Heightmap.class) {
+                    int bits = Mth.ceillog2(chunk.getHeight() + 1);
+                    packed.add(new PackedHeights(map.getRawData().clone(), bits, chunk.getMinBuildHeight(), heights));
+                    columns.put(key, heights);
+                    return heights;
+                }
+            }
+            // Chunk and heightmap subclasses can supply their own height semantics.
+            for (int z = 0; z < 16; z++) {
+                for (int x = 0; x < 16; x++) heights[x | z << 4] = chunk.getHeight(type, x, z) + 1;
+            }
+            columns.put(key, heights);
+            return heights;
+        }
+    }
+
+    static Section copySection(ServerLevel level, LevelChunk chunk, int y, LiveSky lighting) {
         var original = chunk.getSection(level.getSectionIndexFromSectionY(y));
         var location = SectionPos.of(chunk.getPos(), y);
         var engine = level.getLightEngine();
         var block = engine.getLayerListener(LightLayer.BLOCK).getDataLayerData(location);
-        var sky = heights == null ? null : engine.getLayerListener(LightLayer.SKY).getDataLayerData(location);
+        var sky = lighting.enabled ? engine.getLayerListener(LightLayer.SKY).getDataLayerData(location) : null;
+        int[] heights = lighting.enabled && sky == null ? lighting.fallback(chunk) : null;
         return new Section(original.getStates().copy(), copyBiomes(level, original.getBiomes()),
                 lightSampler(block == null ? null : block.copy(), sky == null ? null : sky.copy(), heights, y << 4));
     }
@@ -189,17 +227,23 @@ record ServerChunkSnapshot(ChunkPos position, int minSection, Section[] sections
         int bits = Mth.ceillog2(level.getHeight() + 1);
         int perLong = 64 / bits;
         if (packed.length * perLong < 256) return null;
-        long mask = (1L << bits) - 1;
         var heights = new int[256];
-        for (int index = 0; index < heights.length; index++) {
-            heights[index] = level.getMinBuildHeight() + (int) ((packed[index / perLong] >>> (index % perLong * bits)) & mask);
-        }
+        unpackHeights(packed, bits, level.getMinBuildHeight(), heights);
         return heights;
+    }
+
+    private static void unpackHeights(long[] packed, int bits, int minY, int[] heights) {
+        int perLong = 64 / bits;
+        long mask = (1L << bits) - 1;
+        for (int index = 0; index < heights.length; index++) {
+            heights[index] = minY + (int) ((packed[index / perLong] >>> (index % perLong * bits)) & mask);
+        }
     }
 
     Prepared voxelize(Mapper mapper, ArrayBlockingQueue<VoxelizedSection> buffers) {
         var prepared = new Prepared(this.position, this.sections.length, buffers, this.neighbors);
         try {
+            for (var heights : this.packedHeights) heights.unpack();
             for (int i = 0; i < this.sections.length; i++) {
                 var section = this.sections[i];
                 var voxels = buffers.poll();
