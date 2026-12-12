@@ -1,5 +1,9 @@
 package me.cortex.voxy.client.core.rendering;
 
+import it.unimi.dsi.fastutil.doubles.DoubleArrayList;
+import it.unimi.dsi.fastutil.doubles.DoubleArrays;
+import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongArrays;
 import it.unimi.dsi.fastutil.longs.Long2ByteOpenHashMap;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -139,17 +143,81 @@ public final class LodTargetPlan {
     }
 
     static long[] offscreen(LodDemandView view, float maxRadius, LongPredicate visible, BooleanSupplier superseded) {
-        var radial = select(view.omnidirectional(maxRadius), superseded);
-        if (radial == null) return null;
-        var candidates = new ArrayList<Target>();
-        for (var stage : radial.stages) {
-            if (superseded.getAsBoolean()) return null;
-            for (var target : stage) {
-                if (!visible.test(target.key())) candidates.add(target);
+        var radial = view.omnidirectional(maxRadius);
+        int detail = WorldEngine.MAX_LOD_LAYER;
+        int size = LodDemandView.sectionSize(detail);
+        var stages = new OffscreenStage[detail + 1];
+        for (int level = 0; level < stages.length; level++) stages[level] = new OffscreenStage();
+        var roots = radial.faces().isEmpty() ? null : new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+        for (var face : radial.faces().isEmpty() ? List.of(radial) : radial.faces()) {
+            var bounds = face.bounds();
+            double minBlockX = face.x() - face.radius(), maxBlockX = face.x() + face.radius();
+            double minBlockZ = face.z() - face.radius(), maxBlockZ = face.z() + face.radius();
+            if (bounds != null) {
+                minBlockX = Math.max(minBlockX, bounds.minX);
+                maxBlockX = Math.min(maxBlockX, bounds.maxX);
+                minBlockZ = Math.max(minBlockZ, bounds.minZ);
+                maxBlockZ = Math.min(maxBlockZ, bounds.maxZ);
+                if (minBlockX > maxBlockX || minBlockZ > maxBlockZ) continue;
+            }
+            for (int z = firstSection(minBlockZ, size); z <= lastSection(maxBlockZ, size); z++) {
+                for (int x = firstSection(minBlockX, size); x <= lastSection(maxBlockX, size); x++) {
+                    if (superseded.getAsBoolean()) return null;
+                    for (int y = Math.floorDiv(face.minY(), size); y <= Math.floorDiv(face.maxY() - 1, size); y++) {
+                        if (roots == null || roots.add(WorldEngine.getWorldSectionId(detail, x, y, z))) {
+                            addOffscreen(radial, visible, stages, detail, x, y, z);
+                        }
+                    }
+                }
             }
         }
-        candidates.sort(null);
-        return superseded.getAsBoolean() ? null : candidates.stream().mapToLong(Target::key).toArray();
+        int count = 0;
+        for (var stage : stages) {
+            if (superseded.getAsBoolean()) return null;
+            count += stage.keys.size();
+        }
+        long[] keys = new long[count];
+        double[] distances = new double[count];
+        int offset = 0;
+        for (var stage : stages) {
+            if (superseded.getAsBoolean()) return null;
+            int length = stage.keys.size();
+            stage.keys.getElements(0, keys, offset, length);
+            stage.distances.getElements(0, distances, offset, length);
+            offset += length;
+        }
+
+        it.unimi.dsi.fastutil.Arrays.quickSort(0, count, (left, right) -> {
+            int order = Double.compare(distances[left], distances[right]);
+            return order == 0 ? Long.compare(keys[left], keys[right]) : order;
+        }, (left, right) -> {
+            LongArrays.swap(keys, left, right);
+            DoubleArrays.swap(distances, left, right);
+        });
+        return superseded.getAsBoolean() ? null : keys;
+    }
+
+    private static final class OffscreenStage {
+        final LongArrayList keys = new LongArrayList();
+        final DoubleArrayList distances = new DoubleArrayList();
+    }
+
+    private static void addOffscreen(LodDemandView view, LongPredicate visible, OffscreenStage[] stages,
+                                     int detail, int x, int y, int z) {
+        double distance = view.visibleDistanceSquared(detail, x, y, z, null);
+        if (!Double.isFinite(distance)) return;
+        if (view.refines(detail, distance)) {
+            for (int octant = 0; octant < 8; octant++) {
+                addOffscreen(view, visible, stages, detail - 1, x * 2 + (octant & 1),
+                        y * 2 + (octant >> 2), z * 2 + ((octant >> 1) & 1));
+            }
+        } else {
+            long key = WorldEngine.getWorldSectionId(detail, x, y, z);
+            if (!visible.test(key)) {
+                stages[detail].keys.add(key);
+                stages[detail].distances.add(distance);
+            }
+        }
     }
 
     List<Target> unorderedStage(int detail) {
