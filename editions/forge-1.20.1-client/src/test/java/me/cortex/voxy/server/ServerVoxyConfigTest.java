@@ -3,10 +3,8 @@ package me.cortex.voxy.server;
 import com.electronwill.nightconfig.toml.TomlFormat;
 import org.junit.jupiter.api.Test;
 
-import org.junit.jupiter.api.io.TempDir;
-
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -49,15 +47,12 @@ class ServerVoxyConfigTest {
     }
 
     @Test
-    void generatesPackDefaultsAndPreservesExistingSettings(@TempDir Path directory) throws Exception {
-        ServerVoxyConfig.installDefaults(directory);
-        var path = directory.resolve(ServerVoxyConfig.FILE_NAME);
-        var generated = TomlFormat.instance().createParser().parse(Files.readString(path));
+    void generatedForgeDefaultsMatchTheAuramPreset() throws Exception {
         var defaults = TomlFormat.newConfig();
         ServerVoxyConfig.SPEC.correct(defaults);
-        assertEquals(defaults.valueMap(), generated.valueMap());
-        Files.writeString(path, "chunkJobs = 7");
-        ServerVoxyConfig.installDefaults(directory);
-        assertEquals("chunkJobs = 7", Files.readString(path));
+        try (var reader = new InputStreamReader(getClass().getResourceAsStream("/voxy-server.toml"), StandardCharsets.UTF_8)) {
+            var expected = TomlFormat.instance().createParser().parse(reader);
+            assertEquals(expected.valueMap(), defaults.valueMap());
+        }
     }
 }

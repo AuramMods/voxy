@@ -1,7 +1,11 @@
 package me.cortex.voxy.client.config;
 
 import com.electronwill.nightconfig.core.CommentedConfig;
+import com.electronwill.nightconfig.core.io.ParsingException;
+import com.electronwill.nightconfig.toml.TomlFormat;
 import com.google.common.collect.ImmutableList;
+import me.cortex.voxy.common.Logger;
+import me.cortex.voxy.server.ServerLodService;
 import me.cortex.voxy.server.ServerVoxyConfig;
 import me.jellysquid.mods.sodium.client.gui.options.Option;
 import me.jellysquid.mods.sodium.client.gui.options.OptionGroup;
@@ -10,18 +14,29 @@ import me.jellysquid.mods.sodium.client.gui.options.OptionPage;
 import me.jellysquid.mods.sodium.client.gui.options.control.SliderControl;
 import me.jellysquid.mods.sodium.client.gui.options.control.TickBoxControl;
 import me.jellysquid.mods.sodium.client.gui.options.storage.OptionStorage;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.server.IntegratedServer;
 import net.minecraft.network.chat.Component;
 import net.minecraftforge.common.ForgeConfigSpec.ConfigValue;
 import net.minecraftforge.fml.ModList;
+import net.minecraftforge.fml.loading.FMLConfig;
+import net.minecraftforge.fml.loading.FMLPaths;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.NoSuchFileException;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.util.List;
 import java.util.function.IntFunction;
 import java.util.function.Predicate;
 
 final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
     private static final String KEY = "voxy.config.server";
-    private final ServerVoxyConfig config = ServerVoxyConfig.instance();
-    private final CommentedConfig settings = this.config.snapshot();
+    private final Path template = FMLPaths.GAMEDIR.get().resolve(FMLConfig.defaultConfigPath())
+            .resolve(ServerVoxyConfig.FILE_NAME);
+    private final IntegratedServer server = Minecraft.getInstance().getSingleplayerServer();
+    private final CommentedConfig settings = this.load();
 
     static OptionPage create() {
         var storage = new VoxyServerConfigPage();
@@ -86,6 +101,25 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
                 .build();
     }
 
+    private CommentedConfig load() {
+        if (this.server != null) {
+            var active = ServerLodService.localConfig(this.server);
+            if (active != null) return active;
+        }
+        try (var reader = Files.newBufferedReader(this.template)) {
+            var config = TomlFormat.instance().createParser().parse(reader);
+            ServerVoxyConfig.SPEC.correct(config);
+            return config;
+        } catch (NoSuchFileException ignored) {
+            // Forge also starts with the spec defaults when no template exists.
+        } catch (IOException | ParsingException failure) {
+            Logger.warn("Could not read the Voxy server template", failure);
+        }
+        var defaults = TomlFormat.newConfig();
+        ServerVoxyConfig.SPEC.correct(defaults);
+        return defaults;
+    }
+
     @Override
     public CommentedConfig getData() {
         return this.settings;
@@ -93,6 +127,23 @@ final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
 
     @Override
     public void save() {
-        this.config.apply(this.settings);
+        var snapshot = CommentedConfig.copy(this.settings);
+        ServerVoxyConfig.SPEC.correct(snapshot);
+        try {
+            Files.createDirectories(this.template.getParent());
+            var temporary = Files.createTempFile(this.template.getParent(), "voxy-server-", ".tmp");
+            try {
+                try (var writer = Files.newBufferedWriter(temporary)) {
+                    TomlFormat.instance().createWriter().write(snapshot, writer);
+                }
+                Files.move(temporary, this.template, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } finally {
+                Files.deleteIfExists(temporary);
+            }
+        } catch (IOException failure) {
+            Logger.error("Could not save the Voxy server template", failure);
+            return;
+        }
+        if (this.server != null) ServerLodService.applyLocalConfig(this.server, snapshot);
     }
 }

@@ -1,5 +1,6 @@
 package me.cortex.voxy.server;
 
+import com.electronwill.nightconfig.core.CommentedConfig;
 import it.unimi.dsi.fastutil.longs.LongSet;
 import me.cortex.voxy.common.config.section.LodSectionStorage;
 import me.cortex.voxy.common.Logger;
@@ -200,6 +201,19 @@ public final class ServerLodService implements AutoCloseable {
             Logger.warn("Could not open local Voxy LOD terrain for " + key.location(), failure);
             return null;
         }
+    }
+
+    public static void applyLocalConfig(MinecraftServer server, CommentedConfig config) {
+        if (server.isDedicatedServer()) return;
+        server.execute(() -> {
+            var service = forServer(server);
+            if (service != null) service.config.apply(config);
+        });
+    }
+
+    public static CommentedConfig localConfig(MinecraftServer server) {
+        var service = forServer(server);
+        return service == null ? null : service.config.snapshot();
     }
 
     public static float clampLocalRadius(MinecraftServer server, float blocks) {

@@ -6,9 +6,9 @@ The LOD channel is optional. A Voxy client can still ingest terrain from a serve
 
 ## Server configuration
 
-Voxy generates `config/voxy-server.toml` in the Minecraft instance. On a dedicated server, edit that file and restart. In singleplayer, **Video Settings → Voxy Server** edits the same file and applies the settings to the running generator. Every world in the instance uses these settings.
+Forge manages `voxy-server.toml` as a server config. By default the live file is `<world>/serverconfig/voxy-server.toml`. With a server-config redirector installed, edit the file in the directory selected by the redirector and restart the server. To keep custom values from 0.4.70, copy them from `config/voxy-server.toml` if the redirected location differs.
 
-On upgrade, copy any custom values you want to keep from the old world's `serverconfig/voxy-server.toml` into the instance config. New configs use the bundled Auram defaults, including its ordered list of 14 spawn dimensions. Deleting a world preserves the settings.
+In singleplayer, **Video Settings → Voxy Server** updates the running world's settings when you apply changes. It also writes `defaultconfigs/voxy-server.toml` as a template for new configs. Without a template, Forge generates the Auram defaults below.
 
 | Option | Default | Controls |
 | --- | --- | --- |
@@ -19,7 +19,7 @@ On upgrade, copy any custom values you want to keep from the old world's `server
 | `premeshJobs` | `16` | Maximum in-flight saved-column conversions across all dimensions. Also controls how many workers can compress the resulting LOD sections. `idleChunkJobs` does not change this limit. |
 | `playerStreamKiBPerSecond` | `2048` | Voxy LOD bandwidth budget per remote player, in KiB/s at 20 TPS. |
 | `serverStreamKiBPerSecond` | `8192` | Combined Voxy LOD bandwidth budget for all remote players, in KiB/s at 20 TPS. |
-| `spawnDimensions` | [Bundled dimension list](../editions/forge-1.20.1-client/src/main/resources/voxy-server.toml) | Ordered list of dimensions with spawn anchors. IDs for missing dimensions can stay in the list. |
+| `spawnDimensions` | [Default dimension list](../editions/forge-1.20.1-client/src/test/resources/voxy-server.toml) | Ordered list of dimensions with spawn anchors. IDs for missing dimensions can stay in the list. |
 | `spawnAnchors` | `[]` | Optional overrides in `dimension=x,z` form using block coordinates. The Overworld uses its saved spawn and other dimensions default to X/Z `0,0`. |
 
 With players online, the generator prioritizes occupied dimensions. Distance bands are two chunks wide. Within the same band, the generator favors terrain in the player's horizontal look direction. Turning changes the priority of pending work. An occupied dimension can also contribute a configured spawn anchor, with a 16-chunk scheduling penalty so nearby player coverage comes first.

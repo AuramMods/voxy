@@ -7,12 +7,6 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.common.ForgeConfigSpec;
 import net.minecraftforge.fml.event.config.ModConfigEvent;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.FileAlreadyExistsException;
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.util.Objects;
 import java.util.List;
 
 public final class ServerVoxyConfig {
@@ -79,20 +73,9 @@ public final class ServerVoxyConfig {
         this.data = data;
     }
 
-    public static void installDefaults(Path configDir) {
-        // Forge otherwise seeds even COMMON configs from a stale defaultconfigs template.
-        try (var defaults = Objects.requireNonNull(ServerVoxyConfig.class.getResourceAsStream("/" + FILE_NAME))) {
-            Files.copy(defaults, configDir.resolve(FILE_NAME));
-        } catch (FileAlreadyExistsException existing) {
-            // Keep the operator's settings.
-        } catch (IOException failure) {
-            throw new UncheckedIOException("Could not install Voxy server config in " + configDir, failure);
-        }
-    }
-
     public static void onConfigLoad(ModConfigEvent.Loading event) {
         if (event.getConfig().getSpec() == SPEC) {
-            // Older servers sync a config of the same name into Forge's tracker on login.
+            // Keep the file Forge opened, including when a mod redirects server configs.
             instance = new ServerVoxyConfig(event.getConfig().getConfigData());
         }
     }
