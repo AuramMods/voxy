@@ -20,7 +20,7 @@ import java.util.function.Predicate;
 
 final class VoxyServerConfigPage implements OptionStorage<CommentedConfig> {
     private static final String KEY = "voxy.config.server";
-    private final ServerVoxyConfig config = ServerVoxyConfig.open();
+    private final ServerVoxyConfig config = ServerVoxyConfig.instance();
     private final CommentedConfig settings = this.config.snapshot();
 
     static OptionPage create() {

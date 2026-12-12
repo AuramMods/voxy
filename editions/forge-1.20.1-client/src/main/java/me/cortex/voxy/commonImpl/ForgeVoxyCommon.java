@@ -22,7 +22,9 @@ public class ForgeVoxyCommon extends VoxyCommon {
         PortalLodChannel.register();
         ServerVoxyConfig.installDefaults(FMLPaths.CONFIGDIR.get());
         ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON, ServerVoxyConfig.SPEC, ServerVoxyConfig.FILE_NAME);
-        FMLJavaModLoadingContext.get().getModEventBus().addListener(this::setup);
+        var modBus = FMLJavaModLoadingContext.get().getModEventBus();
+        modBus.addListener(ServerVoxyConfig::onConfigLoad);
+        modBus.addListener(this::setup);
         com.mojang.logging.LogUtils.getLogger().info("Initializing Voxy Common");
     }
 

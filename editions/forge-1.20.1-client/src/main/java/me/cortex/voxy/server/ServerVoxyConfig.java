@@ -5,7 +5,7 @@ import com.electronwill.nightconfig.core.file.CommentedFileConfig;
 import com.electronwill.nightconfig.toml.TomlFormat;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.common.ForgeConfigSpec;
-import net.minecraftforge.fml.config.ConfigTracker;
+import net.minecraftforge.fml.event.config.ModConfigEvent;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -34,6 +34,7 @@ public final class ServerVoxyConfig {
     public static final ForgeConfigSpec.ConfigValue<List<? extends String>> SPAWN_DIMENSIONS;
     public static final ForgeConfigSpec.ConfigValue<List<? extends String>> SPAWN_ANCHORS;
     private static final List<ForgeConfigSpec.ConfigValue<?>> OPTIONS;
+    private static ServerVoxyConfig instance;
     private final CommentedConfig data;
 
     static {
@@ -89,8 +90,15 @@ public final class ServerVoxyConfig {
         }
     }
 
-    public static ServerVoxyConfig open() {
-        return new ServerVoxyConfig(ConfigTracker.INSTANCE.fileMap().get(FILE_NAME).getConfigData());
+    public static void onConfigLoad(ModConfigEvent.Loading event) {
+        if (event.getConfig().getSpec() == SPEC) {
+            // Older servers sync a config of the same name into Forge's tracker on login.
+            instance = new ServerVoxyConfig(event.getConfig().getConfigData());
+        }
+    }
+
+    public static ServerVoxyConfig instance() {
+        return instance;
     }
 
     <T> T get(ForgeConfigSpec.ConfigValue<T> option) {

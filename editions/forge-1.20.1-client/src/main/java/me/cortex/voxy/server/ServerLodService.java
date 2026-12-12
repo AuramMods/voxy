@@ -77,7 +77,7 @@ public final class ServerLodService implements AutoCloseable {
     private ServerLodService(MinecraftServer server) throws IOException {
         this.server = server;
         this.root = server.getWorldPath(LevelResource.ROOT);
-        this.config = ServerVoxyConfig.open();
+        this.config = ServerVoxyConfig.instance();
         var path = Files.createDirectories(this.root.resolve("voxy-server")).resolve("world-id");
         if (Files.notExists(path)) Files.writeString(path, UUID.randomUUID().toString());
         this.worldId = UUID.fromString(Files.readString(path).trim());
