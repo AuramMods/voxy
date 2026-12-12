@@ -95,9 +95,9 @@ public final class CreateCarriageData {
         var trailing = bogey.trailing();
         if (leading.edge == null || trailing.edge == null || !dimension.equals(bogey.getDimension())) return false;
         var first = leading.getPosition(train.graph);
-        var second = trailing.getPosition(train.graph);
-        var center = first.add(second).scale(0.5);
-        var delta = first.subtract(second);
+        // Cubism's anchor puts both wheels in the leading wheel's frame at a fold.
+        var center = bogey.getAnchorPosition();
+        var delta = first.subtract(center);
         float yaw = (float) -Math.toDegrees(Math.atan2(delta.z, delta.x)) - 90.0F;
         float pitch = (float) Math.toDegrees(Math.atan2(delta.y, Math.hypot(delta.x, delta.z)));
         double distance = (((CreateTrackDistance) leading).voxy$signedTrackDistance()
