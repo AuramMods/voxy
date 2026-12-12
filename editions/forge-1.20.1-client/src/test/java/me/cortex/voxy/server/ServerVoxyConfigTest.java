@@ -3,7 +3,10 @@ package me.cortex.voxy.server;
 import com.electronwill.nightconfig.toml.TomlFormat;
 import org.junit.jupiter.api.Test;
 
-import java.util.List;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -16,8 +19,8 @@ class ServerVoxyConfigTest {
         ServerVoxyConfig.SPEC.correct(config);
 
         assertEquals(7, config.getInt("chunkJobs"));
-        assertEquals(4, config.getInt("idleChunkJobs"));
-        assertEquals(8, config.getInt("premeshJobs"));
+        assertEquals(16, config.getInt("idleChunkJobs"));
+        assertEquals(16, config.getInt("premeshJobs"));
         assertTrue(config.<Boolean>get("layeredPriority"));
     }
 
@@ -46,39 +49,15 @@ class ServerVoxyConfigTest {
     }
 
     @Test
-    void keepsTheWorldConfigWhenClientLoadingReplacesTheForgeSpec() {
-        var format = TomlFormat.instance();
-        var template = format.createParser().parse("""
-                distantGeneration = false
-                radiusChunks = 12
-                chunkJobs = 2
-                idleChunkJobs = 6
-                spawnDimensions = ["future:world", "minecraft:overworld"]
-                spawnAnchors = ["future:world=-64,32"]
-                """);
-        ServerVoxyConfig.SPEC.correct(template);
-        var worldConfig = format.createParser().parse(format.createWriter().writeToString(template));
-        assertTrue(ServerVoxyConfig.SPEC.isCorrect(worldConfig));
-
-        var server = new ServerVoxyConfig(worldConfig);
-        var clientDefaults = TomlFormat.newConfig();
-        ServerVoxyConfig.SPEC.correct(clientDefaults);
-        ServerVoxyConfig.SPEC.setConfig(clientDefaults);
-        try {
-            assertEquals(2, server.chunkJobs(true));
-            assertEquals(6, server.chunkJobs(false));
-            var snapshot = server.snapshot();
-            assertEquals(List.of("future:world", "minecraft:overworld"), snapshot.get("spawnDimensions"));
-            assertEquals(List.of("future:world=-64,32"), snapshot.get("spawnAnchors"));
-            snapshot.set("chunkJobs", 12);
-            snapshot.set("premeshJobs", 16);
-            server.apply(snapshot);
-            assertEquals(12, worldConfig.getInt("chunkJobs"));
-            assertEquals(16, server.get(ServerVoxyConfig.PREMESH_JOBS));
-            assertEquals(4, clientDefaults.getInt("chunkJobs"));
-            assertEquals(8, clientDefaults.getInt("premeshJobs"));
-        } finally {
-            ServerVoxyConfig.SPEC.setConfig(null);
-        }
+    void generatesPackDefaultsAndPreservesExistingSettings(@TempDir Path directory) throws Exception {
+        ServerVoxyConfig.installDefaults(directory);
+        var path = directory.resolve(ServerVoxyConfig.FILE_NAME);
+        var generated = TomlFormat.instance().createParser().parse(Files.readString(path));
+        var defaults = TomlFormat.newConfig();
+        ServerVoxyConfig.SPEC.correct(defaults);
+        assertEquals(defaults.valueMap(), generated.valueMap());
+        Files.writeString(path, "chunkJobs = 7");
+        ServerVoxyConfig.installDefaults(directory);
+        assertEquals("chunkJobs = 7", Files.readString(path));
     }
 }

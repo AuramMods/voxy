@@ -9,6 +9,7 @@ import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.ModLoadingContext;
 import net.minecraftforge.fml.common.Mod;
 import net.minecraftforge.fml.config.ModConfig;
+import net.minecraftforge.fml.loading.FMLPaths;
 import net.minecraftforge.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 
@@ -19,7 +20,8 @@ public class ForgeVoxyCommon extends VoxyCommon {
         LodChannel.register();
         DirectLodChannel.register();
         PortalLodChannel.register();
-        ModLoadingContext.get().registerConfig(ModConfig.Type.SERVER, ServerVoxyConfig.SPEC, ServerVoxyConfig.FILE_NAME);
+        ServerVoxyConfig.installDefaults(FMLPaths.CONFIGDIR.get());
+        ModLoadingContext.get().registerConfig(ModConfig.Type.COMMON, ServerVoxyConfig.SPEC, ServerVoxyConfig.FILE_NAME);
         FMLJavaModLoadingContext.get().getModEventBus().addListener(this::setup);
         com.mojang.logging.LogUtils.getLogger().info("Initializing Voxy Common");
     }

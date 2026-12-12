@@ -11,7 +11,7 @@
   "voxy.config.rendering": "Rendering",
   "voxy.config.server": "Voxy Server",
   "voxy.config.server.generation": "Distant generation",
-  "voxy.config.server.generation.tooltip": "Generate missing terrain. Saved chunks can still be converted to LODs when this is off. Apply updates the open singleplayer world and saves defaultconfigs/voxy-server.toml.",
+  "voxy.config.server.generation.tooltip": "Generate missing terrain. Saved chunks can still be converted to LODs when this is off. Apply saves config/voxy-server.toml for all local worlds.",
   "voxy.config.server.radius": "Server LOD radius",
   "voxy.config.server.radius.tooltip": "Generation and streaming radius in chunks for singleplayer or a dedicated server using this config.",
   "voxy.config.server.layeredPriority": "Layered Priority",

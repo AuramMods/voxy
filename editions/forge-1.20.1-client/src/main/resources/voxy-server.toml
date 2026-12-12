@@ -1,0 +1,30 @@
+#Generate missing Minecraft terrain. Saved chunks can always be converted to LODs.
+distantGeneration = true
+#Horizontal generation and streaming radius in Minecraft chunks.
+#Range: 1 ~ 2048
+radiusChunks = 256
+#Generate smaller radii across all targets before expanding to the next radius.
+layeredPriority = true
+#Maximum in-flight Voxy chunk jobs across all dimensions with players online.
+#Range: 1 ~ 64
+chunkJobs = 1
+#Maximum in-flight Voxy chunk jobs when no players are online.
+#Range: 1 ~ 64
+idleChunkJobs = 16
+#Maximum simultaneous saved-chunk to LOD conversion jobs, independent of terrain generation.
+#Range: 1 ~ 64
+premeshJobs = 16
+#Use Chunky to generate Minecraft terrain while idle, if installed.
+useChunky = true
+#Ignore the local host for distant generation in singleplayer. LAN guests still count.
+singleplayerIdleGeneration = false
+#Voxy terrain bandwidth per remote player in KiB/s at 20 TPS.
+#Range: 1 ~ 16384
+playerStreamKiBPerSecond = 2048
+#Total Voxy terrain bandwidth for remote players in KiB/s at 20 TPS.
+#Range: 1 ~ 16384
+serverStreamKiBPerSecond = 8192
+#Ordered spawn generation dimensions. Absent dimensions are skipped.
+spawnDimensions = ["minecraft:overworld", "minecraft:the_nether", "aether:the_aether", "twilightforest:twilight_forest", "atum:atum", "minecraft:the_end", "midnight:the_midnight", "astral_dimension:astral_dimension", "deeperdarker:otherside", "ad_astra:glacio", "ad_astra:mars", "ad_astra:venus", "ad_astra:moon", "ad_astra:mercury"]
+#Optional spawn overrides as dimension=x,z using block coordinates.
+spawnAnchors = []

@@ -7,7 +7,12 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.common.ForgeConfigSpec;
 import net.minecraftforge.fml.config.ConfigTracker;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
+import java.nio.file.FileAlreadyExistsException;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 import java.util.List;
 
 public final class ServerVoxyConfig {
@@ -40,22 +45,26 @@ public final class ServerVoxyConfig {
         LAYERED_PRIORITY = builder.comment("Generate smaller radii across all targets before expanding to the next radius.")
                 .define("layeredPriority", true);
         ONLINE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs across all dimensions with players online.")
-                .defineInRange("chunkJobs", 4, 1, MAX_CHUNK_JOBS);
+                .defineInRange("chunkJobs", 1, 1, MAX_CHUNK_JOBS);
         IDLE_CHUNK_JOBS = builder.comment("Maximum in-flight Voxy chunk jobs when no players are online.")
-                .defineInRange("idleChunkJobs", 4, 1, MAX_CHUNK_JOBS);
+                .defineInRange("idleChunkJobs", 16, 1, MAX_CHUNK_JOBS);
         PREMESH_JOBS = builder.comment("Maximum simultaneous saved-chunk to LOD conversion jobs, independent of terrain generation.")
-                .defineInRange("premeshJobs", 8, 1, MAX_CHUNK_JOBS);
+                .defineInRange("premeshJobs", 16, 1, MAX_CHUNK_JOBS);
         USE_CHUNKY = builder.comment("Use Chunky to generate Minecraft terrain while idle, if installed.")
                 .define("useChunky", true);
         SINGLEPLAYER_IDLE_GENERATION = builder.comment("Ignore the local host for distant generation in singleplayer. LAN guests still count.")
                 .define("singleplayerIdleGeneration", false);
         PLAYER_STREAM_RATE = builder.comment("Voxy terrain bandwidth per remote player in KiB/s at 20 TPS.")
-                .defineInRange("playerStreamKiBPerSecond", 512, 1, MAX_STREAM_KIB_PER_SECOND);
+                .defineInRange("playerStreamKiBPerSecond", 2048, 1, MAX_STREAM_KIB_PER_SECOND);
         SERVER_STREAM_RATE = builder.comment("Total Voxy terrain bandwidth for remote players in KiB/s at 20 TPS.")
-                .defineInRange("serverStreamKiBPerSecond", 2048, 1, MAX_STREAM_KIB_PER_SECOND);
+                .defineInRange("serverStreamKiBPerSecond", 8192, 1, MAX_STREAM_KIB_PER_SECOND);
         SPAWN_DIMENSIONS = builder.comment("Ordered spawn generation dimensions. Absent dimensions are skipped.")
                 .defineListAllowEmpty("spawnDimensions",
-                        List.of("minecraft:overworld", "minecraft:the_nether", "minecraft:the_end"),
+                        List.of("minecraft:overworld", "minecraft:the_nether", "aether:the_aether",
+                                "twilightforest:twilight_forest", "atum:atum", "minecraft:the_end",
+                                "midnight:the_midnight", "astral_dimension:astral_dimension", "deeperdarker:otherside",
+                                "ad_astra:glacio", "ad_astra:mars", "ad_astra:venus",
+                                "ad_astra:moon", "ad_astra:mercury"),
                         value -> value instanceof String id && isDimensionId(id));
         SPAWN_ANCHORS = builder.comment("Optional spawn overrides as dimension=x,z using block coordinates.")
                 .defineListAllowEmpty("spawnAnchors", List.<String>of(),
@@ -69,15 +78,19 @@ public final class ServerVoxyConfig {
         this.data = data;
     }
 
-    static ServerVoxyConfig open(Path worldRoot) {
-        // The client can replace Forge's shared server spec with an in-memory copy after the world opens.
-        var tracked = ConfigTracker.INSTANCE.fileMap().get(FILE_NAME).getConfigData();
-        if (tracked instanceof CommentedFileConfig file) return new ServerVoxyConfig(file);
+    public static void installDefaults(Path configDir) {
+        // Forge otherwise seeds even COMMON configs from a stale defaultconfigs template.
+        try (var defaults = Objects.requireNonNull(ServerVoxyConfig.class.getResourceAsStream("/" + FILE_NAME))) {
+            Files.copy(defaults, configDir.resolve(FILE_NAME));
+        } catch (FileAlreadyExistsException existing) {
+            // Keep the operator's settings.
+        } catch (IOException failure) {
+            throw new UncheckedIOException("Could not install Voxy server config in " + configDir, failure);
+        }
+    }
 
-        var file = CommentedFileConfig.builder(worldRoot.resolve("serverconfig").resolve(FILE_NAME)).sync().build();
-        file.load();
-        SPEC.correct(file);
-        return new ServerVoxyConfig(file);
+    public static ServerVoxyConfig open() {
+        return new ServerVoxyConfig(ConfigTracker.INSTANCE.fileMap().get(FILE_NAME).getConfigData());
     }
 
     <T> T get(ForgeConfigSpec.ConfigValue<T> option) {
@@ -96,13 +109,13 @@ public final class ServerVoxyConfig {
         return parseAnchor(value) != null;
     }
 
-    CommentedConfig snapshot() {
+    public CommentedConfig snapshot() {
         var config = TomlFormat.newConfig();
         for (var value : OPTIONS) config.set(value.getPath(), this.get(value));
         return config;
     }
 
-    void apply(CommentedConfig config) {
+    public void apply(CommentedConfig config) {
         for (var value : OPTIONS) this.data.set(value.getPath(), config.get(value.getPath()));
         if (this.data instanceof CommentedFileConfig file) file.save();
     }

@@ -21,7 +21,7 @@
   "voxy.config.rendering.shaderShadowDistance.blocks": "%s 方块",
   "voxy.config.server": "Voxy 服务器",
   "voxy.config.server.generation": "远景生成",
-  "voxy.config.server.generation.tooltip": "生成缺失的地形。关闭后仍可将已保存的区块转换为远景。应用设置会更新打开的单人世界，并保存 defaultconfigs/voxy-server.toml。",
+  "voxy.config.server.generation.tooltip": "生成缺失的地形。关闭后仍可将已保存的区块转换为远景。应用设置会将所有本地世界的配置保存到 config/voxy-server.toml。",
   "voxy.config.server.radius": "服务器远景半径",
   "voxy.config.server.radius.tooltip": "生成和传输远景的半径，以区块为单位。适用于单人世界或使用此配置的专用服务器。",
   "voxy.config.server.onlineJobs": "在线区块任务",
