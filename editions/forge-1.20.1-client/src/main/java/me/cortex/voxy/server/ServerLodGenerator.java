@@ -598,13 +598,14 @@ final class ServerLodGenerator {
         if (!this.generationOn || visits[0] < 0) return;
         long running = this.active.values().stream()
                 .filter(job -> !job.backfill && (job.ticket != null || job.write != null)).count();
+        if (running >= limit) return;
         var ready = this.active.entrySet().stream()
                 .filter(entry -> !entry.getValue().backfill && entry.getValue().write == null && entry.getValue().ticket == null)
                 .map(entry -> priorityAt(anchors, entry.getKey()))
                 .filter(java.util.Objects::nonNull)
                 .sorted(PRIORITY)
                 .toList();
-        if (ready.isEmpty() || running >= limit) return;
+        if (ready.isEmpty()) return;
         var frontier = this.nextCandidate(anchors, visits);
         if (visits[0] < 0) return;
         for (var candidate : ready) {
