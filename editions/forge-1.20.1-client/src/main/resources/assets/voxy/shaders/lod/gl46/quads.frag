@@ -247,19 +247,7 @@ vec2 getBaseUV() {
 
 
 #ifdef PATCHED_SHADER
-struct VoxyFragmentParameters {
-    //TODO: pass in derivative data
-    vec4 sampledColour;
-    vec2 tile;
-    vec2 uv;
-    uint face;
-    uint modelId;
-    vec2 lightMap;
-    vec4 tinting;
-    uint customId;//Same as iris's modelId
-};
-
-void voxy_emitFragment(VoxyFragmentParameters parameters);
+#import <voxy:compat/fragment_parameters.glsl>
 #if defined TRANSLUCENT && defined VOXY_WATER_DEPTH_TEST
 layout(binding = 3) uniform sampler2D nearOpaqueDepthTex;
 bool voxy_inFrontOfNearDepth(float nearDepth);
@@ -598,21 +586,31 @@ void main() {
     }
     #endif
 
+    vec3 cameraOffset = fragTrackLocalPosition - cameraSubPos;
+    if (strip >= 0) {
+        // Horizontal distance belongs to the model's face, including across a fold.
+        cameraOffset = transpose(mat3(planetRotation[strip])) * planetRelative(strip, storageSection.xyz, fragTrackLocalPosition);
+    }
+    uint modelFace = getFace();
+    VoxyFragmentParameters parameters = VoxyFragmentParameters(colour, tile, texPos, modelFace, modelId,
+        getLightmapUv(interData.y), tint, model.customId, modelFace, int((interData.w >> 8u) & 15u),
+        dot(cameraOffset.xz, cameraOffset.xz));
+
     #ifdef VOXY_PORTAL_TRANSLUCENCY
     if (owner != 0u) {
-        voxy_emitPortalTranslucent(
-            VoxyFragmentParameters(colour, tile, texPos, getFace(), modelId, getLightmapUv(interData.y), tint, model.customId),
+        voxy_emitPortalTranslucent(parameters,
             owner, fragTrackLocalPosition - cameraSubPos, voxyPortalOpaqueDistance);
         return;
     }
     #endif
-    uint face = faceTowardViewer(getFace());
+    uint face = faceTowardViewer(modelFace);
     if (strip >= 0) {
         vec3 normal = vec3(face >= 4u, face < 2u, face >= 2u && face < 4u) * ((face & 1u) == 0u ? -1.0 : 1.0);
         normal = mat3(planetRotation[strip]) * normal;
         face = (abs(normal.y) > 0.5 ? 0u : abs(normal.z) > 0.5 ? 2u : 4u) + uint(normal.x + normal.y + normal.z > 0.0);
     }
-    voxy_emitFragment(VoxyFragmentParameters(colour, tile, texPos, face, modelId, getLightmapUv(interData.y), tint, model.customId));
+    parameters.face = face;
+    voxy_emitFragment(parameters);
 
     #endif
 }
