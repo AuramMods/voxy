@@ -1,0 +1,23 @@
+#version 450 core
+
+layout(binding = 0) uniform sampler2D depthTex;
+layout(location = 1) uniform vec2 scaleFactor;
+layout(location = 2) uniform bool matchNearTerrain;
+layout(location = 3) uniform mat4 nearProjectionInverse;
+layout(location = 4) uniform mat4 lodProjection;
+
+#import <voxy:util/depthutils.glsl>
+
+in vec2 UV;
+
+void main() {
+    float vanillaDepth = texture(depthTex, UV * scaleFactor).r;
+    if (vanillaDepth == FAR) discard;
+    gl_FragDepth = NEAR;
+    if (matchNearTerrain) {
+        // Test uncovered LOD sections against the depth actually drawn by nearby geometry.
+        vec4 nearView = nearProjectionInverse * vec4(UV * 2.0 - 1.0, vanillaDepth * 2.0 - 1.0, 1.0);
+        vec4 lodClip = lodProjection * nearView;
+        gl_FragDepth = clamp(lodClip.z / lodClip.w * 0.5 + 0.5, 0.0, 1.0);
+    }
+}

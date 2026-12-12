@@ -1,0 +1,319 @@
+#version 450
+#extension GL_ARB_gpu_shader_int64 : enable
+
+layout(local_size_x = 128) in;
+
+#define DRAW_BUFFER_BINDING 1
+#define DRAW_COUNT_BUFFER_BINDING 2
+#define SECTION_METADATA_BUFFER_BINDING 3
+#ifdef VOXY_DIRECT_TARGETS
+#define DIRECT_COVER_BINDING 4
+#import <voxy:lod/gl46/direct_cover.glsl>
+#else
+#define VISIBILITY_BUFFER_BINDING 4
+#endif
+#define INDIRECT_SECTION_LOOKUP_BINDING 5
+#define POSITION_SCRATCH_BINDING 6
+#define POSITION_SCRATCH_ACCESS writeonly
+
+#import <voxy:lod/section.glsl>
+#import <voxy:lod/gl46/bindings.glsl>
+
+//https://github.com/KhronosGroup/GLSL/blob/master/extensions/ext/GL_EXT_shader_16bit_storage.txt
+// adds support for uint8_t which can use for compact visibility buffer
+
+
+#ifdef VOXY_DRAW_TRACE
+layout(binding = VOXY_DRAW_TRACE_BINDING, std430) restrict buffer LodDrawTrace {
+    uint traceCount;
+    uint traceInputCount;
+    uint traceWords[];
+};
+#endif
+
+#ifdef HAS_STATISTICS
+layout(binding = STATISTICS_BUFFER_BINDING, std430) restrict buffer statisticsBuffer {
+    uint visibleSectionCounts[5];
+    uint quadCounts[5];
+};
+#endif
+
+/*
+    uint  count;
+    uint  instanceCount;
+    uint  firstIndex;
+    int  baseVertex;
+    uint  baseInstance;
+    */
+
+layout(binding = TRANSLUCENT_DISTANCE_BUFFER_BINDING, std430) restrict buffer TranslucentCommandCount {
+    uint[] translucentCommandData;
+};
+
+//Note: if i want reverse indexing i need to use the index buffer offset to offset
+void writeCmd(uint idx, uint instance, uint offset, uint quadCount) {
+    DrawCommand cmd;
+    cmd.count = quadCount * 6;
+    cmd.instanceCount = 1;
+    cmd.firstIndex = 0;
+    cmd.baseVertex = int(offset)<<2;
+    cmd.baseInstance = instance;
+    cmdBuffer[idx] = cmd;
+}
+
+#ifdef VOXY_SHADOW_BOUNDS
+vec4 voxyShadowBounds(vec4 bounds);
+float voxyShadowReceiverEdge(float edge);
+
+#import <voxy:lod/gl46/shadow_tiles.glsl>
+
+layout(binding = 9, std430) readonly restrict buffer DirtyShadowTiles {
+    uint dirtyShadowTiles[];
+};
+
+bool outsideShadowReceivers(SectionMeta meta, uint detail, ivec3 ipos) {
+    // The metadata encloses the occupied blocks. Include face insets and voxel overhang.
+    float blockScale = float(1u << detail);
+    vec3 size = (vec3(extractAABBSize(meta)) * 0.5 + 1.0) * blockScale;
+    vec3 origin = vec3(((ipos << detail) - baseSectionPos) << 5);
+    vec3 center = (MVP * vec4(origin + vec3(extractAABBOffset(meta)) * blockScale
+                              + size - blockScale, 1.0)).xyz;
+    vec3 radius = abs(MVP[0].xyz) * size.x + abs(MVP[1].xyz) * size.y + abs(MVP[2].xyz) * size.z;
+    vec3 lower = center - radius;
+    vec3 upper = center + radius;
+    vec4 projected = voxyShadowBounds(vec4(lower.xy, upper.xy));
+    if (any(greaterThan(projected.xy, vec2(1.0001))) || any(lessThan(projected.zw, vec2(-1.0001)))) return true;
+
+    if (shadowTileResolution != 0) {
+        // Dirty tiles are expanded by one texel for rasterization at tile boundaries.
+        ivec4 tiles = shadowTileRect(projected, shadowTileResolution);
+        bool coversDirtyTile = false;
+        for (int y = tiles.y; y <= tiles.w && !coversDirtyTile; ++y) {
+            for (int x = tiles.x; x <= tiles.z; ++x) {
+                if (dirtyShadowTiles[y * SHADOW_TILE_COUNT + x] != 0u) {
+                    coversDirtyTile = true;
+                    break;
+                }
+            }
+        }
+        if (!coversDirtyTile) return true;
+    }
+
+    for (int i = 0; i < 4; ++i) {
+        vec3 plane = shadowReceiverPlanes[i].xyz;
+        if (plane.xy == vec2(0.0)) continue;
+        vec2 support = mix(projected.xy, projected.zw, greaterThanEqual(plane.xy, vec2(0.0)));
+        if (dot(plane.xy, support) < voxyShadowReceiverEdge(plane.z)) return true;
+    }
+    return false;
+}
+#endif
+
+void main() {
+    bool shadowPass = shadowSectionLimit != 0u;
+    uint inputCount = shadowPass ? min(sectionCount, shadowSectionLimit) : sectionCount;
+    if (gl_GlobalInvocationID.x >= inputCount) {
+        return;
+    }
+    uint sectionId = indirectLookup[gl_GlobalInvocationID.x];
+    SectionMeta meta = sectionData[sectionId];
+    #ifdef VOXY_DIRECT_TARGETS
+    if (lookupCoverMask(extractRawPos(meta)) < 0) return;
+    #endif
+    uint detail = extractDetail(meta);
+    ivec3 ipos = extractPosition(meta);
+    #ifdef VOXY_SHADOW_BOUNDS
+    if (planetFaceCount == 0 && shadowPass && linearShadowPass == 0u && worldCurveData.x == 0.0 && outsideShadowReceivers(meta, detail, ipos)) return;
+    #endif
+
+
+
+    #ifdef VOXY_DIRECT_TARGETS
+    bool shouldRender = true;
+    bool renderTemporally = false;
+    #else
+    uint dat = shadowPass ? 0u : visibilityData[sectionId];
+    bool shouldRender = shadowPass || (dat&0x7fffffffu) == frameId;
+    bool renderTemporally = !shadowPass && (dat&0x80000000u)==0;
+    #endif
+
+
+
+    if (shouldRender) {
+
+        #ifdef HAS_STATISTICS
+        atomicAdd(visibleSectionCounts[detail], 1);
+        #endif
+
+        uint ptr = extractQuadStart(meta);
+        ivec3 relative = cameraRelativeSection(ipos, detail);
+        uint drawId = gl_GlobalInvocationID.x;
+
+        positionBuffer[drawId] = extractRawPos(meta);
+        uvec4 counts = meta.b;
+
+        if (shadowPass) {
+            // All seven opaque buckets share one contiguous span and position.
+            uvec4 high = counts >> 16u;
+            uvec4 low = counts & 0xffffu;
+            uint quads = high.x + high.y + high.z + high.w + low.y + low.z + low.w;
+            if (quads <= SHARED_INDEX_QUAD_CAPACITY) {
+                if (quads != 0u) {
+                    writeCmd(atomicAdd(opaqueDrawCount, 1u), drawId, ptr + low.x, quads);
+                }
+                #ifdef HAS_STATISTICS
+                atomicAdd(quadCounts[detail], quads);
+                #endif
+                return;
+            }
+        }
+
+        //TODO implicit command merging
+        uint msk = 0;
+        msk |= uint(((counts.y      &0xFFFFu)!=0) && (shadowPass || relative.y>-1))<<0;
+        msk |= uint((((counts.y>>16)&0xFFFFu)!=0) && (shadowPass || relative.y<1 ))<<1;
+        msk |= uint(((counts.z      &0xFFFFu)!=0) && (shadowPass || relative.z>-1))<<2;
+        msk |= uint((((counts.z>>16)&0xFFFFu)!=0) && (shadowPass || relative.z<1 ))<<3;
+        msk |= uint(((counts.w      &0xFFFFu)!=0) && (shadowPass || relative.x>-1))<<4;
+        msk |= uint((((counts.w>>16)&0xFFFFu)!=0) && (shadowPass || relative.x<1 ))<<5;
+
+        msk |= uint(((counts.x>>16)&0xFFFFu)!=0)<<6;
+
+
+        uint cmdCnt = bitCount(msk);
+        #ifdef VOXY_DRAW_TRACE
+        if (!shadowPass && (cmdCnt != 0u || (counts.x & 0xffffu) != 0u)) {
+            uint row = atomicAdd(traceCount, 1u);
+            if (row < VOXY_DRAW_TRACE_CAPACITY) {
+                uvec2 raw = extractRawPos(meta);
+                traceWords[row * 3u] = raw.x;
+                traceWords[row * 3u + 1u] = raw.y;
+                traceWords[row * 3u + 2u] = ptr;
+            }
+        }
+        #endif
+        uint cmdPtr = atomicAdd(opaqueDrawCount, cmdCnt);
+
+        uint tCmdPtr = 0;
+        if (renderTemporally) {
+            tCmdPtr = atomicAdd(temporalOpaqueDrawCount, cmdCnt) + TEMPORAL_OFFSET;
+        }
+
+        //TODO: make totalQuads also have temporal amount
+        #ifdef HAS_STATISTICS
+        uint totalQuads = 0;
+        #endif
+
+        uint count = 0;
+        //Translucency
+        count = counts.x&0xFFFFu;
+        if (!shadowPass && count != 0) {
+            uint tp = atomicAdd(translucentDrawCount, 1)+TRANSLUCENT_WRITE_BASE;
+            translucentCommandData[tp] = drawId;
+            uvec3 absRel = abs(relative);
+            uint distToCamera = (absRel.x+absRel.y+absRel.z)<<detail;
+            //The -1 is because we want 0 to TRANSLUCENT_WRITE_BASE, exclusive of ending, not inclusive (0->1023)
+            distToCamera = (TRANSLUCENT_WRITE_BASE-1)-min(distToCamera, (TRANSLUCENT_WRITE_BASE-1));
+            atomicAdd(translucentCommandData[distToCamera], 1);
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //Double sided quads
+        count = (counts.x>>16)&0xFFFFu;
+        if (count != 0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //Down
+        count = (counts.y)&0xFFFFu;
+        if (((msk&(1u<<0))!=0)) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //Up
+        count = (counts.y>>16)&0xFFFFu;
+        if ((msk&(1u<<1))!=0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //North
+        count = (counts.z)&0xFFFFu;
+        if ((msk&(1u<<2))!=0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //South
+        count = (counts.z>>16)&0xFFFFu;
+        if ((msk&(1u<<3))!=0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //West
+        count = (counts.w)&0xFFFFu;
+        if ((msk&(1u<<4))!=0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        //East
+        count = (counts.w>>16)&0xFFFFu;
+        if ((msk&(1u<<5))!=0) {
+            writeCmd(cmdPtr++, drawId, ptr, count);
+            if (renderTemporally) {
+                writeCmd(tCmdPtr++, drawId, ptr, count);
+            }
+            #ifdef HAS_STATISTICS
+            totalQuads += count;
+            #endif
+        }
+        ptr += count;
+
+        #ifdef HAS_STATISTICS
+        atomicAdd(quadCounts[detail], totalQuads);
+        #endif
+    }
+}
