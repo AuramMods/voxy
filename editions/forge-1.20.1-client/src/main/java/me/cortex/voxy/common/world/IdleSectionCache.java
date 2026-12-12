@@ -1,12 +1,18 @@
 package me.cortex.voxy.common.world;
 
-import java.util.LinkedHashMap;
+import it.unimi.dsi.fastutil.HashCommon;
+import it.unimi.dsi.fastutil.objects.Object2ObjectLinkedOpenHashMap;
 
 /** Shared by the renderer and server engines. Only released, clean sections enter this cache. */
 final class IdleSectionCache {
-    private record Key(ActiveSectionTracker tracker, long section) {}
+    private record Key(ActiveSectionTracker tracker, long section) {
+        @Override
+        public int hashCode() {
+            return 31 * System.identityHashCode(tracker) + Long.hashCode(HashCommon.mix(section));
+        }
+    }
 
-    private final LinkedHashMap<Key, WorldSection> sections = new LinkedHashMap<>();
+    private final Object2ObjectLinkedOpenHashMap<Key, WorldSection> sections = new Object2ObjectLinkedOpenHashMap<>();
     private final int capacity;
 
     IdleSectionCache(int capacity) {
@@ -31,9 +37,7 @@ final class IdleSectionCache {
         }
         tracker.idleSections++;
         if (this.sections.size() > this.capacity) {
-            var entries = this.sections.values().iterator();
-            var oldest = entries.next();
-            entries.remove();
+            var oldest = this.sections.removeFirst();
             oldest.tracker.idleSections--;
             oldest._releaseArray();
         }
