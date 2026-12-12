@@ -25,8 +25,6 @@ import java.util.UUID;
 import java.util.function.LongFunction;
 import java.util.function.LongConsumer;
 import java.util.function.Consumer;
-import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -92,8 +90,8 @@ public final class DirectLodTerrain {
     private final LongLinkedOpenHashSet cachedDowngrades = new LongLinkedOpenHashSet();
     private long nextDowngrade = System.nanoTime();
     private long earlyDowngrade = LodStageScheduler.NO_DOWNGRADE;
-    private final Set<Long> unavailable = ConcurrentHashMap.newKeySet();
-    private final Set<Long> warmTiles = ConcurrentHashMap.newKeySet();
+    private final ConcurrentTileSet unavailable = new ConcurrentTileSet();
+    private final ConcurrentTileSet warmTiles = new ConcurrentTileSet();
     private final ConcurrentLinkedQueue<Long> refreshed = new ConcurrentLinkedQueue<>();
     private final LongArrayList changedTiles = new LongArrayList();
     private GlBuffer maskBuffer = new GlBuffer(32, true);
@@ -275,7 +273,7 @@ public final class DirectLodTerrain {
             this.current = selected;
             this.revealCenter = LodVisibilityOrder.Center.from(selected.demand.primary());
             this.wanted = selected.keys;
-            this.warmTiles.removeIf(selected.keys::contains);
+            this.warmTiles.removeSelected(selected.keys);
             this.warmCursor = 0;
             if (LodWorkTrace.ENABLED) {
                 int revision = ++this.viewId;
