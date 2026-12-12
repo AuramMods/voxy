@@ -51,7 +51,7 @@ public class VoxyConfig
 
     public boolean enabled = true;
     public boolean enableRendering = true;
-    public List<String> renderingDimensionBlacklist = List.of("nomadictents:*");
+    volatile DimensionBlacklist renderingDimensionBlacklist = new DimensionBlacklist(List.of("nomadictents:*"));
     public boolean ingestEnabled = true;
     public float sectionRenderDistance = 8;
     public int shaderShadowDistance = 0;
@@ -254,9 +254,12 @@ public class VoxyConfig
         return isRenderingEnabled() && !isRenderingBlacklisted(dimension);
     }
 
+    public void setRenderingDimensionBlacklist(List<String> entries) {
+        this.renderingDimensionBlacklist = entries == null ? null : new DimensionBlacklist(entries);
+    }
+
     boolean isRenderingBlacklisted(ResourceLocation dimension) {
-        if (this.renderingDimensionBlacklist == null || dimension == null) return false;
-        return this.renderingDimensionBlacklist.contains(dimension.toString())
-                || this.renderingDimensionBlacklist.contains(dimension.getNamespace() + ":*");
+        DimensionBlacklist rules = this.renderingDimensionBlacklist;
+        return rules != null && rules.contains(dimension);
     }
 }
