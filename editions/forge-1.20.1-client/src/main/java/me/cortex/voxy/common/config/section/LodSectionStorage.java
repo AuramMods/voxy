@@ -18,6 +18,7 @@ import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.DriverManager;
 import java.sql.SQLException;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.List;
@@ -41,6 +42,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
 
     // One decoded tile occupies about 256 KiB. Bound the per-dimension working set.
     private final LinkedHashMap<Long, StoredTile> recentReads = new LinkedHashMap<>(16, 0.75f, true);
+    private final DecoderPool decoders = new DecoderPool();
     private final Connection db;
 
     private static final class StoredTile {
@@ -53,8 +55,15 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
             this.encoded = encoded;
         }
 
-        synchronized LodSectionSnapshot decodeOnce(long key) throws IOException {
-            if (decoded == null) decoded = decode(key, encoded);
+        synchronized LodSectionSnapshot decodeOnce(long key, DecoderPool decoders) throws IOException {
+            if (decoded == null) {
+                DecoderScratch scratch = decoders.borrow();
+                try {
+                    decoded = decode(key, encoded, scratch);
+                } finally {
+                    decoders.release(scratch);
+                }
+            }
             return decoded;
         }
     }
@@ -320,7 +329,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
             }
         }
         try {
-            return new Revision(tile.revision, tile.decodeOnce(key));
+            return new Revision(tile.revision, tile.decodeOnce(key, this.decoders));
         } catch (IOException ex) {
             throw storageFailure(ex);
         }
@@ -489,6 +498,7 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
     public synchronized void close() {
         try {
             this.recentReads.clear();
+            this.decoders.close();
             this.db.close();
         } catch (SQLException ex) {
             throw storageFailure(ex);
@@ -560,10 +570,34 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
         }
     }
 
-    private static LodSectionSnapshot decode(long key, byte[] data) throws IOException {
+    private static final class DecoderPool {
+        // Retain at most 256 KiB per storage. Concurrent readers can always borrow more.
+        private static final int MAX_IDLE = 8;
+        private final ArrayDeque<DecoderScratch> idle = new ArrayDeque<>();
+        private boolean closed;
+
+        synchronized DecoderScratch borrow() {
+            DecoderScratch scratch = idle.pollLast();
+            return scratch == null ? new DecoderScratch() : scratch;
+        }
+
+        synchronized void release(DecoderScratch scratch) {
+            if (!closed && idle.size() < MAX_IDLE) idle.addLast(scratch);
+        }
+
+        synchronized void close() {
+            closed = true;
+            idle.clear();
+        }
+    }
+
+    private static final class DecoderScratch {
+        final byte[] encoded = new byte[SECTION_IO_BUFFER_SIZE];
+        final LongBuffer wordsView = ByteBuffer.wrap(encoded).asLongBuffer();
+    }
+
+    private static LodSectionSnapshot decode(long key, byte[] data, DecoderScratch scratch) throws IOException {
         try (var input = new DataInputStream(new InflaterInputStream(new ByteArrayInputStream(data)))) {
-            byte[] encoded = new byte[SECTION_IO_BUFFER_SIZE];
-            LongBuffer wordsView = ByteBuffer.wrap(encoded).asLongBuffer();
             int level = WorldEngine.getLevel(key);
             byte children = input.readByte();
             SurfaceDataCoverage coverage = switch (input.readUnsignedByte()) {
@@ -571,24 +605,24 @@ public final class LodSectionStorage extends SectionStorage implements AutoClose
                 case 1 -> SurfaceDataCoverage.raw(level);
                 case 2 -> {
                     long[] words = new long[((1 << (3 * (level + 1))) + 63) / 64];
-                    readLongs(input, encoded, wordsView, words);
+                    readLongs(input, scratch, words);
                     yield SurfaceDataCoverage.fromWords(level, words);
                 }
                 default -> throw new IOException("Unknown server section coverage mode");
             };
             long[] voxels = new long[WorldSection.SECTION_VOLUME];
-            readLongs(input, encoded, wordsView, voxels);
+            readLongs(input, scratch, voxels);
             if (input.read() != -1) throw new IOException("Unexpected data after stored Voxy section");
             return new LodSectionSnapshot(key, children, coverage, voxels);
         }
     }
 
-    private static void readLongs(DataInputStream input, byte[] encoded, LongBuffer wordsView, long[] target)
+    private static void readLongs(DataInputStream input, DecoderScratch scratch, long[] target)
             throws IOException {
         for (int offset = 0; offset < target.length; ) {
-            int count = Math.min(wordsView.capacity(), target.length - offset);
-            input.readFully(encoded, 0, count * Long.BYTES);
-            wordsView.get(0, target, offset, count);
+            int count = Math.min(scratch.wordsView.capacity(), target.length - offset);
+            input.readFully(scratch.encoded, 0, count * Long.BYTES);
+            scratch.wordsView.get(0, target, offset, count);
             offset += count;
         }
     }
