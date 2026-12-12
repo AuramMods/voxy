@@ -11,7 +11,8 @@ record LodDemandSet(List<LodDemandView> views, boolean hasMainView) {
     }
 
     boolean retains(long key) {
-        for (var view : this.views) {
+        for (int i = 0; i < this.views.size(); i++) {
+            var view = this.views.get(i);
             if (view.inRetentionRange(key)) return true;
         }
         return false;
@@ -34,7 +35,8 @@ record LodDemandSet(List<LodDemandView> views, boolean hasMainView) {
 
     boolean refines(long key, double distanceMarginSquared) {
         int detail = WorldEngine.getLevel(key);
-        for (var view : this.views) {
+        for (int i = 0; i < this.views.size(); i++) {
+            var view = this.views.get(i);
             if (view.refines(detail, view.visibleDistanceSquared(key) / distanceMarginSquared)) return true;
         }
         return false;
