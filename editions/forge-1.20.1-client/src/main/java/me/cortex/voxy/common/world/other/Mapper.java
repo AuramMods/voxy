@@ -66,6 +66,7 @@ public class Mapper {
 
     private final ReentrantLock biomeLock = new ReentrantLock();
     private final ConcurrentHashMap<String, BiomeEntry> biome2biomeEntry = new ConcurrentHashMap<>(2000,0.75f, 10);
+    private final ConcurrentHashMap<ResourceLocation, BiomeEntry> biomesByLocation = new ConcurrentHashMap<>();
     private final ObjectArrayList<BiomeEntry> biomeId2biomeEntry = new ObjectArrayList<>();
 
     private Consumer<StateEntry> newStateCallback;
@@ -187,6 +188,11 @@ public class Mapper {
                 if (this.biome2biomeEntry.put(bentry.biome, bentry) != null) {
                     throw new IllegalStateException("Multiple mappings for biome entry");
                 }
+                ResourceLocation location = ResourceLocation.tryParse(bentry.biome);
+                // Preserve exact stored names: a bare name never matched a qualified holder key.
+                if (location != null && bentry.biome.equals(location.toString())) {
+                    this.biomesByLocation.put(location, bentry);
+                }
             } else {
                 throw new IllegalStateException("Unknown entryType");
             }
@@ -253,18 +259,19 @@ public class Mapper {
         return entry;
     }
 
-    private BiomeEntry registerNewBiome(String biome) {
+    private BiomeEntry registerNewBiome(ResourceLocation biome) {
         BiomeEntry entry;
         Consumer<BiomeEntry> callback;
         this.biomeLock.lock();
         try {
-            entry = this.biome2biomeEntry.get(biome);
+            entry = this.biomesByLocation.get(biome);
             if (entry != null) return entry;
 
-            entry = new BiomeEntry(this.biomeId2biomeEntry.size(), biome);
+            entry = new BiomeEntry(this.biomeId2biomeEntry.size(), biome.toString());
             this.storage.putIdMapping(entry.id | (BIOME_TYPE<<30), ByteBuffer.wrap(entry.serialize()));
             this.biomeId2biomeEntry.add(entry);
-            this.biome2biomeEntry.put(biome, entry);
+            this.biome2biomeEntry.put(entry.biome, entry);
+            this.biomesByLocation.put(biome, entry);
             callback = this.newBiomeCallback;
         } finally {
             this.biomeLock.unlock();
@@ -322,8 +329,8 @@ public class Mapper {
     }
 
     public int getIdForBiome(Holder<Biome> biome) {
-        String biomeId = biome.unwrapKey().get().location().toString();
-        var entry = this.biome2biomeEntry.get(biomeId);
+        ResourceLocation biomeId = biome.unwrapKey().get().location();
+        var entry = this.biomesByLocation.get(biomeId);
         if (entry == null) {
             entry = this.registerNewBiome(biomeId);
         }
