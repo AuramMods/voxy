@@ -5,9 +5,8 @@ import me.cortex.voxy.client.core.rendering.util.UploadStream;
 import org.lwjgl.system.MemoryUtil;
 
 import java.util.Arrays;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.function.IntUnaryOperator;
 
 public final class BiomeBlendPalette {
@@ -17,24 +16,55 @@ public final class BiomeBlendPalette {
     public static final int FLUID_PALETTE_BASE = PALETTE_CAPACITY;
     public static final int FLUID_PALETTE_CAPACITY = 512;
     public static final int NORMAL_COLOUR_BASE = FLUID_PALETTE_BASE + FLUID_PALETTE_CAPACITY;
-    private final ConcurrentHashMap<Integer, Integer> fluidIndices = new ConcurrentHashMap<>();
-    private final AtomicInteger nextFluidIndex = new AtomicInteger();
-    private volatile boolean fluidFullWarned;
+    private final PaletteIndices indices = new PaletteIndices(0, PALETTE_CAPACITY, null);
+    private final PaletteIndices fluidIndices = new PaletteIndices(FLUID_PALETTE_BASE, FLUID_PALETTE_CAPACITY,
+            "Fluid blend palette full (512 entries); further colours keep biome edges");
+
+    private final class PaletteIndices {
+        // A positive slot holds the palette index plus one.
+        private static final int UNSET = 0;
+        private static final int FULL = -1;
+        private final AtomicIntegerArray slots = new AtomicIntegerArray(1 << 15);
+        private final int uploadBase;
+        private final int capacity;
+        private final String fullWarning;
+        private int nextIndex;
+
+        PaletteIndices(int uploadBase, int capacity, String fullWarning) {
+            this.uploadBase = uploadBase;
+            this.capacity = capacity;
+            this.fullWarning = fullWarning;
+        }
+
+        int indexFor(int abgr) {
+            int red = (abgr >>> 3) & 31;
+            int green = (abgr >>> 11) & 31;
+            int blue = (abgr >>> 19) & 31;
+            int key = red | (green << 5) | (blue << 10);
+            int slot = slots.get(key);
+            if (slot == UNSET) slot = assign(key, abgr);
+            return slot == FULL ? -1 : slot - 1;
+        }
+
+        private synchronized int assign(int key, int abgr) {
+            int slot = slots.get(key);
+            if (slot != UNSET) return slot;
+
+            int index = nextIndex++;
+            if (index >= capacity) {
+                if (index == capacity && fullWarning != null) me.cortex.voxy.common.Logger.warn(fullWarning);
+                slot = FULL;
+            } else {
+                pending.add(new int[]{uploadBase + index, abgr | 0xFF000000});
+                slot = index + 1;
+            }
+            slots.set(key, slot);
+            return slot;
+        }
+    }
 
     public int indexForFluid(int abgr) {
-        if (this.disabled) return -1;
-        return this.fluidIndices.computeIfAbsent(abgr & 0xF8F8F8, ignored -> {
-            int index = this.nextFluidIndex.getAndIncrement();
-            if (index >= FLUID_PALETTE_CAPACITY) {
-                if (!this.fluidFullWarned) {
-                    this.fluidFullWarned = true;
-                    me.cortex.voxy.common.Logger.warn("Fluid blend palette full (512 entries); further colours keep biome edges");
-                }
-                return -1;
-            }
-            this.pending.add(new int[]{FLUID_PALETTE_BASE + index, abgr | 0xFF000000});
-            return index;
-        });
+        return disabled ? -1 : fluidIndices.indexFor(abgr);
     }
 
     public record Snapshot(int[] colours, int[] rowBaseByModelId, int stride, int tintRevision) {
@@ -48,8 +78,6 @@ public final class BiomeBlendPalette {
     }
     private volatile Snapshot snapshot = Snapshot.EMPTY;
     private final int[] lastTintChange = new int[1 << 16];
-    private final ConcurrentHashMap<Integer, Integer> indices = new ConcurrentHashMap<>();
-    private final AtomicInteger nextIndex = new AtomicInteger();
     private final ConcurrentLinkedQueue<int[]> pending = new ConcurrentLinkedQueue<>();
     private volatile boolean disabled;
     public Snapshot snapshot() { return snapshot; }
@@ -70,13 +98,7 @@ public final class BiomeBlendPalette {
     }
     public void disable() { disabled = true; }
     public int indexFor(int abgr) {
-        if (disabled) return -1;
-        return indices.computeIfAbsent(abgr & 0xF8F8F8, ignored -> {
-            int index = nextIndex.getAndIncrement();
-            if (index >= PALETTE_CAPACITY) return -1;
-            pending.add(new int[]{index, abgr | 0xFF000000});
-            return index;
-        });
+        return disabled ? -1 : indices.indexFor(abgr);
     }
     public boolean drainUploads(GlBuffer buffer) {
         boolean wrote = false; int[] entry;
