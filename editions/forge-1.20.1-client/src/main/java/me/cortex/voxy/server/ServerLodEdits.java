@@ -7,6 +7,7 @@ import me.cortex.voxy.commonImpl.mixin.minecraft.AccessorChunkMap;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.phys.AABB;
 
 import java.io.EOFException;
 import java.util.Map;
@@ -248,9 +249,22 @@ final class ServerLodEdits {
     private static boolean isNearPlayer(Column column) {
         int x = ChunkPos.getX(column.position);
         int z = ChunkPos.getZ(column.position);
-        for (var player : column.level.players()) {
+        var players = column.level.players();
+        for (var player : players) {
             var center = player.chunkPosition();
             if (Math.abs(center.x - x) <= NEAR_RADIUS_CHUNKS && Math.abs(center.z - z) <= NEAR_RADIUS_CHUNKS) return true;
+        }
+
+        if (players.isEmpty()) return false;
+        var foldedDistance = PlanetSectionSamples.streamDistance(column.level.getChunkSource().getGenerator());
+        if (foldedDistance == null) return false;
+
+        // Adjacent planet faces can be far apart in storage but share the player's visible terrain.
+        var bounds = new AABB(x * 16.0, column.level.getMinBuildHeight(), z * 16.0,
+                (x + 1) * 16.0, column.level.getMaxBuildHeight(), (z + 1) * 16.0);
+        double range = NEAR_RADIUS_CHUNKS * 16.0;
+        for (var player : players) {
+            if (foldedDistance.applyAsDouble(player.position(), bounds) <= range * range) return true;
         }
         return false;
     }
