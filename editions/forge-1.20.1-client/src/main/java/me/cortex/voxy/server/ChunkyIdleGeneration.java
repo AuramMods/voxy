@@ -1,8 +1,9 @@
 package me.cortex.voxy.server;
 
 import me.cortex.voxy.common.Logger;
-import me.cortex.voxy.commonImpl.mixin.chunky.AccessorTaskLoader;
+import me.cortex.voxy.commonImpl.ChunkyTaskBudget;
 import me.cortex.voxy.commonImpl.ChunkyTaskHooks;
+import me.cortex.voxy.commonImpl.mixin.chunky.AccessorTaskLoader;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -61,12 +62,14 @@ final class ChunkyIdleGeneration {
 
     private static final class Run {
         final GenerationTask task;
+        final ChunkyTaskBudget budget;
         volatile boolean returned;
         boolean failed;
         long elapsed;
 
-        Run(GenerationTask task) {
+        Run(GenerationTask task, int limit) {
             this.task = task;
+            this.budget = new ChunkyTaskBudget(limit);
         }
 
         void run() {
@@ -157,7 +160,7 @@ final class ChunkyIdleGeneration {
         return total <= 0 ? null : new GenerationCoverage.Count(Math.min(this.run.task.getCount(), total), total, false);
     }
 
-    Status generate(Target next) {
+    Status generate(Target next, int limit) {
         if (this.resetting) return Status.WAITING;
         if (this.resetFailed) return Status.NATIVE;
         if (!next.equals(this.target)) {
@@ -179,7 +182,10 @@ final class ChunkyIdleGeneration {
                 this.clearActive();
                 return Status.COMPLETE;
             }
-            if (!this.run.returned) return Status.OWNED;
+            if (!this.run.returned) {
+                this.run.budget.setLimit(limit);
+                return Status.OWNED;
+            }
             if (!this.paused || this.run.failed) {
                 // The iterator can finish submitting requests before its last world futures finish.
                 if (!this.run.failed && !this.run.task.getChunkIterator().hasNext()
@@ -194,7 +200,7 @@ final class ChunkyIdleGeneration {
             this.rememberProgress();
             this.run = null;
         }
-        if (!this.chunky.getGenerationTasks().isEmpty()) return Status.WAITING;
+        if (limit == 0 || !this.chunky.getGenerationTasks().isEmpty()) return Status.WAITING;
         var id = next.dimension().location().toString();
         var world = this.chunky.getServer().getWorld(id).orElse(null);
         if (world == null) return Status.NATIVE;
@@ -209,8 +215,8 @@ final class ChunkyIdleGeneration {
         var previous = this.checkpoints.get(next);
         var task = previous == null ? new GenerationTask(this.chunky, selection)
                 : new GenerationTask(this.chunky, selection, previous.count(), previous.elapsed(), false);
-        var running = new Run(task);
-        ((ChunkyTaskHooks) task).voxy$ownTask(next::contains, this.completedChunks::add);
+        var running = new Run(task, limit);
+        ((ChunkyTaskHooks) task).voxy$ownTask(next::contains, this.completedChunks::add, running.budget);
         if (this.chunky.getGenerationTasks().putIfAbsent(world.getName(), task) == null) {
             this.run = running;
             this.paused = false;

@@ -1,10 +1,13 @@
 package me.cortex.voxy.commonImpl.mixin.chunky;
 
+import com.llamalad7.mixinextras.injector.ModifyExpressionValue;
 import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import com.llamalad7.mixinextras.injector.wrapoperation.WrapOperation;
 import com.llamalad7.mixinextras.injector.v2.WrapWithCondition;
+import me.cortex.voxy.commonImpl.ChunkyTaskBudget;
 import me.cortex.voxy.commonImpl.ChunkyTaskHooks;
 import net.minecraft.world.level.ChunkPos;
+import org.popcraft.chunky.GenerationTask;
 import org.popcraft.chunky.GenerationTask.Progress;
 import org.popcraft.chunky.platform.Sender;
 import org.popcraft.chunky.shape.Shape;
@@ -23,11 +26,37 @@ import java.util.function.LongPredicate;
 abstract class MixinGenerationTask implements ChunkyTaskHooks {
     @Unique private LongPredicate voxy$inBounds;
     @Unique private LongConsumer voxy$completedChunk;
+    @Unique private ChunkyTaskBudget voxy$budget;
 
     @Override
-    public void voxy$ownTask(LongPredicate inBounds, LongConsumer completedChunk) {
+    public void voxy$ownTask(LongPredicate inBounds, LongConsumer completedChunk, ChunkyTaskBudget budget) {
         this.voxy$inBounds = inBounds;
         this.voxy$completedChunk = completedChunk;
+        this.voxy$budget = budget;
+    }
+
+    @ModifyExpressionValue(method = "run", at = @At(value = "INVOKE", target =
+            "Lorg/popcraft/chunky/iterator/ChunkIterator;hasNext()Z"))
+    private boolean voxy$awaitCapacity(boolean hasNext) {
+        if (!hasNext || this.voxy$budget == null) return hasNext;
+        try {
+            return this.voxy$budget.acquire();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            var task = (GenerationTask) (Object) this;
+            task.stop(task.isCancelled());
+            return false;
+        }
+    }
+
+    @Inject(method = "update", at = @At("HEAD"))
+    private void voxy$completePosition(int x, int z, boolean generated, CallbackInfo ci) {
+        if (this.voxy$budget != null) this.voxy$budget.complete();
+    }
+
+    @Inject(method = "stop", at = @At("RETURN"))
+    private void voxy$wakeWorker(boolean cancelled, CallbackInfo ci) {
+        if (this.voxy$budget != null) this.voxy$budget.stop();
     }
 
     @WrapWithCondition(method = "update", at = @At(value = "INVOKE", target =
