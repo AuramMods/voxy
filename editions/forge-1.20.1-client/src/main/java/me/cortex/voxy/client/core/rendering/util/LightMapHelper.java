@@ -7,8 +7,12 @@ import net.minecraft.client.Minecraft;
 
 public class LightMapHelper {
     public static void bind(int lightingIndex) {
+        bind(lightingIndex, getLightmapTextureId());
+    }
+
+    public static void bind(int lightingIndex, int texture) {
         glBindSampler(lightingIndex, 0);
-        glBindTextureUnit(lightingIndex, getLightmapTextureId());
+        glBindTextureUnit(lightingIndex, texture);
     }
 
     public static int getLightmapTextureId() {

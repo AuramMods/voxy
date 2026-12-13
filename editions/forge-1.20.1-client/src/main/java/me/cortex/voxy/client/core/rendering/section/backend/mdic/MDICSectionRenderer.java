@@ -7,7 +7,9 @@ import me.cortex.voxy.common.util.ExceptionCleanup;
 import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.VoxyClient;
 import me.cortex.voxy.client.VoxyKeyBindings;
+import me.cortex.voxy.client.compat.PlanetTerrainBatches;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
+import me.cortex.voxy.client.core.NormalRenderPipeline;
 import me.cortex.voxy.client.core.IrisVoxyRenderPipeline;
 import me.cortex.voxy.client.core.PortalLodDraw;
 import me.cortex.voxy.client.core.rendering.hierachical.HierarchicalOcclusionTraverser;
@@ -71,6 +73,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     private static final int DRAW_TRACE_CAPACITY = 8192;
     private static final int[] CLEAR_STENCIL = {0};
     private final Shader terrainShader;
+    private final int opaqueLightmapAtlas;
+    private final int translucentLightmapAtlas;
     private final boolean supportsPortalGbuffer;
     private final int portalId;
     private boolean portalUniformsBound;
@@ -168,6 +172,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             var builder = Shader.make()
                     .apply(this.properties::apply)
                     .defineIf("TAA_PATCH", taa != null)
+                    .defineIf("VOXY_NATIVE_FACE_LIGHTMAP", pipeline instanceof NormalRenderPipeline)
                     .defineIf("VOXY_PORTAL_GBUFFER", this.supportsPortalGbuffer)
                     .defineIf("VOXY_DIRECT_TARGETS", pipeline.getDirectTerrain() != null)
                     .defineIf("DEBUG_RENDER", false)
@@ -188,12 +193,14 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
             //TODO: find a more robust/nicer way todo this
             this.terrainShader = tryCompilePatchedOrNormal(builder, opaqueFrag, frag);
+            this.opaqueLightmapAtlas = glGetUniformLocation(this.terrainShader.id(), "voxyUseFaceLightmap");
             this.portalId = this.supportsPortalGbuffer ? glGetUniformLocation(this.terrainShader.id(), "voxyPortalId") : -1;
 
             String translucentFrag = pipeline.patchTranslucentShader(this, frag);
             translucentFrag = translucentFrag==null?frag:translucentFrag;
 
             this.translucentTerrainShader = tryCompilePatchedOrNormal(builder.define("TRANSLUCENT"), translucentFrag, frag);
+            this.translucentLightmapAtlas = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyUseFaceLightmap");
             this.portalTranslucentId = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalTranslucentId");
             this.portalDepthProjection = glGetUniformLocation(this.translucentTerrainShader.id(), "voxyPortalDepthProjection");
 
@@ -272,13 +279,17 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
 
-    private void bindRenderingBuffers(MDICViewport viewport) {
+    private void bindRenderingBuffers(MDICViewport viewport, int lightmapAtlasUniform) {
         glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, this.geometryManager.getGeometryBuffer().id);
         me.cortex.voxy.client.compat.distant.TrackLodReplacement.bind();
         this.modelStore.bind(3, 4, 0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, viewport.positionScratchBuffer.id);
-        LightMapHelper.bind(1);
+        int atlas = lightmapAtlasUniform < 0 || viewport.portalDraw != null ? 0
+                : PlanetTerrainBatches.nativeLightmapAtlas(Minecraft.getInstance().level);
+        if (lightmapAtlasUniform >= 0) glUniform1i(lightmapAtlasUniform, atlas == 0 ? 0 : 1);
+        if (atlas == 0) LightMapHelper.bind(1);
+        else LightMapHelper.bind(1, atlas);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, viewport.nearTerrainSections.id);
         if (this.pipeline.getDirectTerrain() != null) this.pipeline.getDirectTerrain().bind();
 
@@ -317,7 +328,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             glStencilFunc(GL_EQUAL, 1 | OPAQUE_COVERAGE_BIT, nearMask);
             glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
         }
-        this.bindRenderingBuffers(viewport);
+        this.bindRenderingBuffers(viewport, this.opaqueLightmapAtlas);
 
         glMemoryBarrier(GL_COMMAND_BARRIER_BIT|GL_SHADER_STORAGE_BARRIER_BIT);//Barrier everything is needed
         glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
@@ -409,7 +420,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void drawTranslucentList(MDICViewport viewport) {
-        this.bindRenderingBuffers(viewport);
+        this.bindRenderingBuffers(viewport, this.translucentLightmapAtlas);
         glMemoryBarrier(GL_COMMAND_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
         glProvokingVertex(GL_FIRST_VERTEX_CONVENTION);
         glMultiDrawElementsIndirectCountARB(GL_TRIANGLES, GL_UNSIGNED_SHORT, TRANSLUCENT_OFFSET * 5L * 4,

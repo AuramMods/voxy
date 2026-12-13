@@ -11,8 +11,20 @@ vec2 getLightmapUv(uint index) {
 
 layout(binding = LIGHTING_SAMPLER_BINDING) uniform sampler2D lightSampler;
 
-vec4 getLighting(uint index) {
-    return textureLod(lightSampler, getLightmapUv(index), 0);
+#ifdef VOXY_NATIVE_FACE_LIGHTMAP
+uniform bool voxyUseFaceLightmap;
+#endif
+
+vec4 getLighting(uint index, int planetFace) {
+    vec2 uv = getLightmapUv(index);
+    #ifdef VOXY_NATIVE_FACE_LIGHTMAP
+    if (voxyUseFaceLightmap) {
+        int rows = textureSize(lightSampler, 0).y / 16;
+        int row = planetFace >= 0 && planetFace < rows - 1 ? planetFace + 1 : 0;
+        uv.y = (uv.y + float(row)) / float(rows);
+    }
+    #endif
+    return textureLod(lightSampler, uv, 0);
 }
 #endif
 

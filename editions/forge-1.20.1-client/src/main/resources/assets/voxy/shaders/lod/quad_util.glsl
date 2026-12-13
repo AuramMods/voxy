@@ -83,7 +83,7 @@ uint packVec4(vec4 vec) {
 float computeDirectionalFaceTint(bool isShaded, uint face);
 #endif
 
-uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uint lodLevel, uint face) {
+uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uint lodLevel, uint face, int planetFace) {
     uvec3 attributes = uvec3(0);
 
     uint lighting = extractLightId(quad);
@@ -107,7 +107,7 @@ uvec3 makeRemainingAttributes(const in BlockModel model, const in Quad quad, uin
     bool isShaded = modelIsShaded(model);
     bool hasAO = isShaded;
 
-    vec4 tinting = getLighting(lighting);
+    vec4 tinting = getLighting(lighting, planetFace);
 
     uint conditionalTinting = tintColour;
 
@@ -206,7 +206,7 @@ vec4 decodeFluidCorners(const in Quad rawQuad, float lodScale) {
     return heights;
 }
 
-void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool generateAttributes) {
+void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool generateAttributes, int planetFace) {
     uint lodLevel = getLoDLevel(sPos);
     float lodScale = 1<<lodLevel;
     ivec3 lodPos = getLoDPosition(sPos);
@@ -221,7 +221,7 @@ void setupQuad(out QuadData quad, const in Quad rawQuad, uvec2 sPos, bool genera
 
     if (generateAttributes) {
         quad.attributeData.x = makeQuadFlags(faceData, modelId, quadSize, model, face);
-        quad.attributeData.yzw = makeRemainingAttributes(model, rawQuad, lodLevel, face);
+        quad.attributeData.yzw = makeRemainingAttributes(model, rawQuad, lodLevel, face, planetFace);
         quad.attributeData.w |= ((model.flagsA >> 13u) & 1u) << 15u;
         if (modelUsesBalancedLeafCutout(model)) {
             quad.attributeData.w |= makeBalancedLeafSeed(rawQuad, lodPos, lodLevel, face) << 16u;
