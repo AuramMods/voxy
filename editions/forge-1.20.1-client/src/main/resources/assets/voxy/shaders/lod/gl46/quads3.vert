@@ -76,18 +76,18 @@ void main() {
     taaOffset = taaShift();
     #endif
 
-    QuadData quad;
+    Quad rawQuad = quadData[uint(gl_VertexID)>>2];
     uvec2 pos = positionBuffer[gl_BaseInstance];
-    setupQuad(quad, quadData[uint(gl_VertexID)>>2], pos, (gl_VertexID&3) == 1);
+    uint detail = getLoDLevel(pos);
+    ivec3 origin = (getLoDPosition(pos) << detail) * 32;
+    int face = planetFaceCount > 0 ? planetFaceAt(origin.xz + ivec2(extractPos(rawQuad).xz) * (1 << detail)) : -1;
+    QuadData quad;
+    setupQuad(quad, rawQuad, pos, (gl_VertexID&3) == 1, face);
 
     uint cornerId = gl_VertexID&3;
-
     trackLocalPosition = getQuadCornerPoint(quad, cornerId);
-    ivec3 origin = (getLoDPosition(pos) << getLoDLevel(pos)) * 32;
-    int face = planetFaceCount > 0 ? planetFaceAt(origin.xz + ivec2(extractPos(quadData[uint(gl_VertexID)>>2]).xz) * (1 << getLoDLevel(pos))) : -1;
     storageSection = ivec4(origin, face);
     #ifdef VOXY_DIRECT_TARGETS
-    uint detail = getLoDLevel(pos);
     coverLocalPosition = planetFaceCount > 0 ? trackLocalPosition : trackLocalPosition - vec3(((getLoDPosition(pos) << detail) - baseSectionPos) * 32);
     coverMask = ivec2(lookupCoverMask(pos), 1 << detail);
     #endif
