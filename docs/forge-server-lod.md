@@ -28,6 +28,8 @@ Once the configured radius around every player and every spawn anchor in an occu
 
 When nobody is online, Voxy fills the configured spawn areas in order. With Chunky enabled, it starts the next area once Chunky finishes the current one, without waiting for the saved columns to become LODs. The console reports generation and `premesh` rates separately by dimension every 60 seconds. Percentages and chunks left describe LOD coverage, not how much Minecraft terrain exists on disk. Fully covered dimensions move to a `Completed` line that shows their combined chunk count. Sampled coverage stays in the progress list. Start a disposable server with `-Dvoxy.traceServerLodJobs=true` to log individual ticket acquisitions and releases.
 
+With `singleplayerIdleGeneration` enabled, Voxy keeps the same Chunky task and progress bar while the host plays alone. It admits no new positions while player chunks are pending and limits work to one position at a time when the average tick exceeds 50 ms. Otherwise, `idleChunkJobs` caps concurrent positions while the host is online. Chunky's own limit still applies. A LAN guest pauses idle generation.
+
 When Minecraft saves a full chunk in an eligible area, Voxy queues its position for import. This also covers manually started Chunky runs. The queue is bounded; if saves outrun conversion, Voxy revisits the affected area. Chunk saves never wait for LOD compression.
 
 To measure compression scaling independently of Minecraft region reads and tick rate, run `VOXY_BENCH_PREMESH=1 ./gradlew test --tests '*ServerColumnWriterTest' --rerun-tasks` from `editions/forge-1.20.1-client`. The benchmark compares the same adjacent columns with one, four, and eight compression workers, and verifies that each column was committed.

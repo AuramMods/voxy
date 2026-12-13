@@ -275,15 +275,16 @@ final class ServerLodGenerator {
 
         boolean useChunky = this.chunky != null && this.generationOn && this.service.config().get(ServerVoxyConfig.USE_CHUNKY);
         if (this.chunky != null) {
-            this.chunky.tick(useChunky, playersOnline || limit == 0 || overBudget,
+            this.chunky.tick(useChunky, playersOnline,
                     (key, count) -> this.countCompleted(key, DistantGenerationReport.Mode.CHUNKY, count));
         }
         boolean allowIdle = !playersOnline || (this.generationOn && !foregroundBusy && this.hasFullForegroundCoverage(foreground));
         Anchor idle = null;
         Anchor chunkyAnchor = null;
-        if (!playersOnline && useChunky && limit > 0 && !overBudget) {
+        if (!playersOnline && useChunky) {
+            int chunkyLimit = !hasPlayers && limit > 0 ? Integer.MAX_VALUE : limit;
             var next = IdleTerrainScheduler.select(background, this::needsChunkyTerrain,
-                    this::generateWithChunky,
+                    anchor -> this.generateWithChunky(anchor, chunkyLimit),
                     anchor -> this.chunkyCompleted.add(anchor.scanKey()));
             if (next == null) {
                 this.chunky.pause();
@@ -403,7 +404,7 @@ final class ServerLodGenerator {
         return selected;
     }
 
-    private ChunkyIdleGeneration.Status generateWithChunky(Anchor anchor) {
+    private ChunkyIdleGeneration.Status generateWithChunky(Anchor anchor, int limit) {
         // Chunky's circle cannot express a face's clipped footprint.
         if (anchor.columns().projected()) {
             this.chunky.pause();
@@ -411,7 +412,7 @@ final class ServerLodGenerator {
         }
         var target = anchor.chunkyTarget(this.layers);
         this.chunky.pauseUnless(target);
-        return this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING : this.chunky.generate(target);
+        return this.hasNativeTicket(anchor.level()) ? ChunkyIdleGeneration.Status.WAITING : this.chunky.generate(target, limit);
     }
 
     private Set<Anchor> includeChunkyScans(Set<Anchor> anchors) {
