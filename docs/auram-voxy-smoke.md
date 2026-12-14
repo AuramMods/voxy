@@ -72,6 +72,12 @@ The macOS smoke client used three chunks of near render distance. It crossed mul
 
 The original screenshots are in `evidence/three-chunk-handoff/` in the Prism smoke profile.
 
+### Opaque surfaces with depth clamping enabled
+
+Use AuramBliss with `terrainDepthTest` enabled and Veil 1.0.0.296 installed. Look down at a solid ledge above a cave, then turn until the ledge fills both lower corners. Check first and third person during a chunk reload and again while stationary after loading. Cave faces must not show through the ledge. Distant terrain should remain visible beyond the ledge and through gaps in the near meshes.
+
+For an offscreen check, start with `GL_DEPTH_CLAMP` enabled and a 16-block Voxy near plane. Seed the depth buffer from a regular surface two blocks away. Both that surface and a clamped 12-block LOD would map to depth zero. Verify that the 12-block LOD is clipped, a face exactly at 16 blocks loses the depth tie, and an 18-block LOD still draws in front of a 24-block surface. Repeat with clamping off and check that the incoming state survives each pass.
+
 ## Retaining terrain during refresh
 
 With the same settled fixture at a three-chunk view distance, Neo-Voxy 0.4.29-beta.1 built and uploaded 111 meshes across three AuramBliss reloads. The terrain-retention build used the same renderer throughout and performed zero mesh builds or uploads. Its tracked OpenGL allocation stayed at 4.94 GB across the three samples. Settled p95 frame times were 16.92 ms before the first reload, 11.94 ms after one, and 11.40 ms after three. These are measurements from one muted macOS run with JFR tracing enabled.

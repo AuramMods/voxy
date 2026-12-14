@@ -306,7 +306,9 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glDisable(GL_CULL_FACE);
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
-        glDepthFunc(this.properties.closerEqualDepthCompare());
+        boolean testNearDepth = viewport.portalDraw == null
+                && this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainDepthTest();
+        glDepthFunc(testNearDepth ? this.properties.closerDepthCompare() : this.properties.closerEqualDepthCompare());
         this.terrainShader.bind();
         if (viewport.portalDraw != null && this.portalId >= 0) {
             viewport.portalDraw.bind(this.terrainShader, this.portalId);
@@ -317,8 +319,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         }
         glBindVertexArray(GlVertexArray.STATIC_VAO);//Needs to be before binding
         this.pipeline.setupAndBindOpaque(viewport);
-        boolean shaderTestsNearDepth = this.pipeline instanceof IrisVoxyRenderPipeline iris && iris.hasTerrainDepthTest();
-        int nearMask = shaderTestsNearDepth ? 0 : 1;
+        int nearMask = testNearDepth ? 0 : 1;
         if (temporal) {
             // Fill newly visible pixels without replacing part of the previous
             // mesh on the same frame. The next frame draws the new selection.

@@ -79,6 +79,7 @@ import static org.lwjgl.opengl.GL11C.*;
 import static org.lwjgl.opengl.GL20C.glUseProgram;
 import static org.lwjgl.opengl.GL30.glGetIntegeri;
 import static org.lwjgl.opengl.GL30C.*;
+import static org.lwjgl.opengl.GL32C.GL_DEPTH_CLAMP;
 import static org.lwjgl.opengl.GL33.glBindSampler;
 import static org.lwjgl.opengl.GL30C.glBeginConditionalRender;
 import static org.lwjgl.opengl.GL30C.glEndConditionalRender;
@@ -719,7 +720,13 @@ public class VoxyRenderSystem {
         GPUTiming.INSTANCE.marker();
         //The entire rendering pipeline (excluding the chunkbound thing)
         this.modelService.drainBlendPalette();
-        this.pipeline.runPipeline(viewport, boundFB, dims[2], dims[3]);
+        boolean depthClamp = glIsEnabled(GL_DEPTH_CLAMP);
+        if (depthClamp) glDisable(GL_DEPTH_CLAMP);
+        try {
+            this.pipeline.runPipeline(viewport, boundFB, dims[2], dims[3]);
+        } finally {
+            if (depthClamp) glEnable(GL_DEPTH_CLAMP);
+        }
         GPUTiming.INSTANCE.marker();
 
         TimingStatistics.main.stop();
