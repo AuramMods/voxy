@@ -152,12 +152,15 @@ public final class VoxyLpvVolume implements AutoCloseable {
         }
 
         if (this.pending != null && this.pending.isDone()) {
+            this.liveEdits.addAll(this.liveOverrides);
             try {
                 var plan = this.pending.join();
-                boolean hasEdits = !this.liveEdits.isEmpty() || !this.liveOverrides.isEmpty();
                 // Avoid overlapping a shifted GL copy and a later CPU patch on macOS.
-                if (hasEdits && (plan == null || !plan.copies().isEmpty())) {
-                    plan = LpvUploadPlan.FULL;
+                if (!this.liveEdits.isEmpty()) {
+                    if (plan == null) plan = LpvUploadPlan.FULL;
+                    else if (!plan.copies().isEmpty()) {
+                        plan = this.requested.refreshEdits(plan, this.liveEdits);
+                    }
                 }
                 if (plan != null) {
                     this.upload(plan);
@@ -176,7 +179,6 @@ public final class VoxyLpvVolume implements AutoCloseable {
                 this.lastRequest = System.nanoTime();
             } finally {
                 this.pending = null;
-                this.liveEdits.addAll(this.liveOverrides);
             }
         }
         var materials = WorldRenderingSettings.INSTANCE.getBlockStateIds();
@@ -766,6 +768,30 @@ public final class VoxyLpvVolume implements AutoCloseable {
             return other != null && this.x == other.x && this.y == other.y && this.z == other.z
                     && this.revision == other.revision && this.frames.equals(other.frames)
                     && Arrays.equals(this.cachedChunks, other.cachedChunks);
+        }
+
+        LpvUploadPlan refreshEdits(LpvUploadPlan plan, LongOpenHashSet edits) {
+            int minX = this.side, minY = this.side, minZ = this.side;
+            int maxX = -1, maxY = -1, maxZ = -1;
+            var pos = new BlockPos.MutableBlockPos();
+            for (var iterator = edits.iterator(); iterator.hasNext();) {
+                long key = iterator.nextLong();
+                pos.set(BlockPos.getX(key), BlockPos.getY(key), BlockPos.getZ(key));
+                int index = this.indexOf(pos);
+                if (index < 0) continue;
+                int localX = index % this.side;
+                int localY = index / this.side % this.side;
+                int localZ = index / (this.side * this.side);
+                minX = Math.min(minX, localX);
+                minY = Math.min(minY, localY);
+                minZ = Math.min(minZ, localZ);
+                maxX = Math.max(maxX, localX);
+                maxY = Math.max(maxY, localY);
+                maxZ = Math.max(maxZ, localZ);
+            }
+            if (maxX < 0) return plan;
+            return plan.refresh(new LpvUploadPlan.Box(minX, minY, minZ,
+                    maxX - minX + 1, maxY - minY + 1, maxZ - minZ + 1), this.side);
         }
 
         int indexOf(BlockPos storage) {

@@ -16,6 +16,19 @@ record LpvUploadPlan(boolean full, List<Box> copies, List<Box> uploads) {
         }
     }
 
+    LpvUploadPlan refresh(Box edits, int side) {
+        var retained = new ArrayList<Box>();
+        for (var copy : this.copies) subtract(retained, copy, edits);
+        if (retained.equals(this.copies)) return this;
+        if (retained.size() + this.uploads.size() + 1 > MAX_UPLOADS) return FULL;
+        int volume = edits.volume();
+        for (var upload : this.uploads) volume += upload.volume();
+        if (volume >= side * side * side * 3 / 4) return FULL;
+        var dirty = new ArrayList<>(this.uploads);
+        dirty.add(edits);
+        return new LpvUploadPlan(false, List.copyOf(retained), List.copyOf(dirty));
+    }
+
     static LpvUploadPlan compare(int side, int dx, int dy, int dz, ShortBuffer previous, ShortBuffer next) {
         if (dx <= -side || dx >= side || dy <= -side || dy >= side || dz <= -side || dz >= side) return FULL;
         int x0 = Math.max(0, -dx);
