@@ -22,8 +22,16 @@ public final class LodDrawCover {
     private final Long2LongOpenHashMap regions = new Long2LongOpenHashMap();
     private final Long2IntOpenHashMap descendants = new Long2IntOpenHashMap();
     private final Long2IntOpenHashMap meshRegions = new Long2IntOpenHashMap();
+    private static final int[] HIDDEN_MASK = {};
+    private final Long2ObjectOpenHashMap<int[]> masks = new Long2ObjectOpenHashMap<>();
+    private final LongPredicate resident;
 
     public LodDrawCover() {
+        this(key -> false);
+    }
+
+    LodDrawCover(LongPredicate resident) {
+        this.resident = resident;
         this.regions.defaultReturnValue(NO_COVER);
     }
 
@@ -70,6 +78,7 @@ public final class LodDrawCover {
 
     public boolean clearMesh(long mesh) {
         if (this.meshRegions.remove(mesh) == 0) return false;
+        this.refreshHidden(mesh);
         var iterator = this.regions.long2LongEntrySet().fastIterator();
         while (iterator.hasNext()) {
             var entry = iterator.next();
@@ -132,30 +141,38 @@ public final class LodDrawCover {
         }
     }
 
-    /** Bitsets for retained meshes that occupy just a portion of their original footprint. */
-    public Long2ObjectOpenHashMap<int[]> partialMeshMasks() {
-        var masks = new Long2ObjectOpenHashMap<int[]>();
-        this.forEachRegion((region, mesh) -> {
-            if (mesh == NO_MESH || region == mesh) return;
-            int meshDetail = WorldEngine.getLevel(mesh);
-            int detail = WorldEngine.getLevel(region);
-            int meshSide = 1 << meshDetail;
-            int side = 1 << detail;
-            int minX = (WorldEngine.getX(region) << detail) - (WorldEngine.getX(mesh) << meshDetail);
-            int minY = (WorldEngine.getY(region) << detail) - (WorldEngine.getY(mesh) << meshDetail);
-            int minZ = (WorldEngine.getZ(region) << detail) - (WorldEngine.getZ(mesh) << meshDetail);
-            var words = masks.computeIfAbsent(mesh, key -> new int[(meshSide * meshSide * meshSide + 31) >>> 5]);
-            for (int y = minY; y < minY + side; y++) {
-                for (int z = minZ; z < minZ + side; z++) {
-                    int row = meshSide * (z + meshSide * y);
-                    for (int x = minX; x < minX + side; x++) {
-                        int bit = row + x;
-                        words[bit >>> 5] |= 1 << (bit & 31);
-                    }
-                }
+    Long2ObjectOpenHashMap<int[]> meshMasks() {
+        return this.masks;
+    }
+
+    void refreshHidden(long mesh) {
+        if (this.draws(mesh)) return;
+        if (this.resident.test(mesh)) this.masks.put(mesh, HIDDEN_MASK);
+        else this.masks.remove(mesh);
+    }
+
+    private void updatePartial(long region, long mesh, boolean visible) {
+        int meshDetail = WorldEngine.getLevel(mesh);
+        int detail = WorldEngine.getLevel(region);
+        int meshSide = 1 << meshDetail;
+        int side = 1 << detail;
+        int minX = (WorldEngine.getX(region) << detail) - (WorldEngine.getX(mesh) << meshDetail);
+        int minY = (WorldEngine.getY(region) << detail) - (WorldEngine.getY(mesh) << meshDetail);
+        int minZ = (WorldEngine.getZ(region) << detail) - (WorldEngine.getZ(mesh) << meshDetail);
+        int[] words = this.masks.get(mesh);
+        if (words == null || words == HIDDEN_MASK) {
+            words = new int[(meshSide * meshSide * meshSide + 31) >>> 5];
+            this.masks.put(mesh, words);
+        }
+        int rowMask = (1 << side) - 1;
+        for (int localY = minY; localY < minY + side; localY++) {
+            for (int localZ = minZ; localZ < minZ + side; localZ++) {
+                int bit = minX + meshSide * (localZ + meshSide * localY);
+                int bits = rowMask << (bit & 31);
+                if (visible) words[bit >>> 5] |= bits;
+                else words[bit >>> 5] &= ~bits;
             }
-        });
-        return masks;
+        }
     }
 
     private void removeSubtree(long key) {
@@ -169,7 +186,11 @@ public final class LodDrawCover {
 
     private void addRegion(long region, long owner) {
         this.regions.put(region, owner);
-        if (owner != NO_MESH) this.meshRegions.addTo(owner, 1);
+        if (owner != NO_MESH) {
+            this.meshRegions.addTo(owner, 1);
+            if (owner == region) this.masks.remove(owner);
+            else this.updatePartial(region, owner, true);
+        }
         while (WorldEngine.getLevel(region) < WorldEngine.MAX_LOD_LAYER) {
             region = parent(region);
             this.descendants.addTo(region, 1);
@@ -178,7 +199,11 @@ public final class LodDrawCover {
 
     private void removeRegion(long region, long owner) {
         this.regions.remove(region);
-        if (owner != NO_MESH) decrement(this.meshRegions, owner);
+        if (owner != NO_MESH) {
+            decrement(this.meshRegions, owner);
+            if (this.draws(owner)) this.updatePartial(region, owner, false);
+            else this.refreshHidden(owner);
+        }
         while (WorldEngine.getLevel(region) < WorldEngine.MAX_LOD_LAYER) {
             region = parent(region);
             decrement(this.descendants, region);

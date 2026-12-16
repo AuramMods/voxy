@@ -3,9 +3,72 @@ package me.cortex.voxy.client.core.rendering;
 import me.cortex.voxy.common.world.WorldEngine;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Random;
+
 import static org.junit.jupiter.api.Assertions.*;
 
 class LodDrawCoverTest {
+    @Test
+    void incrementalMasksMatchSpatialCoverageThroughChurn() {
+        var resident = new HashSet<Long>();
+        var cover = new LodDrawCover(resident::contains);
+        var random = new Random(317);
+        for (int step = 0; step < 800; step++) {
+            int level = random.nextInt(WorldEngine.MAX_LOD_LAYER + 1);
+            long key = WorldEngine.getWorldSectionId(level, (random.nextInt(32) - 16) >> level,
+                    (random.nextInt(16) - 16) >> level, random.nextInt(16) >> level);
+            switch (random.nextInt(10)) {
+                case 0 -> cover.retain(region -> WorldEngine.getX(region) < 0);
+                case 1 -> {
+                    resident.remove(key);
+                    cover.refreshHidden(key);
+                    cover.clearMesh(key);
+                }
+                case 2 -> {
+                    resident.remove(key);
+                    cover.refreshHidden(key);
+                    cover.publish(key, false);
+                }
+                case 3 -> {
+                    resident.add(key);
+                    cover.refreshHidden(key);
+                }
+                default -> {
+                    resident.add(key);
+                    cover.refreshHidden(key);
+                    cover.publish(key, true);
+                }
+            }
+            var expected = new HashMap<Long, int[]>();
+            for (long mesh : resident) expected.put(mesh, new int[0]);
+            cover.forEachRegion((region, mesh) -> {
+                if (mesh == LodDrawCover.NO_MESH) return;
+                if (region == mesh) {
+                    expected.remove(mesh);
+                    return;
+                }
+                int width = 1 << WorldEngine.getLevel(mesh);
+                int side = 1 << WorldEngine.getLevel(region);
+                int[] words = expected.get(mesh);
+                if (words.length == 0) {
+                    words = new int[(width * width * width + 31) / 32];
+                    expected.put(mesh, words);
+                }
+                for (int voxel = 0; voxel < side * side * side; voxel++) {
+                    int localX = Math.floorMod(WorldEngine.getX(region) * side + voxel % side, width);
+                    int localZ = Math.floorMod(WorldEngine.getZ(region) * side + voxel / side % side, width);
+                    int localY = Math.floorMod(WorldEngine.getY(region) * side + voxel / (side * side), width);
+                    int index = localX + width * (localZ + width * localY);
+                    words[index / 32] |= 1 << (index % 32);
+                }
+            });
+            assertEquals(expected.keySet(), cover.meshMasks().keySet(), "step " + step);
+            expected.forEach((mesh, words) -> assertArrayEquals(words, cover.meshMasks().get(mesh.longValue())));
+        }
+    }
+
     @Test
     void replacesPartOfAnOldMeshAndKeepsTheRestCovered() {
         var cover = new LodDrawCover();
@@ -39,12 +102,12 @@ class LodDrawCoverTest {
         var cover = new LodDrawCover();
         long coarse = WorldEngine.getWorldSectionId(4, -1, 0, 0);
         cover.publish(coarse, true);
-        assertTrue(cover.partialMeshMasks().isEmpty());
+        assertTrue(cover.meshMasks().isEmpty());
 
         int x = 13, y = 7, z = 4;
         long fine = WorldEngine.getWorldSectionId(0, x - 16, y, z);
         cover.publish(fine, true);
-        var masks = cover.partialMeshMasks();
+        var masks = cover.meshMasks();
         assertEquals(1, masks.size());
         var words = masks.get(coarse);
         int bit = x + 16 * (z + 16 * y);
@@ -95,7 +158,7 @@ class LodDrawCoverTest {
         assertFalse(cover.draws(coarse));
         assertEquals(LodDrawCover.NO_MESH, cover.at(0, 0, 0));
         assertEquals(fine, cover.at(1, 0, 0));
-        assertTrue(cover.partialMeshMasks().isEmpty());
+        assertTrue(cover.meshMasks().isEmpty());
 
         assertTrue(cover.retain(key -> key == fine));
         assertEquals(LodDrawCover.NO_COVER, cover.at(0, 0, 0));

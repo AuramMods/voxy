@@ -50,7 +50,6 @@ public final class DirectLodTerrain {
     private static final long DOWNGRADE_INTERVAL = TimeUnit.SECONDS.toNanos(1);
     private static final double DOWNGRADE_DISTANCE_MARGIN_SQUARED = 1.2 * 1.2;
     private static final int MASK_BINDING = 7;
-    private static final int[] HIDDEN_MASK = {};
 
     private record ViewSignature(int x, int y, int z, int viewX, int viewY, int viewZ,
                                  int width, int height, float projection, float radius, float subdivision) {}
@@ -85,7 +84,10 @@ public final class DirectLodTerrain {
     private long nextView;
 
     private final Long2ObjectOpenHashMap<Tile> tiles = new Long2ObjectOpenHashMap<>();
-    private final LodDrawCover cover = new LodDrawCover();
+    private final LodDrawCover cover = new LodDrawCover(key -> {
+        Tile tile = this.tiles.get(key);
+        return tile == Tile.DRAWABLE || tile == Tile.REMOVING;
+    });
     private final LodVisibilityOrder revealOrder = new LodVisibilityOrder();
     private final LongLinkedOpenHashSet cachedDowngrades = new LongLinkedOpenHashSet();
     private long nextDowngrade = System.nanoTime();
@@ -231,6 +233,7 @@ public final class DirectLodTerrain {
         Tile previous = this.tiles.get(key);
         if (publication == AsyncNodeManager.Publication.REMOVED) {
             this.tiles.remove(key);
+            this.cover.refreshHidden(key);
             this.warmTiles.remove(key);
             this.unavailable.remove(key);
             this.revealOrder.remove(key);
@@ -248,7 +251,7 @@ public final class DirectLodTerrain {
             case UNAVAILABLE -> Tile.UNAVAILABLE;
             case REMOVED -> throw new IllegalStateException();
         });
-        // A newly uploaded mesh needs a hide mask until it joins the draw cover.
+        this.cover.refreshHidden(key);
         if (publication == AsyncNodeManager.Publication.MESH && !this.cover.draws(key)) this.masksDirty = true;
         LodWorkTrace.section(switch (publication) {
             case MESH -> "directDrawable";
@@ -372,6 +375,7 @@ public final class DirectLodTerrain {
                 this.unavailable.remove(key);
                 if (this.nodes.removeTopLevel(key)) entry.setValue(Tile.REMOVING);
                 else entries.remove();
+                this.cover.refreshHidden(key);
                 this.masksDirty |= tile == Tile.DRAWABLE;
             }
             this.changedTiles.clear();
@@ -611,15 +615,7 @@ public final class DirectLodTerrain {
     }
 
     private void uploadMasks() {
-        var masks = this.cover.partialMeshMasks();
-        var entries = this.tiles.long2ObjectEntrySet().fastIterator();
-        while (entries.hasNext()) {
-            var entry = entries.next();
-            long key = entry.getLongKey();
-            if (!this.cover.draws(key) && (entry.getValue() == Tile.DRAWABLE || entry.getValue() == Tile.REMOVING)) {
-                masks.put(key, HIDDEN_MASK);
-            }
-        }
+        var masks = this.cover.meshMasks();
         int slots = masks.isEmpty() ? 1 : Integer.highestOneBit(masks.size() * 4 - 1) << 1;
         int maskWords = masks.values().stream().mapToInt(words -> words.length).sum();
         long payloadStart = 16L + slots * 16L;
