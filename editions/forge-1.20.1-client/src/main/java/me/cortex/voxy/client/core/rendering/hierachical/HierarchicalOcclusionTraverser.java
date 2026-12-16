@@ -1,6 +1,5 @@
 package me.cortex.voxy.client.core.rendering.hierachical;
 
-import it.unimi.dsi.fastutil.ints.Int2IntOpenHashMap;
 import me.cortex.voxy.client.RenderStatistics;
 import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.AbstractRenderPipeline;
@@ -57,9 +56,7 @@ public class HierarchicalOcclusionTraverser {
     private final GlBuffer statisticsBuffer = new GlBuffer(1024).zero();
 
 
-    private int topNodeCount;
-    private final Int2IntOpenHashMap topNode2idxMapping = new Int2IntOpenHashMap();//Used to store mapping from TLN to array index
-    private final int[] idx2topNodeMapping = new int[MAX_QUEUE_SIZE];//Used to map idx to TLN id
+    private final TopLevelNodes topNodes = new TopLevelNodes(MAX_QUEUE_SIZE);
     private final GlBuffer topNodeIds = new GlBuffer(MAX_QUEUE_SIZE*4).zero();
     private final GlBuffer queueMetaBuffer = new GlBuffer(QUEUE_META_BYTES + REQUEST_BYTES).zero();
     private final GlBuffer scratchQueueA = new GlBuffer(MAX_QUEUE_SIZE*4).zero();
@@ -94,7 +91,6 @@ public class HierarchicalOcclusionTraverser {
         glSamplerParameteri(this.hizSampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glSamplerParameteri(this.hizSampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 
-        this.topNode2idxMapping.defaultReturnValue(-1);
         this.nodeManager.setTLNAddRemoveCallbacks(this::addTLN, this::remTLN);
     }
 
@@ -152,46 +148,16 @@ public class HierarchicalOcclusionTraverser {
     }
 
     private void addTLN(int id) {
-        int aid = this.topNodeCount++;//Increment buffer
-        if (this.topNodeCount > this.topNodeIds.size()/4) {
-            throw new IllegalStateException("Top level node count greater than capacity");
-        }
-
-        //Use clear buffer, yes know is a bad idea, TODO: replace
-        //Add the new top level node to the queue
-        MemoryUtil.memPutInt(SCRATCH, id);
-        nglClearNamedBufferSubData(this.topNodeIds.id, GL_R32UI, aid * 4L, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, SCRATCH);
-
-        if (this.topNode2idxMapping.put(id, aid) != -1) {
-            throw new IllegalStateException();
-        }
-        this.idx2topNodeMapping[aid] = id;
+        this.topNodes.add(id);
     }
 
     private void remTLN(int id) {
-        //Remove id
-        int idx = this.topNode2idxMapping.remove(id);
-        //Decrement count
-        this.topNodeCount--;
-        if (idx == -1) {
-            throw new IllegalStateException();
-        }
+        this.topNodes.remove(id);
+    }
 
-        //Count has already been decremented so is an exact match
-        //If we are at the end of the array we dont need to do anything
-        if (idx == this.topNodeCount) {
-            return;
-        }
-
-        //Move the entry at the end to the current index
-        int endTLNId = this.idx2topNodeMapping[this.topNodeCount];
-        this.idx2topNodeMapping[idx] = endTLNId;//Set the old to the new
-        if (this.topNode2idxMapping.put(endTLNId, idx) == -1)
-            throw new IllegalStateException();
-
-        //Move it server side, from end to new idx
-        MemoryUtil.memPutInt(SCRATCH, endTLNId);
-        nglClearNamedBufferSubData(this.topNodeIds.id, GL_R32UI, idx*4L, 4, GL_RED_INTEGER, GL_UNSIGNED_INT, SCRATCH);
+    private void flushTopNodes(int[] ids, int first, int count) {
+        long target = UploadStream.INSTANCE.upload(this.topNodeIds, first * 4L, count * 4L);
+        MemoryUtil.memIntBuffer(target, count).put(ids, first, count);
     }
 
     private static void setFrustum(Viewport<?> viewport, long ptr) {
@@ -331,7 +297,9 @@ public class HierarchicalOcclusionTraverser {
             glPixelStorei(GL_UNPACK_SKIP_IMAGES, 0);
         }
 
-        int firstDispatchSize = (this.topNodeCount+(1<<LOCAL_WORK_SIZE_BITS)-1)>>LOCAL_WORK_SIZE_BITS;
+        this.topNodes.flush(this::flushTopNodes);
+        int topNodeCount = this.topNodes.size();
+        int firstDispatchSize = (topNodeCount+(1<<LOCAL_WORK_SIZE_BITS)-1)>>LOCAL_WORK_SIZE_BITS;
         /*
         //prime the queue Todo: maybe move after the traversal? cause then it is more efficient work since it doesnt need to wait for this before starting?
         glClearNamedBufferData(this.queueMetaBuffer.id, GL_RGBA32UI, GL_RGBA, GL_UNSIGNED_INT, new int[]{0,1,1,0});//Prime the metadata buffer, which also contains
@@ -344,7 +312,7 @@ public class HierarchicalOcclusionTraverser {
             MemoryUtil.memPutInt(ptr +  0, firstDispatchSize);
             MemoryUtil.memPutInt(ptr +  4, 1);
             MemoryUtil.memPutInt(ptr +  8, 1);
-            MemoryUtil.memPutInt(ptr + 12, this.topNodeCount);
+            MemoryUtil.memPutInt(ptr + 12, topNodeCount);
             for (int i = 1; i < MAX_ITERATIONS; i++) {
                 MemoryUtil.memPutInt(ptr + (i*16)+ 0, 0);
                 MemoryUtil.memPutInt(ptr + (i*16)+ 4, 1);
@@ -432,12 +400,10 @@ public class HierarchicalOcclusionTraverser {
         glDeleteSamplers(this.hizSampler);
     }
 
-    private static final long SCRATCH = MemoryUtil.nmemAlloc(32);//32 bytes of scratch memory
-
     public void addDebug(List<String> debug) {
         //Conditionally add debug
-        if (this.topNodeCount>this.idx2topNodeMapping.length/2) {
-            debug.add("TLN#: " + this.topNodeCount);
+        if (this.topNodes.size() > MAX_QUEUE_SIZE / 2) {
+            debug.add("TLN#: " + this.topNodes.size());
         }
     }
 }
