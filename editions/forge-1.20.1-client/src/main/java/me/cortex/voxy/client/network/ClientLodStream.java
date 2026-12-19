@@ -193,6 +193,11 @@ public final class ClientLodStream {
         return vanilla;
     }
 
+    public static boolean isChangingDimension(ResourceLocation destination) {
+        var scope = announced;
+        return scope != null && !scope.dimension().equals(destination);
+    }
+
     public static boolean hasScope() {
         var scope = announced;
         var level = Minecraft.getInstance().level;

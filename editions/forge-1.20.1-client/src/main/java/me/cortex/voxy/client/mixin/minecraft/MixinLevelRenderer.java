@@ -6,6 +6,7 @@ import me.cortex.voxy.client.config.VoxyConfig;
 import me.cortex.voxy.client.core.IGetVoxyRenderSystem;
 import me.cortex.voxy.client.core.VoxyRenderSystem;
 import me.cortex.voxy.client.core.util.IrisUtil;
+import me.cortex.voxy.client.network.ClientLodStream;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.commonImpl.VoxyCommon;
@@ -28,6 +29,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
     @Shadow private @Nullable ClientLevel level;
     @Unique private VoxyRenderSystem renderer;
+    @Unique private Object voxy$pendingCreation;
     @Unique private LocalLodTerrain voxy$localTerrain;
 
     @Override
@@ -39,8 +41,17 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
     private void voxy$ensureRenderer(CallbackInfo ci) {
         if (this.renderer != null) {
             this.renderer.refreshVanillaCoverage();
-        } else if (this.level != null) {
-            this.voxy$createRenderer();
+        } else if (this.level != null && this.voxy$pendingCreation == null) {
+            var client = Minecraft.getInstance();
+            if (client.levelRenderer == (Object) this && ClientLodStream.isChangingDimension(this.level.dimension().location())) {
+                Object request = new Object();
+                this.voxy$pendingCreation = request;
+                client.tell(() -> {
+                    if (this.voxy$pendingCreation == request) this.voxy$createRenderer();
+                });
+            } else {
+                this.voxy$createRenderer();
+            }
         }
     }
 
@@ -69,6 +80,7 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
 
     @Override
     public void voxy$shutdownRenderer() {
+        this.voxy$pendingCreation = null;
         IrisUtil.CAPTURED_VIEWPORT_PARAMETERS = null;
         if (this.voxy$localTerrain != null) this.voxy$localTerrain.stopUpdates();
         try {
@@ -84,6 +96,7 @@ public abstract class MixinLevelRenderer implements IGetVoxyRenderSystem {
 
     @Override
     public void voxy$createRenderer() {
+        this.voxy$pendingCreation = null;
         if (this.renderer != null) return;
         if (!VoxyConfig.CONFIG.enabled) {
             Logger.info("Not creating renderer due to disabled");
