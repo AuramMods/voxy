@@ -1,12 +1,11 @@
 package me.cortex.voxy.client.core.rendering.util;
 
-import it.unimi.dsi.fastutil.longs.LongArrayList;
+import it.unimi.dsi.fastutil.longs.LongList;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.gl.GlFence;
 import me.cortex.voxy.client.core.gl.GlPersistentMappedBuffer;
 import me.cortex.voxy.common.Logger;
-import me.cortex.voxy.common.util.AllocationArena;
 import me.cortex.voxy.common.util.MemoryBuffer;
 
 import java.util.ArrayDeque;
@@ -25,22 +24,21 @@ import static org.lwjgl.opengl.GL45C.glFlushMappedNamedBufferRange;
 public class UploadStream {
     public static final int BASE_ALLOCATION_ALIGNEMENT = Math.max(Capabilities.INSTANCE.ssboBindingAlignment, 16);
 
-    private final AllocationArena allocationArena = new AllocationArena();
+    private final UploadRanges ranges;
     private final GlPersistentMappedBuffer uploadBuffer;
 
     private final Deque<UploadFrame> frames = new ArrayDeque<>();
-    private final LongArrayList thisFrameAllocations = new LongArrayList();
     private final Deque<UploadData> uploadList = new ArrayDeque<>();
 
     private static final boolean USE_COHERENT = false;
 
     public UploadStream(long size) {
         this.uploadBuffer = new GlPersistentMappedBuffer(size,GL_CLIENT_STORAGE_BIT|GL_MAP_WRITE_BIT|GL_MAP_UNSYNCHRONIZED_BIT|(USE_COHERENT?GL_MAP_COHERENT_BIT:GL_MAP_FLUSH_EXPLICIT_BIT)).name("UploadStream");
-        this.allocationArena.setLimit(size);
+        this.ranges = new UploadRanges(size, (address, length) -> {
+            if (!USE_COHERENT) glFlushMappedNamedBufferRange(this.uploadBuffer.id, address, length);
+        });
     }
 
-    private long caddr = -1;
-    private long offset = 0;
     public void upload(GlBuffer buffer, long destOffset, MemoryBuffer data) {//Note: does not free data, nor does it commit
         data.cpyTo(this.upload(buffer, destOffset, data.size));
     }
@@ -50,7 +48,7 @@ public class UploadStream {
     }
 
     public long upload(GlBuffer buffer, long destOffset, long size) {
-        long addr = this.rawUploadAddress((int) size);
+        long addr = this.rawUploadAddress(Math.toIntExact(size));
 
         this.uploadList.add(new UploadData(buffer, addr, destOffset, size));
 
@@ -62,60 +60,32 @@ public class UploadStream {
     }
 
     public long rawUploadAddress(int size) {
-        if (size < 0) {
-            throw new IllegalStateException("Negative size");
+        long aligned = alignUp((long) size, BASE_ALLOCATION_ALIGNEMENT);
+        if (size <= 0 || aligned > this.uploadBuffer.size()) {
+            throw new IllegalArgumentException("Invalid upload size: " + size);
         }
+        size = Math.toIntExact(aligned);
 
-        //Force natural size alignment, this should ensure that _all_ allocations are aligned to this size, note, this only effects the allocation block
-        // not how much data is moved or copied
-        size = alignUp(size, BASE_ALLOCATION_ALIGNEMENT);
-        //size = (size+15)&~15;//Alignment to 16 bytes
-
-        if (size > this.uploadBuffer.size()) {
-            throw new IllegalArgumentException();
+        long addr = this.ranges.reserve(size);
+        if (addr == SIZE_LIMIT && !this.frames.isEmpty()) {
+            this.retireCompleted();
+            addr = this.ranges.reserve(size);
         }
-
-        long addr;
-        if (this.caddr == -1 || !this.allocationArena.expand(this.caddr, (int) size)) {
-            if ((!USE_COHERENT)&&this.caddr!=-1) {
-                glFlushMappedNamedBufferRange(this.uploadBuffer.id, this.caddr, this.offset);
-            }
-            this.caddr = this.allocationArena.alloc((int) size);//TODO: replace with allocFromLargest
-            if (this.caddr == SIZE_LIMIT) {
-                //Note! we dont commit here, we only try to flush existing memory copies, we dont commit
-                // since commit is an explicit op saying we are done any to push upload everything
-                //We dont commit since we dont want to invalidate existing upload pointers
-                Logger.error("Upload stream full, preemptively committing, this could cause bad things to happen");
-                int attempts = 10;
-                while (--attempts != 0 && this.caddr == SIZE_LIMIT) {
-                    glFinish();
-                    this.tick(false);
-                    this.caddr = this.allocationArena.alloc((int) size);
-                }
-                if (this.caddr == SIZE_LIMIT) {
-                    throw new IllegalStateException("Could not allocate memory segment big enough for upload even after force flush");
-                }
-            }
-            this.thisFrameAllocations.add(this.caddr);
-            this.offset = size;
-            addr = this.caddr;
-        } else {//Could expand the allocation so just update it
-            addr = this.caddr + this.offset;
-            this.offset += size;
+        if (addr == SIZE_LIMIT && !this.frames.isEmpty()) {
+            Logger.warn("Upload stream full, waiting for submitted frames");
+            glFinish();
+            this.retireCompleted();
+            addr = this.ranges.reserve(size);
         }
-
-        if (this.caddr + size > this.uploadBuffer.size()) {
-            throw new IllegalStateException();
+        if (addr == SIZE_LIMIT) {
+            throw new IllegalStateException("No free upload range of " + size + " bytes outside the active frame");
         }
 
         return addr;
     }
 
     public void commit() {
-        if ((!USE_COHERENT)&&this.caddr != -1) {
-            //Flush this allocation
-            glFlushMappedNamedBufferRange(this.uploadBuffer.id, this.caddr, this.offset);
-        }
+        this.ranges.commit();
 
         if (this.uploadList.isEmpty()) {
             return;
@@ -128,25 +98,19 @@ public class UploadStream {
         }
         this.uploadList.clear();
 
-        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);//|GL_SHADER_STORAGE_BARRIER_BIT|GL_UNIFORM_BARRIER_BIT //expected + other barriers which may cause issues if not
-
-        this.caddr = -1;
-        this.offset = 0;
+        glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
     }
 
     public void tick() {
-        this.tick(true);
+        this.commit();
+        LongList submitted = this.ranges.endFrame();
+        if (!submitted.isEmpty()) {
+            this.frames.add(new UploadFrame(new GlFence(), submitted));
+        }
+        this.retireCompleted();
     }
-    private void tick(boolean commit) {
-        if (commit) {
-            this.commit();
-        }
 
-        if (!this.thisFrameAllocations.isEmpty()) {
-            this.frames.add(new UploadFrame(new GlFence(), new LongArrayList(this.thisFrameAllocations)));
-            this.thisFrameAllocations.clear();
-        }
-
+    private void retireCompleted() {
         while (!this.frames.isEmpty()) {
             //Since the ordering of frames is the ordering of the gl commands if we encounter an unsignaled fence
             // all the other fences should also be unsignaled
@@ -155,7 +119,7 @@ public class UploadStream {
             }
             //Release all the allocations from the frame
             var frame = this.frames.pop();
-            frame.allocations.forEach(this.allocationArena::free);
+            this.ranges.retire(frame.allocations);
             frame.fence.free();
         }
     }
@@ -168,7 +132,7 @@ public class UploadStream {
         return this.uploadBuffer.id;
     }
 
-    private record UploadFrame(GlFence fence, LongArrayList allocations) {}
+    private record UploadFrame(GlFence fence, LongList allocations) {}
     private record UploadData(GlBuffer target, long uploadOffset, long targetOffset, long size) {}
 
     //A upload instance instead of passing one around by reference
