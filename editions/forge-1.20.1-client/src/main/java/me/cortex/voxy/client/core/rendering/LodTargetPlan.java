@@ -12,7 +12,6 @@ import org.joml.FrustumIntersection;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.BooleanSupplier;
-import java.util.function.LongPredicate;
 
 /** The requested frontier of the LOD tree. Internal nodes are used only for spatial subdivision. */
 public final class LodTargetPlan {
@@ -142,8 +141,7 @@ public final class LodTargetPlan {
         return this.stages.get(detail).stream().sorted().toList();
     }
 
-    static long[] offscreen(LodDemandView view, float maxRadius, LongPredicate visible, BooleanSupplier superseded) {
-        var radial = view.omnidirectional(maxRadius);
+    static long[] radialKeys(LodDemandView radial, BooleanSupplier superseded) {
         int detail = WorldEngine.MAX_LOD_LAYER;
         int size = LodDemandView.sectionSize(detail);
         var stages = new OffscreenStage[detail + 1];
@@ -165,7 +163,7 @@ public final class LodTargetPlan {
                     if (superseded.getAsBoolean()) return null;
                     for (int y = Math.floorDiv(face.minY(), size); y <= Math.floorDiv(face.maxY() - 1, size); y++) {
                         if (roots == null || roots.add(WorldEngine.getWorldSectionId(detail, x, y, z))) {
-                            addOffscreen(radial, visible, stages, detail, x, y, z);
+                            addOffscreen(radial, stages, detail, x, y, z);
                         }
                     }
                 }
@@ -202,21 +200,19 @@ public final class LodTargetPlan {
         final DoubleArrayList distances = new DoubleArrayList();
     }
 
-    private static void addOffscreen(LodDemandView view, LongPredicate visible, OffscreenStage[] stages,
+    private static void addOffscreen(LodDemandView view, OffscreenStage[] stages,
                                      int detail, int x, int y, int z) {
         double distance = view.visibleDistanceSquared(detail, x, y, z, null);
         if (!Double.isFinite(distance)) return;
         if (view.refines(detail, distance)) {
             for (int octant = 0; octant < 8; octant++) {
-                addOffscreen(view, visible, stages, detail - 1, x * 2 + (octant & 1),
+                addOffscreen(view, stages, detail - 1, x * 2 + (octant & 1),
                         y * 2 + (octant >> 2), z * 2 + ((octant >> 1) & 1));
             }
         } else {
             long key = WorldEngine.getWorldSectionId(detail, x, y, z);
-            if (!visible.test(key)) {
-                stages[detail].keys.add(key);
-                stages[detail].distances.add(distance);
-            }
+            stages[detail].keys.add(key);
+            stages[detail].distances.add(distance);
         }
     }
 

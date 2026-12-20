@@ -11,7 +11,6 @@ import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import java.util.function.LongConsumer;
-import java.util.function.LongPredicate;
 import java.util.function.ObjLongConsumer;
 import me.cortex.voxy.client.TimingStatistics;
 import me.cortex.voxy.client.core.gl.GlBuffer;
@@ -124,16 +123,17 @@ public class AsyncNodeManager {
     public enum Publication { MESH, EMPTY, UNAVAILABLE, REMOVED }
 
     private final Long2ObjectOpenHashMap<Publication> publications = new Long2ObjectOpenHashMap<>();
-    private LongPredicate directDemand;
     private ObjLongConsumer<Publication> directPublication;
     private LongConsumer directDataArrival;
 
-    public void enableDirectTargets(LongPredicate demand, ObjLongConsumer<Publication> publication,
-                                    LongConsumer dataArrival) {
-        this.directDemand = demand;
+    public void enableDirectTargets(ObjLongConsumer<Publication> publication, LongConsumer dataArrival) {
         this.directPublication = publication;
         this.directDataArrival = dataArrival;
         this.renderService.enableDirectTargets();
+    }
+
+    public void setDirectView(LongOpenHashSet visible) {
+        this.renderService.setDirectView(visible);
     }
 
     public void setAdmittedDetail(int detail, boolean lookahead) {
@@ -378,13 +378,10 @@ public class AsyncNodeManager {
                 workDone++;
                 continue;
             }
-            if (this.usesDirectTargets()) {
-                boolean installed = this.manager.hasInstalledMesh(job.position);
-                if (installed ? job.unavailable : !this.directDemand.test(job.position)) {
-                    this.geometryUpdateQueue.poll().free();
-                    workDone++;
-                    continue;
-                }
+            if (this.usesDirectTargets() && job.unavailable && this.manager.hasInstalledMesh(job.position)) {
+                this.geometryUpdateQueue.poll().free();
+                workDone++;
+                continue;
             }
             if (!this.geometryManager.canUpload(job)) {
                 this.geometryAllocationStalled = true;

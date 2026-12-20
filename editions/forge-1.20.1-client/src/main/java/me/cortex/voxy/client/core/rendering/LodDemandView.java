@@ -51,9 +51,9 @@ public record LodDemandView(double x, double y, double z, int minY, int maxY, fl
                                 new Matrix4f(viewport.portalDraw.cullingProjection()).mul(viewport.modelView))));
     }
 
-    LodDemandView omnidirectional(float maxRadius) {
-        return new LodDemandView(this.x, this.y, this.z, this.minY, this.maxY, Math.min(this.radius, maxRadius),
-                this.detailScaleSquared, null, this.bounds, this.faces.stream().map(f -> f.omnidirectional(maxRadius)).toList());
+    LodDemandView omnidirectional() {
+        return new LodDemandView(this.x, this.y, this.z, this.minY, this.maxY, this.radius,
+                this.detailScaleSquared, null, this.bounds, this.faces.stream().map(LodDemandView::omnidirectional).toList());
     }
 
     public static int sectionSize(int detail) {

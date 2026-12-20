@@ -39,6 +39,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongConsumer;
 
 @Mod.EventBusSubscriber(modid = "voxy", value = Dist.CLIENT, bus = Mod.EventBusSubscriber.Bus.FORGE)
 public final class ClientLodStream {
@@ -69,6 +70,7 @@ public final class ClientLodStream {
         private final long scope;
         private final LongOpenHashSet waiting = new LongOpenHashSet();
         private final LongOpenHashSet waitingConnected = new LongOpenHashSet();
+        private final LongOpenHashSet changed = new LongOpenHashSet();
         private final Long2ObjectLinkedOpenHashMap<Data> data = new Long2ObjectLinkedOpenHashMap<>();
         private volatile long epoch = 1;
 
@@ -87,16 +89,26 @@ public final class ClientLodStream {
             this.waiting.remove(key);
             this.waitingConnected.remove(key);
             this.data.putAndMoveToLast(key, result);
+            if (result == Data.PRESENT) this.changed.add(key);
             if (result == Data.UNAVAILABLE) LodWorkTrace.section("directDataUnavailable", key, 0, -1);
-            if (this.data.size() > MAX_TRACKED) this.data.removeFirst();
+            if (this.data.size() > MAX_TRACKED) {
+                this.changed.remove(this.data.firstLongKey());
+                this.data.removeFirst();
+            }
         }
 
-        public int inFlightAt(int detail) {
+        public void drainChanges(LongConsumer consumer) {
+            if (this.changed.isEmpty()) return;
+            this.changed.forEach(consumer);
+            this.changed.clear();
+        }
+
+        public int inFlightAt(int detail, LongOpenHashSet visible) {
             int count = 0;
             var iterator = this.waiting.iterator();
             while (iterator.hasNext()) {
                 long key = iterator.nextLong();
-                if (!this.waitingConnected.contains(key) && WorldEngine.getLevel(key) == detail) count++;
+                if (visible.contains(key) && WorldEngine.getLevel(key) == detail) count++;
             }
             return count;
         }
@@ -111,6 +123,7 @@ public final class ClientLodStream {
             }
             // Keep useful transfers when a moving view only invalidates a minority of the batch.
             if (lowPriority <= lookaheadLimit || lowPriority * 2 <= this.waiting.size()) return false;
+            this.changed.addAll(this.waiting);
             this.waiting.clear();
             this.waitingConnected.clear();
             this.epoch++;

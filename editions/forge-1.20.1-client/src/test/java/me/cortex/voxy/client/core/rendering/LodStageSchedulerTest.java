@@ -14,6 +14,30 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class LodStageSchedulerTest {
     @Test
+    void waitingForFinePublicationDoesNotLeaveFartherVisibleGapsIdle() {
+        var view = new LodDemandView(-16, 0, -32, -64, 224, 1024, 4, null);
+        var plan = LodTargetPlan.select(view, () -> false);
+        var waiting = new int[WorldEngine.MAX_LOD_LAYER + 1];
+        long fine = plan.stage(0).get(0).key();
+        long adjacent = plan.stage(1).get(0).key();
+        long far = plan.stage(3).get(0).key();
+        long distant = plan.stage(3).get(1).key();
+        var states = new HashMap<>(Map.of(fine, WAITING, adjacent, WAITING, far, NEEDS_MESH, distant, NEEDS_DATA));
+        java.util.function.LongFunction<LodStageScheduler.State> status = key -> states.getOrDefault(key, DRAWABLE);
+        var primary = LodStageScheduler.next(plan, status, 64, 64);
+        var preview = LodStageScheduler.preview(plan, primary, status, key -> true, null, detail -> 0, waiting, 4);
+        assertEquals(0, primary.detail());
+        assertEquals(3, preview.detail());
+        assertArrayEquals(new long[]{far}, preview.build());
+        assertArrayEquals(new long[]{distant}, preview.fetch());
+        states.put(fine, NEEDS_MESH);
+        primary = LodStageScheduler.next(plan, status, 64, 64);
+        preview = LodStageScheduler.preview(plan, primary, status, key -> true, null, detail -> 0, waiting, 4);
+        assertArrayEquals(new long[]{fine}, primary.build());
+        assertFalse(preview.hasWork());
+    }
+
+    @Test
     void countsMissingMeshesBeyondTheAdmissionWindowAndAcrossStages() {
         var view = new LodDemandView(-16, 0, -32, -64, 224, 1_024, 16,
                 new FrustumIntersection(new Matrix4f().ortho(-2_048, 2_048, -2_048, 2_048, -2_048, 2_048)));

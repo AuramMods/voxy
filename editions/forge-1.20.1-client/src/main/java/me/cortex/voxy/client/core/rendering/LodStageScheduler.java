@@ -5,6 +5,7 @@ import me.cortex.voxy.common.world.WorldEngine;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.PriorityQueue;
+import java.util.function.IntUnaryOperator;
 import java.util.function.LongFunction;
 import java.util.function.LongPredicate;
 import java.util.function.Predicate;
@@ -29,6 +30,10 @@ public final class LodStageScheduler {
 
         public boolean settled() {
             return this.detail == -1;
+        }
+
+        boolean hasWork() {
+            return this.fetch.length != 0 || this.build.length != 0;
         }
     }
 
@@ -63,6 +68,17 @@ public final class LodStageScheduler {
         int buildLimit = Math.max(0, LOOKAHEAD_LIMIT - buildInFlight);
         if (fetchLimit == 0 && buildLimit == 0) return Batch.SETTLED;
         return collect(plan, primary + 1, status, uncovered, lateDowngrade, fetchLimit, buildLimit);
+    }
+
+    static Batch preview(LodTargetPlan plan, Batch primary, LongFunction<State> status, LongPredicate uncovered,
+                         Predicate<LodTargetPlan.Target> lateDowngrade, IntUnaryOperator fetching,
+                         int[] building, int fetchCapacity) {
+        for (int detail = primary.detail + 1; detail <= WorldEngine.MAX_LOD_LAYER; detail++) {
+            var batch = lookahead(plan, detail - 1, status, uncovered, lateDowngrade,
+                    fetching.applyAsInt(detail), building[detail], fetchCapacity);
+            if (primary.hasWork() || batch.hasWork()) return batch;
+        }
+        return Batch.SETTLED;
     }
 
     static long[] orderFetches(long[] primary, long[] lookahead) {

@@ -15,13 +15,6 @@ final class ConcurrentTileSet {
         return stripes[(int) HashCommon.mix(key) & (stripes.length - 1)];
     }
 
-    boolean contains(long key) {
-        var stripe = stripe(key);
-        synchronized (stripe) {
-            return stripe.contains(key);
-        }
-    }
-
     void add(long key) {
         var stripe = stripe(key);
         synchronized (stripe) {
@@ -33,18 +26,6 @@ final class ConcurrentTileSet {
         var stripe = stripe(key);
         synchronized (stripe) {
             return stripe.remove(key);
-        }
-    }
-
-    /** The planner publishes selected keys as an immutable snapshot. */
-    void removeSelected(LongOpenHashSet selected) {
-        for (var stripe : stripes) {
-            synchronized (stripe) {
-                var keys = stripe.iterator();
-                while (keys.hasNext()) {
-                    if (selected.contains(keys.nextLong())) keys.remove();
-                }
-            }
         }
     }
 }
