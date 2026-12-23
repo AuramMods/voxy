@@ -74,6 +74,24 @@ vec2 voxyShadowScreenCorrection() {
         mat2 jacobian = mat2(alongX, alongY) / probe;
         if (!(abs(determinant(jacobian)) > 1.0e-12)) break;
         vec2 newtonStep = inverse(jacobian) * error;
+        #ifdef VOXY_SHADOW_EXPLICIT_DAMPING
+        float score = dot(error, error);
+        vec2 candidate = position - newtonStep;
+        vec2 delta = voxyWarpShadow(candidate, base, depthSlope) - target;
+        if (!(dot(delta, delta) < score)) {
+            newtonStep *= 0.5;
+            candidate = position - newtonStep;
+            delta = voxyWarpShadow(candidate, base, depthSlope) - target;
+            if (!(dot(delta, delta) < score)) {
+                newtonStep *= 0.5;
+                candidate = position - newtonStep;
+                delta = voxyWarpShadow(candidate, base, depthSlope) - target;
+                if (!(dot(delta, delta) < score)) break;
+            }
+        }
+        position = candidate;
+        error = delta;
+        #else
         bool improved = false;
         for (int attempt = 0; attempt < 3 && !improved; attempt++) {
             vec2 candidate = position - newtonStep;
@@ -86,6 +104,7 @@ vec2 voxyShadowScreenCorrection() {
             newtonStep *= 0.5;
         }
         if (!improved) break;
+        #endif
     }
     vec2 pixels = pixelPerLinear * (position - base);
     // A solve that went wrong must not throw the caster across the map.

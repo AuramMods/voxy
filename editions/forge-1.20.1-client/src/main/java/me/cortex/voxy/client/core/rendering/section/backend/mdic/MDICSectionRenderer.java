@@ -587,6 +587,8 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                 .defineIf("VOXY_DIRECT_TARGETS", this.pipeline.getDirectTerrain() != null)
                 .defineIf("VOXY_SHADOW_BOUNDS", shadowBounds)
                 .defineIf("VOXY_SHADOW_EXACT_DEPTH", exactDepth)
+                .defineIf("VOXY_SHADOW_EXPLICIT_DAMPING", exactDepth && shadowBounds && Capabilities.INSTANCE.isGla
+                        && this.pipeline.getDirectTerrain() != null)
                 .addSource(ShaderType.VERTEX, vertex + "\n" + transform)
                 .addSource(ShaderType.FRAGMENT, exactDepth ? fragment + "\n" + transform : fragment);
         addDirectionalFaceTint(builder, Minecraft.getInstance().level);
