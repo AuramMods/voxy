@@ -3,7 +3,6 @@ package me.cortex.voxy.client.core;
 import me.cortex.voxy.client.core.gl.Capabilities;
 import me.cortex.voxy.common.util.ExceptionCleanup;
 
-import me.cortex.voxy.client.core.gl.GlBuffer;
 import me.cortex.voxy.client.core.model.ModelBakerySubsystem;
 import me.cortex.voxy.client.core.rendering.Viewport;
 import me.cortex.voxy.client.core.rendering.hierachical.AsyncNodeManager;
@@ -12,7 +11,7 @@ import me.cortex.voxy.client.core.rendering.hierachical.NodeCleaner;
 import me.cortex.voxy.client.core.rendering.post.FullscreenBlit;
 import me.cortex.voxy.client.core.rendering.section.backend.AbstractSectionRenderer;
 import me.cortex.voxy.client.core.rendering.util.DepthFramebuffer;
-import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.core.rendering.util.UniformRing;
 import me.cortex.voxy.client.iris.IrisVoxyRenderPipelineData;
 import net.irisshaders.iris.shaderpack.materialmap.WorldRenderingSettings;
 import org.joml.Matrix4f;
@@ -26,7 +25,6 @@ import static org.lwjgl.opengl.GL11C.GL_SCISSOR_TEST;
 import static org.lwjgl.opengl.GL11C.GL_TEXTURE_2D;
 import static org.lwjgl.opengl.GL11C.glIsEnabled;
 import static org.lwjgl.opengl.GL30C.*;
-import static org.lwjgl.opengl.GL31.GL_UNIFORM_BUFFER;
 import static org.lwjgl.opengl.GL43C.glCopyImageSubData;
 import static org.lwjgl.opengl.GL45C.*;
 
@@ -42,7 +40,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     private final boolean terrainDepthTest;
     private int nearOpaqueDepth;
 
-    private final GlBuffer shaderUniforms;
+    private final UniformRing shaderUniforms;
 
     public String shadowPositionPatch() {
         return this.data.shadowPositionPatch;
@@ -92,7 +90,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
             this.fbTranslucent.framebuffer.verify();
 
             if (data.getUniforms() != null) {
-                this.shaderUniforms = new GlBuffer(data.getUniforms().size());
+                this.shaderUniforms = new UniformRing(Math.toIntExact(data.getUniforms().size()));
             } else {
                 this.shaderUniforms = null;
             }
@@ -140,9 +138,8 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
         super.preSetup(viewport);
         if (this.shaderUniforms != null) {
             //Update the uniforms
-            long ptr = UploadStream.INSTANCE.uploadTo(this.shaderUniforms);
-            this.data.getUniforms().updater().accept(ptr);
-            UploadStream.INSTANCE.commit();
+            this.data.getUniforms().updater().accept(this.shaderUniforms.next());
+            this.shaderUniforms.flush();
         }
     }
 
@@ -222,7 +219,7 @@ public class IrisVoxyRenderPipeline extends AbstractRenderPipeline {
     @Override
     public void bindUniforms(int bindingPoint) {
         if (this.shaderUniforms != null) {
-            GL30.glBindBufferBase(GL_UNIFORM_BUFFER, bindingPoint, this.shaderUniforms.id);// todo: dont randomly select this to 5
+            this.shaderUniforms.bind(bindingPoint);// todo: dont randomly select this to 5
         }
     }
 

@@ -91,6 +91,12 @@ Glass hands off to Embeddium as soon as the visible section has a drawable trans
 
 The Voxy model atlas includes the complete chain down to one texel per baked face. Minification blends texels and mip levels inside each face, while magnification retains the pixel-art texture. Base alpha tests and tint flags still read exact atlas texels. The extra holes used by the balanced leaf mode fade out as their texels become subpixel.
 
+## Held distant shadows
+
+Redrawing every distant caster took about 4 ms of GPU time on each moving frame. The camera, the snapped light matrix and streamed detail all change while moving, and each one used to discard the cached depths.
+
+Voxy now holds its depth map for up to 150 ms. Oculus snaps the shadow map to a world grid, so a held map lines up exactly until the camera crosses a cell. After that, the merge pass slides the held depths in light space. It uses `voxyShadowUnwarp` from `world0/voxy_shadow.glsl`, the inverse of Bliss's warp. A pack without that function redraws whenever the grid moves. Time changes, teleports and shifts over 24 blocks redraw at once. Vanilla terrain and entities are still drawn on every frame, so moving casters never lag.
+
 ## Water depth, cloud edges, and shadow samples
 
 For Voxy water with a visible bed, the lighting pass uses the measured vertical depth for sunlight attenuation. The fog pass uses the actual view-ray distance from the surface to the bed. The old multipliers could hide shallow tops and the pool floor. At three chunks, the overhead macOS test showed the colored floor markings through the Voxy water.

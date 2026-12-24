@@ -25,7 +25,7 @@ import me.cortex.voxy.client.core.rendering.section.geometry.BasicSectionGeometr
 import me.cortex.voxy.client.core.rendering.util.DownloadStream;
 import me.cortex.voxy.client.core.rendering.util.LightMapHelper;
 import me.cortex.voxy.client.core.rendering.util.SharedIndexBuffer;
-import me.cortex.voxy.client.core.rendering.util.UploadStream;
+import me.cortex.voxy.client.core.rendering.util.UniformRing;
 import me.cortex.voxy.client.core.util.GPUTiming;
 import me.cortex.voxy.common.Logger;
 import me.cortex.voxy.common.world.WorldEngine;
@@ -48,7 +48,6 @@ import static org.lwjgl.opengl.GL15.glBindBuffer;
 import static org.lwjgl.opengl.GL30.glBindBufferBase;
 import static org.lwjgl.opengl.GL30.glBindVertexArray;
 import static org.lwjgl.opengl.GL30.glClearBufferiv;
-import static org.lwjgl.opengl.GL31.GL_UNIFORM_BUFFER;
 import static org.lwjgl.opengl.GL33.glBindSampler;
 import static org.lwjgl.opengl.GL40C.GL_DRAW_INDIRECT_BUFFER;
 import static org.lwjgl.opengl.GL42.glMemoryBarrier;
@@ -95,7 +94,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     private final Shader translucentGenShader;
 
-    private final GlBuffer uniform;
+    private final UniformRing uniform;
     private final GlBuffer distanceCountBuffer;
 
     // 调试统计只在开关开启时读取，但缓冲大小固定以保持 shader ABI。
@@ -147,7 +146,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                     .define("TRANSLUCENT_OFFSET", TRANSLUCENT_OFFSET)
 
                     .compile();
-            this.uniform = new GlBuffer(1024).zero();
+            this.uniform = new UniformRing(1024);
             this.distanceCountBuffer = new GlBuffer(4L * (TRANSLUCENT_DISTANCE_BUCKETS + TRANSLUCENT_DRAW_COUNT)).zero();
             this.statisticsBuffer = new GlBuffer(1024).zero();
             this.drawTraceBuffer = LodWorkTrace.ENABLED ? new GlBuffer(8L + DRAW_TRACE_CAPACITY * 12L).zero() : null;
@@ -229,7 +228,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
     }
 
     private void uploadUniformBuffer(MDICViewport viewport, boolean linearShadow) {
-        long ptr = UploadStream.INSTANCE.upload(this.uniform, 0, 1024);
+        long ptr = this.uniform.next();
         viewport.planetFrames.write(ptr);
 
         var mat = viewport.isShadowPass()
@@ -275,12 +274,12 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
             ptr += 64;
             MemoryUtil.memPutInt(ptr, viewport.shadowDirtyTiles == null ? 0 : viewport.width);
         }
-        UploadStream.INSTANCE.commit();
+        this.uniform.flush();
     }
 
 
     private void bindRenderingBuffers(MDICViewport viewport, int lightmapAtlasUniform) {
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+        this.uniform.bind(0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, this.geometryManager.getGeometryBuffer().id);
         me.cortex.voxy.client.compat.distant.TrackLodReplacement.bind();
         this.modelStore.bind(3, 4, 0);
@@ -446,7 +445,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
                 glEnable(GL_REPRESENTATIVE_FRAGMENT_TEST_NV);
             }
             glBindVertexArray(GlVertexArray.STATIC_VAO);
-            glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+            this.uniform.bind(0);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, this.geometryManager.getMetadataBuffer().id);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, viewport.visibilityBuffer.id);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, viewport.indirectLookupBuffer.id);
@@ -476,7 +475,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     private void prepareDrawCalls(MDICViewport viewport) {
         this.prepShader.bind();
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+        this.uniform.bind(0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, viewport.drawCountCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, viewport.getRenderList().id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, this.distanceCountBuffer.id);
@@ -491,7 +490,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
 
     private void generateDrawCalls(MDICViewport viewport) {
         this.commandGenShader.bind();
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+        this.uniform.bind(0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, viewport.drawCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, viewport.drawCountCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, this.geometryManager.getMetadataBuffer().id);
@@ -547,7 +546,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
         this.translucentGenShader.bind();
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+        this.uniform.bind(0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, viewport.drawCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, viewport.drawCountCallBuffer.id);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, this.geometryManager.getMetadataBuffer().id);
@@ -611,7 +610,7 @@ public class MDICSectionRenderer extends AbstractSectionRenderer<MDICViewport, B
         glDepthFunc(this.properties.closerDepthCompare());
         glDisable(GL_CULL_FACE);
         glBindVertexArray(GlVertexArray.STATIC_VAO);
-        glBindBufferBase(GL_UNIFORM_BUFFER, 0, this.uniform.id);
+        this.uniform.bind(0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, this.geometryManager.getGeometryBuffer().id);
         this.modelStore.bind(3, 4, 0);
         glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, viewport.positionScratchBuffer.id);
