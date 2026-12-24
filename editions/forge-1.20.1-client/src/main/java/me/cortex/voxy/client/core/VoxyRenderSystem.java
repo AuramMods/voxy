@@ -491,13 +491,13 @@ public class VoxyRenderSystem {
         draw.bindOpaqueViewport();
         glDisable(GL_STENCIL_TEST);
         glDepthMask(true);
-        glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
+        if (draw.owner() != PortalLodDraw.BACKGROUND) glBeginConditionalRender(draw.query(), GL_QUERY_WAIT);
         try (var stack = org.lwjgl.system.MemoryStack.stackPush()) {
             glClearBufferfv(GL_DEPTH, 0, stack.floats(this.properties.clearDepth()));
             if (draw.capture() != null) glClearBufferfv(GL_COLOR, 4, stack.floats(0, 0, 0, 0));
             renderer.renderOpaque(viewport);
         } finally {
-            glEndConditionalRender();
+            if (draw.owner() != PortalLodDraw.BACKGROUND) glEndConditionalRender();
         }
         return true;
     }

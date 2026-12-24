@@ -161,6 +161,12 @@ public final class ServerLodService implements AutoCloseable {
         if (service != null) service.streams.setPortalViews(player, destinations);
     }
 
+    /** One server-authorized background per player, independent of the player's Optics apertures. */
+    public static void setBackgroundView(ServerPlayer player, ResourceLocation dimension, ChunkPos center) {
+        var service = forServer(player.serverLevel().getServer());
+        if (service != null) service.streams.setBackgroundView(player, dimension, center);
+    }
+
     Set<ServerLodStreams.PortalArea> portalImportAreas() {
         return this.streams.portalImportAreas();
     }

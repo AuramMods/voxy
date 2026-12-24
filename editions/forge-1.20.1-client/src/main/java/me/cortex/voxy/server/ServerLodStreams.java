@@ -110,8 +110,23 @@ final class ServerLodStreams {
     private final LodStreamBudget budget;
     private final UUID session = UUID.randomUUID();
 
-    private record PortalDemand(ServerPlayer player, ServerLevel origin,
-                                Map<ResourceLocation, List<ChunkPos>> destinations) {}
+    record Background(ResourceLocation dimension, ChunkPos center) {}
+
+    static Map<ResourceLocation, List<ChunkPos>> combine(Map<ResourceLocation, List<ChunkPos>> portals, Background background) {
+        if (background == null) return portals;
+        var combined = new LinkedHashMap<ResourceLocation, List<ChunkPos>>();
+        var sameWorld = new LinkedHashSet<ChunkPos>();
+        sameWorld.add(background.center());
+        sameWorld.addAll(portals.getOrDefault(background.dimension(), List.of()));
+        combined.put(background.dimension(), List.copyOf(sameWorld));
+        portals.forEach((world, chunks) -> {
+            if (combined.size() < MAX_PORTAL_WORLDS) combined.putIfAbsent(world, chunks);
+        });
+        return combined;
+    }
+
+    private record PortalDemand(ServerPlayer player, ServerLevel origin, Map<ResourceLocation, List<ChunkPos>> portals,
+                                Background background, Map<ResourceLocation, List<ChunkPos>> destinations) {}
     record PortalArea(ServerLevel level, ChunkPos center) {}
 
     ServerLodStreams(ServerLodService service, Executor worker) {
@@ -168,16 +183,34 @@ final class ServerLodStreams {
     }
 
     void setPortalViews(ServerPlayer player, Map<ResourceLocation, ? extends Collection<ChunkPos>> destinations) {
-        if (destinations.isEmpty() || !player.connection.connection.isMemoryConnection()
-                && !PortalLodChannel.available(player.connection.connection)) {
-            this.portalDemand.remove(player.getUUID());
-            return;
-        }
         var centers = new LinkedHashMap<ResourceLocation, List<ChunkPos>>();
         destinations.forEach((dimension, chunks) -> {
             if (!chunks.isEmpty() && centers.size() < MAX_PORTAL_WORLDS) centers.put(dimension, List.copyOf(chunks));
         });
-        this.portalDemand.put(player.getUUID(), new PortalDemand(player, player.serverLevel(), centers));
+        var previous = activeDemand(player);
+        updateDemand(player, centers, previous == null ? null : previous.background());
+    }
+
+    void setBackgroundView(ServerPlayer player, ResourceLocation dimension, ChunkPos center) {
+        var previous = activeDemand(player);
+        var background = dimension == null || center == null ? null : new Background(dimension, center);
+        if (previous != null && java.util.Objects.equals(previous.background(), background)) return;
+        updateDemand(player, previous == null ? Map.of() : previous.portals(), background);
+    }
+
+    private PortalDemand activeDemand(ServerPlayer player) {
+        var demand = this.portalDemand.get(player.getUUID());
+        return demand != null && demand.player() == player && demand.origin() == player.serverLevel() ? demand : null;
+    }
+
+    private void updateDemand(ServerPlayer player, Map<ResourceLocation, List<ChunkPos>> portals, Background background) {
+        if (portals.isEmpty() && background == null || !player.connection.connection.isMemoryConnection()
+                && !PortalLodChannel.available(player.connection.connection)) {
+            this.portalDemand.remove(player.getUUID());
+            return;
+        }
+        this.portalDemand.put(player.getUUID(), new PortalDemand(player, player.serverLevel(), portals, background,
+                combine(portals, background)));
     }
 
     Set<PortalArea> portalImportAreas() {

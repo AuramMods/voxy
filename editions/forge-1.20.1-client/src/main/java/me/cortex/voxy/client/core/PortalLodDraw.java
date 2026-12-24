@@ -14,19 +14,21 @@ import static org.lwjgl.opengl.GL45C.glBindTextureUnit;
 public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int entryDepth, int owner, int stamp, int query,
                             int x, int y, int width, int height, int targetWidth, int targetHeight,
                             Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection,
-                            Capture capture) {
+                            Capture capture, float brightness) {
+    static final int BACKGROUND = -1; // 0xffffffffu in quads.frag
+
     public record Capture(int framebuffer, int nearDepth, int width, int height) {}
 
     public PortalLodDraw(int framebuffer, int owners, int nearDepth, int entryDepth, int owner, int stamp, int query,
                          int x, int y, int width, int height, int targetWidth, int targetHeight,
                          Matrix4fc nearClip, Matrix3fc toSource, Vector4fc exitPlane, Matrix4fc cullingProjection) {
         this(framebuffer, owners, nearDepth, entryDepth, owner, stamp, query, x, y, width, height, targetWidth,
-                targetHeight, nearClip, toSource, exitPlane, cullingProjection, null);
+                targetHeight, nearClip, toSource, exitPlane, cullingProjection, null, 1);
     }
 
     PortalLodDraw captured(Capture crop) {
         return new PortalLodDraw(crop.framebuffer(), owners, crop.nearDepth(), entryDepth, owner, stamp, query,
-                x, y, width, height, targetWidth, targetHeight, nearClip, toSource, exitPlane, cullingProjection, crop);
+                x, y, width, height, targetWidth, targetHeight, nearClip, toSource, exitPlane, cullingProjection, crop, brightness);
     }
 
     void bindOpaqueViewport() {
@@ -66,6 +68,11 @@ public record PortalLodDraw(int framebuffer, int owners, int nearDepth, int entr
     public void bind(Shader shader, int portalId, int opaqueDepth) {
         int program = shader.id();
         glUniform1ui(portalId, owner);
+        if (owner == BACKGROUND) {
+            glUniform1f(glGetUniformLocation(program, "voxyBackgroundBrightness"), brightness);
+            glUniform4f(glGetUniformLocation(program, "voxyBackgroundCube"), exitPlane.x(), exitPlane.y(), exitPlane.z(), exitPlane.w());
+            return;
+        }
         int crop = glGetUniformLocation(program, "voxyPortalCrop");
         if (crop >= 0) {
             if (capture == null) glUniform4f(crop, 0, 0, 0, 0);

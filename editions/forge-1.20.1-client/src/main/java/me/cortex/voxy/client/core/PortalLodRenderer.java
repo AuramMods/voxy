@@ -11,6 +11,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
+import org.joml.Matrix3f;
 import org.joml.Matrix3fc;
 import org.joml.Matrix4fc;
 import org.joml.Vector4ic;
@@ -109,10 +110,7 @@ public final class PortalLodRenderer implements AutoCloseable {
             var draw = new PortalLodDraw(framebuffer, owners, nearDepth, entryDepth, owner, stamp, query,
                     bounds.x(), bounds.y(), bounds.z(), bounds.w(), targetWidth, targetHeight,
                     nearClip, toSource, exitPlane, cullingProjection);
-            var destination = this.destinations.get(dimension);
-            float configuredRadius = VoxyConfig.CONFIG.getLodRenderDistanceBlocks();
-            float radius = destination == null ? ClientLodStream.clampRadius(configuredRadius)
-                    : Math.min(configuredRadius, destination.radius());
+            float radius = radius(dimension);
             var opaque = capture == null ? draw : draw.captured(capture);
             boolean submitted = renderer.renderPortal(path, opaque, frame, projection, view, eyeX, eyeY, eyeZ, radius, nearSections.apply(dimension));
             this.views.put(path, new UsedView(renderer, frame, submitted ? draw : null));
@@ -122,6 +120,42 @@ public final class PortalLodRenderer implements AutoCloseable {
             }
             return submitted ? distance : 0;
         }
+    }
+
+    /**
+     * Render an unmasked opaque view into a caller-owned, single-color framebuffer with scratch depth.
+     * The snapshot owns a cube around (center - eye). Only terrain outside that cube contributes.
+     * No portal ownership, distance or main-world material attachments are modified.
+     */
+    public boolean renderBackground(UUID path, ResourceLocation dimension, int minY, int maxY, int frame,
+                                    Matrix4fc projection, Matrix4fc view, double eyeX, double eyeY, double eyeZ,
+                                    Vector4fc snapshot, float brightness, int target, int width, int height) {
+        var shaderData = RenderPipelineFactory.currentShaderData();
+        var game = Minecraft.getInstance();
+        if (shaderData == null || !shaderData.opaqueFragPatch().contains("voxyPortalId") || game.level == null
+                || !VoxyConfig.CONFIG.isRenderingEnabled(dimension)) return false;
+        try (var state = new DrawState()) {
+            var renderer = renderer(game, dimension, minY, maxY);
+            if (renderer == null) return false;
+            // Background draws reuse the portal distance output as an isolated RGBA color output.
+            var draw = new PortalLodDraw(target, 0, 0, 0, PortalLodDraw.BACKGROUND, 0, 0,
+                    0, 0, width, height, width, height, projection, new Matrix3f(), snapshot, projection, null, brightness);
+            glNamedFramebufferDrawBuffers(target, new int[]{GL_NONE, GL_NONE, GL_NONE, GL_NONE, GL_COLOR_ATTACHMENT0});
+            try {
+                boolean submitted = renderer.renderPortal(path, draw, frame, projection, view, eyeX, eyeY, eyeZ,
+                        radius(dimension), NO_NEAR_SECTIONS);
+                views.put(path, new UsedView(renderer, frame, null));
+                return submitted;
+            } finally {
+                glNamedFramebufferDrawBuffer(target, GL_COLOR_ATTACHMENT0);
+            }
+        }
+    }
+
+    private float radius(ResourceLocation dimension) {
+        var destination = destinations.get(dimension);
+        float configured = VoxyConfig.CONFIG.getLodRenderDistanceBlocks();
+        return destination == null ? ClientLodStream.clampRadius(configured) : Math.min(configured, destination.radius());
     }
 
     /** Keeps the existing destination in memory while the aperture is covered, without starting a traversal. */

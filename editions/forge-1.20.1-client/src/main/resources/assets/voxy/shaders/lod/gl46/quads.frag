@@ -350,7 +350,10 @@ float voxyPortalSegmentEnd(uint owner, uint winner, vec3 position, float distanc
 bool voxyPortalAncestorSurface;
 #endif
 #else
-layout(location = 4) out vec3 voxyPortalDistance;
+layout(location = 4) out vec4 voxyPortalDistance;
+const uint BACKGROUND_VIEW = 0xffffffffu;
+uniform float voxyBackgroundBrightness;
+uniform vec4 voxyBackgroundCube;
 #endif
 uint voxyPortalOwner();
 
@@ -392,7 +395,7 @@ void testPortalSurface(uint owner) {
     voxyPortalOpaqueDistance = lod.y == voxyPortalStamp ? lod.x : 0.0;
     if (voxyPortalOpaqueDistance > 0.0 && length(position) >= voxyPortalOpaqueDistance) discard;
 #else
-    voxyPortalDistance = vec3(length(position), voxyPortalStamp, z);
+    voxyPortalDistance = vec4(length(position), voxyPortalStamp, z, 1.0);
 #endif
 }
 #endif
@@ -417,6 +420,12 @@ void main() {
     #endif
 #if defined(PATCHED_SHADER) && ((defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)) || defined(VOXY_PORTAL_TRANSLUCENCY))
     uint owner = voxyPortalOwner();
+    #ifndef TRANSLUCENT
+    if (owner == BACKGROUND_VIEW) {
+        vec3 offset = fragTrackLocalPosition - cameraSubPos - voxyBackgroundCube.xyz;
+        if (all(lessThan(abs(offset), vec3(voxyBackgroundCube.w)))) discard;
+    } else
+    #endif
     if (owner != 0u) testPortalSurface(owner);
 #endif
     if (hasDedicatedTrack()) discard;
@@ -628,6 +637,13 @@ void main() {
         normal = mat3(planetRotation[strip]) * normal;
         face = (abs(normal.y) > 0.5 ? 0u : abs(normal.z) > 0.5 ? 2u : 4u) + uint(normal.x + normal.y + normal.z > 0.0);
     }
+    #if defined(VOXY_PORTAL_GBUFFER) && !defined(TRANSLUCENT)
+    if (owner == BACKGROUND_VIEW) {
+        float shade = face == 1u ? 1.0 : face == 0u ? 0.52 : face < 4u ? 0.84 : 0.69;
+        voxyPortalDistance = vec4(colour.rgb * tint.rgb * shade * voxyBackgroundBrightness, 1.0);
+        return;
+    }
+    #endif
     parameters.face = face;
     voxy_emitFragment(parameters);
 
