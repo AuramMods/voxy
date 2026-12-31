@@ -4,11 +4,15 @@ import me.cortex.voxy.commonImpl.ChunkyTaskBudget;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
+import java.lang.management.MemoryUsage;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -18,29 +22,69 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class SpeculativeAdmissionTest {
     private static final long SECOND = TimeUnit.SECONDS.toNanos(1);
 
-    @Test void freshPostCollectionUsageWinsAndStaleOrUnavailableUsageFallsBack() {
-        var collections = new AtomicLong(7);
-        var live = new AtomicLong(95);
-        var collected = new AtomicLong(60);
-        var occupancy = new HeapOccupancy(100, live::get, collections::get, () -> {
-            if (collected.get() == -2) throw new UnsupportedOperationException();
-            return collected.get();
-        });
-        assertEquals(0.95, occupancy.getAsDouble());
-        collections.incrementAndGet();
-        assertEquals(0.60, occupancy.getAsDouble());
-        assertEquals(0.95, occupancy.getAsDouble());
+    private static final List<String> HEAP = List.of("G1 Eden Space", "G1 Old Gen", "G1 Survivor Space");
 
-        collected.set(85);
-        collections.incrementAndGet();
-        assertEquals(0.85, occupancy.getAsDouble());
-        live.set(55);
-        assertEquals(0.55, occupancy.getAsDouble());
-        for (long invalid : new long[]{-1, 101, -2}) {
-            collected.set(invalid);
-            collections.incrementAndGet();
-            assertEquals(0.55, occupancy.getAsDouble());
+    private static MemoryUsage usage(long used) {
+        return new MemoryUsage(0, used, 100, 100);
+    }
+
+    private static HeapOccupancy.Snapshot snapshot(long end, int old, int survivors) {
+        return new HeapOccupancy.Snapshot(end, Map.of(
+                "G1 Eden Space", usage(0), "G1 Old Gen", usage(old),
+                "G1 Survivor Space", usage(survivors), "Metaspace", usage(30)));
+    }
+
+    @Test void runningJvmProvidesAnOccupancyFraction() {
+        double sample = HeapOccupancy.jvm().getAsDouble();
+        assertTrue(sample >= 0 && sample <= 1);
+    }
+
+    @Test void youngCollectionsIncludePromotionsEvenWhenTheOldCollectorIsIdle() {
+        var uptime = new AtomicLong();
+        var old = snapshot(100, 65, 0);
+        var young = new AtomicReference<HeapOccupancy.Snapshot>();
+        var heap = new HeapOccupancy(100, () -> 0.96, uptime::get, HEAP, List.of(young::get, () -> old));
+        var admission = new PremeshAdmission(heap);
+        // Mixing the previous old reading (65) with fresh survivors (2) would falsely recover at 67%.
+        for (int second = 1; second <= 10; second++) {
+            uptime.set(second * 1000L);
+            young.set(snapshot(uptime.get() - 10, 82, 2));
+            assertEquals(second < 3 ? 16 : 1, admission.beginTick(second * SECOND, 16, 0));
         }
+        uptime.addAndGet(1000);
+        young.set(snapshot(uptime.get() - 10, 82, 2));
+        assertEquals(0.84, heap.getAsDouble());
+    }
+
+    @Test void onlyFreshCompleteUnambiguousEventsOverrideLiveUsage() {
+        var uptime = new AtomicLong(100);
+        var young = new AtomicReference<>(snapshot(90, 65, 2));
+        var old = new AtomicReference<HeapOccupancy.Snapshot>();
+        var heap = new HeapOccupancy(100, () -> 0.95, uptime::get, HEAP, List.of(young::get, old::get));
+        uptime.set(200);
+        assertEquals(0.95, heap.getAsDouble());
+        young.set(snapshot(210, 82, 2));
+        old.set(snapshot(220, 60, 0));
+        uptime.set(300);
+        assertEquals(0.60, heap.getAsDouble());
+        uptime.set(400);
+        assertEquals(0.95, heap.getAsDouble());
+        young.set(snapshot(410, 82, 2));
+        old.set(snapshot(410, 60, 0));
+        uptime.set(500);
+        assertEquals(0.95, heap.getAsDouble());
+        young.set(new HeapOccupancy.Snapshot(550, Map.of("G1 Survivor Space", usage(2))));
+        uptime.set(600);
+        assertEquals(0.95, heap.getAsDouble());
+        young.set(snapshot(610, 99, 2));
+        uptime.set(700);
+        assertEquals(0.95, heap.getAsDouble());
+        young.set(snapshot(710, 60, 2));
+        uptime.set(10_000); // A server pause must not turn an old event into a recovery signal.
+        assertEquals(0.95, heap.getAsDouble());
+        var unavailable = new HeapOccupancy(100, () -> 0.55, uptime::get, HEAP,
+                List.of(() -> { throw new UnsupportedOperationException(); }));
+        assertEquals(0.55, unavailable.getAsDouble());
     }
 
     @Test void transientPeaksAndRepeatedTicksDoNotThrottle() {
