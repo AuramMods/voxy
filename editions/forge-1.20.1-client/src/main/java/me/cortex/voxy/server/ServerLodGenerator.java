@@ -152,6 +152,7 @@ final class ServerLodGenerator {
     private final ChunkyIdleGeneration chunky;
     private final Executor worker;
     private final Executor premeshWorker;
+    private final PremeshAdmission premeshAdmission = new PremeshAdmission(HeapOccupancy.jvm());
     private final Map<Area, GenerationChunkCursor> cursors = new LinkedHashMap<>();
     private final Map<Area, GenerationChunkCursor> premeshCursors = new LinkedHashMap<>();
     private final Set<Area> chunkyCompleted = new HashSet<>();
@@ -251,6 +252,11 @@ final class ServerLodGenerator {
         int backfillLimit = limit == 0 ? 0 : this.service.config().get(ServerVoxyConfig.PREMESH_JOBS);
         backfillLimit = admissionLimit(backfillLimit, foregroundBusy, overBudget);
         if (hasPlayers) backfillLimit = (int) Math.min(backfillLimit, Math.max(1L, 2L * this.previousBackfillLimit));
+        int writing = 0;
+        for (var job : this.active.values()) {
+            if (job.backfill && job.write != null && !job.write.isDone()) writing++;
+        }
+        backfillLimit = this.premeshAdmission.beginTick(System.nanoTime(), backfillLimit, writing);
         this.previousBackfillLimit = backfillLimit;
         var readyBackfills = new HashMap<Column, Lookup>();
         this.active.entrySet().removeIf(entry -> {
@@ -332,7 +338,7 @@ final class ServerLodGenerator {
             if (next == null) break;
             this.scheduleNext(next);
         }
-        // Only new leases yield. Existing tickets and backfills still complete above.
+        // Existing tickets and writes still complete above while new starts yield.
         if (TRACE && foregroundBusy != this.foregroundBusy) {
             Logger.info(foregroundBusy ? "Paused new Voxy tickets for player chunk demand"
                     : "Resuming Voxy tickets after player chunks are ready");
@@ -788,6 +794,8 @@ final class ServerLodGenerator {
                 }
                 return true;
             }
+            // Keep the completed lookup in active until there is room to snapshot or decode it.
+            if (!this.premeshAdmission.tryStartConversion()) return false;
             if (readyLive) {
                 this.write(job, ServerChunkSnapshot.fromLive(level, loaded));
             } else {

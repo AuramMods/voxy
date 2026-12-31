@@ -42,6 +42,41 @@ class ServerColumnWriterTest {
     }
 
     @Test
+    void heapPressureDrainsExistingWritesAndAdmitsWaitingColumnsOneAtATime(@TempDir Path temp) throws Exception {
+        var admission = new PremeshAdmission(() -> 0.90);
+        long second = TimeUnit.SECONDS.toNanos(1);
+        int columns = admission.beginTick(0, 16, 0);
+        assertEquals(16, columns);
+        try (var fixture = new Fixture(temp.resolve("pressure.sqlite"))) {
+            try (var gate = new DrainGate(fixture)) {
+                for (int x = 0; x < 4; x++) {
+                    assertTrue(admission.tryStartConversion());
+                    gate.submit(fixture.prepare(x, 0, 1), () -> true);
+                }
+                admission.beginTick(second, columns, 4);
+                assertEquals(1, admission.beginTick(2 * second, columns, 4));
+                assertFalse(admission.tryStartConversion());
+                var writes = gate.finish();
+                assertEquals(4, writes.size());
+                for (var changed : writes) assertNotNull(changed);
+            }
+
+            int paused = ServerLodGenerator.admissionLimit(columns, true, false);
+            assertEquals(0, admission.beginTick(3 * second, paused, 0));
+            assertFalse(admission.tryStartConversion());
+            for (int x = 4; x < columns; x++) {
+                assertEquals(1, admission.beginTick(x * second, columns, 0));
+                assertTrue(admission.tryStartConversion());
+                assertFalse(admission.tryStartConversion());
+                var write = new CompletableFuture<long[]>();
+                fixture.writer.premesh(fixture.prepare(x, 0, 1), () -> true, write);
+                assertNotNull(write.get(1, TimeUnit.SECONDS));
+            }
+            for (int x = 0; x < columns; x++) assertTrue(fixture.storage.hasColumn(ChunkPos.asLong(x, 0)));
+        }
+    }
+
+    @Test
     void mergesSharedSectionsAndSkipsCoveredColumns(@TempDir Path temp) throws Exception {
         try (var fixture = new Fixture(temp.resolve("voxy.sqlite"))) {
             var first = fixture.prepare(0, 0, 1);
